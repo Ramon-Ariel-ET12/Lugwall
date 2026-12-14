@@ -15,7 +15,8 @@ Read this file before changing either one.
 - `docs/` — Astro Starlight documentation site (content in
   `docs/src/content/docs/`).
 - `CHANGELOG.md` — the single source of truth for the changelog. The docs
-  `/changelog/` page is loaded from it by `docs/src/content.config.ts`.
+  `/changelog/` page is generated from it by `docs/scripts/sync-changelog.ts`
+  before every dev/build run.
 
 ## Commands
 
@@ -69,6 +70,11 @@ bun run docs:preview
   keep its latest entries consistent with `CHANGELOG.md` when a notable change
   ships.
 - `docs/dist/` and `docs/.astro/` are generated. Never edit them.
+- `docs/src/content/docs/changelog.md` is generated from `CHANGELOG.md`. Do not
+  edit it; change the root file and rerun a docs command.
+- `docs/src/components/ThemeProvider.astro` and `ThemeSelect.astro` override
+  Starlight internals to keep dark as the first-visit default. Re-check them
+  after a Starlight upgrade.
 
 ## Changelog
 
