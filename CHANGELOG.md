@@ -11,7 +11,7 @@ Version 0.2.3 is in the tree but not tagged yet.
 ### Added
 
 - A `hypr_lua.lua` example for Hyprland 0.5x configurations that use the Lua
-  config. `hyprland.conf` remains the example for the classic `.conf` format.
+  config.
 
 ### Changed
 
@@ -19,10 +19,13 @@ Version 0.2.3 is in the tree but not tagged yet.
   `set`, a preview and a workspace switch. The `switch_transition` key added in
   0.2.2 has been removed; `transition: "none"` still snaps.
 
+### Removed
+
+- The classic `hyprland.conf` example. Hyprland 0.5x uses the Lua config, and
+  `hypr_lua.lua` replaces it.
+
 ### Fixed
 
-- The classic Hyprland example uses `decoration.shadow.color` instead of the
-  removed `decoration.col.shadow` key.
 - A workspace switch no longer slides the wallpaper a second time when the
   palette is regenerated after the switch. Clients must refresh colors with
   `wallflux palette generate` instead of calling `wallflux set` again.

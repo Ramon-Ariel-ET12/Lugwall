@@ -135,16 +135,14 @@ watchers, and `pre_hook`/`post_hook` are `sh -c` commands run around the write
 **only when the rendered bytes changed**:
 
 ```toml
-[templates.hyprland]
-output_path = "~/.config/hypr/generated/colors.conf"
+[templates.hypr_lua]
+output_path = "~/.config/hypr/generated/color.lua"
 post_hook = "hyprctl reload"
 ```
 
 :::note
-Hyprland 0.5x configured in Lua reads a Lua file, not this `.conf` fragment. Use
-the `hypr_lua.lua` example and point `[templates.hypr_lua]` at the generated
-`color.lua`; the `[templates.hyprland]` entry above is for the classic config
-format.
+Hyprland 0.5x is configured in Lua; the `hypr_lua.lua` example renders the
+palette table that `hyprland.lua` requires.
 :::
 
 Hooks may use the template context too:

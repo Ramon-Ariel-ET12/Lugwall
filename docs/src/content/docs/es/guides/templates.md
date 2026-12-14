@@ -135,16 +135,14 @@ los observadores de archivos, y `pre_hook`/`post_hook` son comandos `sh -c` que 
 ejecutan alrededor de la escritura **solo cuando cambian los bytes renderizados**:
 
 ```toml
-[templates.hyprland]
-output_path = "~/.config/hypr/generated/colors.conf"
+[templates.hypr_lua]
+output_path = "~/.config/hypr/generated/color.lua"
 post_hook = "hyprctl reload"
 ```
 
 :::note
-Hyprland 0.5x configurado en Lua lee un archivo Lua, no este fragmento `.conf`.
-Usa el ejemplo `hypr_lua.lua` y apunta `[templates.hypr_lua]` al `color.lua`
-generado; la entrada `[templates.hyprland]` de arriba es para el formato de
-configuración clásico.
+Hyprland 0.5x se configura en Lua; el ejemplo `hypr_lua.lua` renderiza la tabla
+de paleta que `hyprland.lua` requiere.
 :::
 
 Los hooks también pueden usar el contexto de la plantilla:

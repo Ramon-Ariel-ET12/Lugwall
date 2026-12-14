@@ -117,15 +117,15 @@ variant_mode = "auto"  # auto (follow the image) | dark | light
 [templates.gtk3]
 output_path = "~/.config/gtk-3.0/gtk.css"
 
-[templates.hyprland]
-output_path = "~/.config/hypr/generated/colors.conf"
+[templates.hypr_lua]
+output_path = "~/.config/hypr/generated/color.lua"
 post_hook = "hyprctl reload"
 ```
 
 Full reference: [Configuration](https://ramon-ariel-et12.github.io/Wallflux/reference/configuration/). Examples for GTK,
 Qt, KDE, Hyprland, Waybar, kitty, foot, alacritty, zellij, tmux, a shell palette
-and a JSON palette ship in `assets/templates/`. For a Hyprland configured in Lua,
-use `assets/templates/hypr_lua.lua`; `hyprland.conf` is the classic `.conf` example.
+and a JSON palette ship in `assets/templates/`. `assets/templates/hypr_lua.lua` is
+the Lua palette-table example for Hyprland 0.5x.
 
 ## Templates
 
