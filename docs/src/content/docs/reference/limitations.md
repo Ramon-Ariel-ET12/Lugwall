@@ -63,8 +63,9 @@ a plan; it is the current boundary.
 - **Shutdown stops the paint thread first.** A `daemon.quit`/SIGTERM sets a stop
   flag, waits up to 1.5 s for a running paint, then stops external players; a
   paint that was blocked in a hook is skipped, so no player is orphaned. The
-  startup chain runs after the socket is live, so a slow first decode or hook
-  never turns into a failed `wallflux daemon run`.
+  socket is bound before the first paint, but `wallflux daemon run` reports
+  readiness only after the startup palette and paint complete (bounded at 10 s);
+  a slower chain continues in the background.
 
 ## Verified
 

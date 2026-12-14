@@ -620,6 +620,12 @@ pub fn main() {
 /// How long the background parent waits for the child's readiness line.
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Upper bound on the first palette/paint pass before readiness is published.
+/// A cold video poster decode or a slow hook must not turn `wallflux daemon run`
+/// into an indefinite block; 10 s is above a normal still-image startup and
+/// below the parent's 15 s readiness timeout.
+const STARTUP_PAINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// One-shot readiness channel for the background path.
 ///
 /// The parent spawns the child with stdout on a pipe and `WALLFLUX_READY=1`;
@@ -794,26 +800,28 @@ fn serve(
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
     }
 
+    // Paint the active mapping before reporting ready: the shell starts when
+    // `wallflux daemon run` returns, and a client-triggered fallback paint
+    // before ours would animate twice. The wait is bounded so a cold decode or
+    // a slow hook cannot block startup forever.
+    match daemon
+        .pipeline
+        .startup_chain()
+        .recv_timeout(STARTUP_PAINT_TIMEOUT)
+    {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => eprintln!(
+            "wallfluxd: startup paint did not finish within {}s; reporting ready",
+            STARTUP_PAINT_TIMEOUT.as_secs()
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("wallfluxd: the startup paint worker stopped before reporting ready")
+        }
+    }
+
     // Startup succeeded: tell the parent (background path) and subscribers.
     daemon.publish_ready();
     ready.ready();
-
-    // The first palette + paint run after readiness: a cold decode or a slow
-    // hook must not make `wallflux daemon run` look like a startup failure, and the
-    // socket is already bound so a client can connect and wait.
-    {
-        let daemon = Arc::clone(&daemon);
-        std::thread::spawn(move || {
-            // A panic here would otherwise leave a daemon that reports
-            // `running` with no palette and no wallpaper.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                daemon.pipeline.startup_chain();
-            }));
-            if result.is_err() {
-                eprintln!("wallfluxd: the startup chain panicked; reporting no palette");
-            }
-        });
-    }
 
     let hub = Arc::clone(&daemon.hub);
     let result = server.run(daemon, hub).map_err(|e| format!("ipc: {e}"));

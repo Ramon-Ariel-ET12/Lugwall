@@ -752,6 +752,61 @@ fn detached_start_reports_readiness_and_failures() {
     );
 }
 
+/// Readiness waits for the startup palette and paint: the shell starts when
+/// `wallflux daemon run` returns, so it must not find a daemon that will repaint
+/// over its fallback afterwards. A slow hook makes the order observable.
+#[test]
+fn detached_start_returns_after_the_startup_chain() {
+    let mut sb = Sandbox::start();
+    let mut c = sb.client();
+    let _: Value = c
+        .call(
+            methods::WALLPAPER_SET,
+            json!({"path": sb.wall(), "monitor": "TEST-0", "workspace": "1"}),
+        )
+        .unwrap();
+    sb.stop();
+    let _ = std::fs::remove_file(&sb.sock);
+    let _ = std::fs::remove_file(sb.palette_json());
+
+    // A first render with a slow hook keeps the startup chain observable.
+    let template = sb.root.join("fixtures/slow.css");
+    let output = sb.root.join("out/slow.css");
+    std::fs::write(&template, "slow {{ colors.background.hex }}\n").unwrap();
+    let config_path = sb.root.join("home/.config/wallflux/config.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str(&format!(
+        "\n[templates.slow]\ninput_path = \"{}\"\noutput_path = \"{}\"\npost_hook = \"sleep 0.3\"\n",
+        template.display(),
+        output.display()
+    ));
+    std::fs::write(&config_path, config).unwrap();
+
+    let start = Instant::now();
+    let out = daemon_command(&sb.root, &sb.sock, false).output().unwrap();
+    assert!(
+        out.status.success(),
+        "detached start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        start.elapsed() >= Duration::from_millis(250),
+        "readiness was published before the startup chain finished ({:?})",
+        start.elapsed()
+    );
+    assert!(
+        sb.palette_json().exists(),
+        "the startup palette was not published before readiness"
+    );
+    assert!(
+        output.exists(),
+        "the startup templates were not rendered before readiness"
+    );
+
+    let _ = ipc::Client::connect(&sb.sock)
+        .and_then(|mut client| client.call(methods::DAEMON_QUIT, json!({})));
+}
+
 /// A clean quit removes the socket; SIGTERM is a clean shutdown too; a SIGKILLed
 /// daemon leaves a stale socket that a restart recovers from.
 #[test]

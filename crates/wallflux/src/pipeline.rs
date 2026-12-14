@@ -73,8 +73,9 @@ enum Job {
     ApplyCurrent { switch: Switch },
     /// Paint the active mapping unconditionally (daemon startup): a fresh
     /// process owns no layer surface, so the previous instance's wallpaper is
-    /// gone even though the assignments already name the target.
-    StartupPaint,
+    /// gone even though the assignments already name the target. `done` is
+    /// signalled once the startup batch (palette priming and paint) completed.
+    StartupPaint { done: mpsc::Sender<()> },
     /// Paint a preview on the paint thread. `path: None` re-presents the saved
     /// assignment (preview clear).
     Preview {
@@ -302,69 +303,15 @@ impl Pipeline {
         rx.recv().map_err(|e| e.to_string())?
     }
 
-    /// Regenerate and publish the palette for what is on screen, so a restarted
-    /// daemon can answer `theme get` and flip variants before the next `set`.
-    /// The palette cache makes this cheap (a file read plus a hash).
-    pub fn prime_palette(&self) {
-        // The whole decision is made under the publish lock: a client `set`
-        // that wins the race must not be overwritten by the priming pass with
-        // the pre-`set` wallpaper's palette.
-        let _publish = wallflux_wallpaper::locks::lock(&self.inner.publish_lock);
-        if self.last_palette().is_some() {
-            return;
-        }
-        // Prime from the *visible* workspace, not the first mapping found: the
-        // bar would otherwise open on another workspace's colours.
-        let active = wallflux_wallpaper::monitor::discover().unwrap_or_default();
-        let visible =
-            |name: &str, workspace: i32| self.inner.engine.get(name, &workspace.to_string());
-        let path = active
-            .iter()
-            .find_map(|m| visible(&m.name, m.workspace))
-            .or_else(|| {
-                self.inner
-                    .engine
-                    .monitors()
-                    .into_iter()
-                    .find_map(|m| self.inner.engine.workspaces_for(&m).into_values().next())
-            });
-        let Some(path) = path else {
-            return;
-        };
-        // Record what the compositor is showing: the first forced paint then
-        // has a frame cache entry instead of decoding twice, and a redundant
-        // repaint of the same mapping is skipped. (A switch does not animate:
-        // the compositor animates it, and the paint cuts.) Also under the lock:
-        // the worker must not have painted a newer target in between.
-        for m in &active {
-            if let Some(showing) = visible(&m.name, m.workspace) {
-                self.inner.engine.seed_shown(&m.name, m.workspace, &showing);
-            }
-        }
-        let config = self.inner.config_snapshot();
-        let mode = self.inner.requested_mode(&config);
-        let input = self.inner.engine.palette_input(&path);
-        match app::generate(&config, Source::Image(input), mode, None) {
-            Ok(palette) => {
-                let published = app::publish(&config, &palette);
-                eprintln!(
-                    "wallfluxd: primed palette from {path} ({} templates, theme ok: {})",
-                    published.outputs.len(),
-                    published.all_ok()
-                );
-                *wallflux_wallpaper::locks::lock(&self.inner.last_palette) = Some(palette);
-            }
-            Err(e) => eprintln!("wallfluxd: cannot prime the palette from {path}: {e}"),
-        }
-    }
-
     /// First pass of a new process: regenerate the palette for what is on
     /// screen and paint the active mapping (the previous instance's layer
-    /// surfaces died with it). Runs after the socket is ready so a slow decode
-    /// or hook cannot delay startup.
-    pub fn startup_chain(&self) {
-        self.prime_palette();
-        let _ = self.queue.send(Job::StartupPaint);
+    /// surfaces died with it). The returned receiver is signalled by the paint
+    /// thread after both steps completed; the caller bounds the wait so a cold
+    /// decode or a slow hook cannot block readiness forever.
+    pub fn startup_chain(&self) -> mpsc::Receiver<()> {
+        let (done, finished) = mpsc::channel();
+        let _ = self.queue.send(Job::StartupPaint { done });
+        finished
     }
 
     pub fn last_palette(&self) -> Option<Palette> {
@@ -567,6 +514,8 @@ struct Drain {
     monitors_changed: bool,
     /// Newest preview per monitor.
     previews: Vec<PreviewJob>,
+    /// Startup waiters signalled after the batch's palette priming and paint.
+    startup_done: Vec<mpsc::Sender<()>>,
 }
 
 impl Drain {
@@ -601,6 +550,7 @@ fn drain(queued: Vec<Job>) -> Drain {
         switches: Vec::new(),
         monitors_changed: false,
         previews: Vec::new(),
+        startup_done: Vec::new(),
     };
     for job in queued {
         match job {
@@ -614,12 +564,13 @@ fn drain(queued: Vec<Job>) -> Drain {
                 out.monitors_changed |= switch.monitors_changed;
                 out.switches.push(switch);
             }
-            Job::StartupPaint => {
+            Job::StartupPaint { done } => {
                 // A default switch forces discovery (it names no monitor), and
                 // `force_current` makes the repaint unconditional.
                 out.want_current = true;
                 out.force_current = true;
                 out.switches.push(Switch::default());
+                out.startup_done.push(done);
             }
             Job::Stop => {}
             Job::Preview {
@@ -694,8 +645,16 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             switches,
             monitors_changed,
             previews,
+            startup_done,
         } = plan;
         let ran_set = set_job.is_some();
+
+        // Priming belongs to the startup batch so the wait for readiness covers
+        // palette generation too. A `set` in the same batch already runs the
+        // full chain, so priming first would only be overwritten.
+        if !startup_done.is_empty() && !ran_set {
+            inner.prime_palette();
+        }
 
         if let Some(Job::Set {
             monitor,
@@ -835,6 +794,12 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             reasserts_left = 0;
             next_due = None;
         }
+
+        // The startup paint (and its palette priming) is on screen; a client
+        // waiting for readiness can now start without repainting over it.
+        for done in startup_done {
+            let _ = done.send(());
+        }
     }
     // Final sweep: a paint that was already running when shutdown was
     // requested may have started a player.
@@ -842,6 +807,61 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
 }
 
 impl Inner {
+    /// Regenerate and publish the palette for what is on screen, so a restarted
+    /// daemon can answer `theme get` and flip variants before the next `set`.
+    /// The palette cache makes this cheap (a file read plus a hash). Runs on the
+    /// paint thread as part of the startup batch, so readiness can wait for it.
+    fn prime_palette(&self) {
+        // The whole decision is made under the publish lock: a client `set`
+        // that wins the race must not be overwritten by the priming pass with
+        // the pre-`set` wallpaper's palette.
+        let _publish = wallflux_wallpaper::locks::lock(&self.publish_lock);
+        if wallflux_wallpaper::locks::lock(&self.last_palette).is_some() {
+            return;
+        }
+        // Prime from the *visible* workspace, not the first mapping found: the
+        // bar would otherwise open on another workspace's colours.
+        let active = wallflux_wallpaper::monitor::discover().unwrap_or_default();
+        let visible = |name: &str, workspace: i32| self.engine.get(name, &workspace.to_string());
+        let path = active
+            .iter()
+            .find_map(|m| visible(&m.name, m.workspace))
+            .or_else(|| {
+                self.engine
+                    .monitors()
+                    .into_iter()
+                    .find_map(|m| self.engine.workspaces_for(&m).into_values().next())
+            });
+        let Some(path) = path else {
+            return;
+        };
+        // Record what the compositor is showing: the first forced paint then
+        // has a frame cache entry instead of decoding twice, and a redundant
+        // repaint of the same mapping is skipped. (A switch does not animate:
+        // the compositor animates it, and the paint cuts.) Also under the lock:
+        // the worker must not have painted a newer target in between.
+        for m in &active {
+            if let Some(showing) = visible(&m.name, m.workspace) {
+                self.engine.seed_shown(&m.name, m.workspace, &showing);
+            }
+        }
+        let config = self.config_snapshot();
+        let mode = self.requested_mode(&config);
+        let input = self.engine.palette_input(&path);
+        match app::generate(&config, Source::Image(input), mode, None) {
+            Ok(palette) => {
+                let published = app::publish(&config, &palette);
+                eprintln!(
+                    "wallfluxd: primed palette from {path} ({} templates, theme ok: {})",
+                    published.outputs.len(),
+                    published.all_ok()
+                );
+                *wallflux_wallpaper::locks::lock(&self.last_palette) = Some(palette);
+            }
+            Err(e) => eprintln!("wallfluxd: cannot prime the palette from {path}: {e}"),
+        }
+    }
+
     fn config_snapshot(&self) -> Config {
         wallflux_wallpaper::locks::lock(&self.config).clone()
     }
@@ -1275,10 +1295,16 @@ mod tests {
     /// discovery.
     #[test]
     fn startup_paint_is_forced_and_discovers() {
-        let plan = drain(vec![Job::StartupPaint]);
+        let (done, finished) = mpsc::channel();
+        let plan = drain(vec![Job::StartupPaint { done }]);
         assert!(plan.want_current);
         assert!(plan.force_current, "the startup pass must not be skipped");
         assert!(plan.needs_discovery(), "it must re-read the active mapping");
+        assert_eq!(plan.startup_done.len(), 1);
+        assert!(
+            finished.try_recv().is_err(),
+            "the worker, not the drain, signals completion"
+        );
     }
 
     /// The newest preview per monitor wins and the superseded one is answered.

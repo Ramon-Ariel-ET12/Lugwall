@@ -72,7 +72,9 @@ distinct process name still makes the long-running process identifiable in `ps`,
 `pgrep`, systemd and logs.
 
 **Consequence.** `wallflux daemon run` spawns `wallfluxd --foreground` with a
-readiness pipe and exits with the child's real startup outcome. The user unit
+readiness pipe and exits with the child's real startup outcome. Readiness is
+published after the startup palette and paint, bounded at 10 seconds, so a
+client can start immediately without repainting over the daemon. The user unit
 runs `wallfluxd --foreground` directly so systemd can supervise it. Run one or
 the other, not both.
 

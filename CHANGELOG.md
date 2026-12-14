@@ -22,6 +22,9 @@ Version 0.2.3 is in the tree but not tagged yet.
 - `wallflux palette generate` honours a persisted `wallflux theme set`
   override, so regenerating a palette cannot flip the light/dark variant the
   daemon was told to keep.
+- `wallflux daemon run` now returns after the startup palette and paint have
+  completed (bounded at 10 seconds), so a client that starts with the daemon
+  cannot paint a fallback before the daemon's first paint.
 - `--debug` now traces `set`, `preview` and `preview-clear`, so a paint coming
   from a client is visible in the log.
 
