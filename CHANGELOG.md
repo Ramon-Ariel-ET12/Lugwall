@@ -8,6 +8,11 @@ All notable changes to Wallflux are recorded here. The format follows
 
 Version 0.2.3 is in the tree but not tagged yet.
 
+### Added
+
+- A `hypr_lua.lua` example for Hyprland 0.5x configurations that use the Lua
+  config. `hyprland.conf` remains the example for the classic `.conf` format.
+
 ### Changed
 
 - `[wallpaper] transition` is the animation of every paint again: an explicit
@@ -16,6 +21,8 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Fixed
 
+- The classic Hyprland example uses `decoration.shadow.color` instead of the
+  removed `decoration.col.shadow` key.
 - A workspace switch no longer slides the wallpaper a second time when the
   palette is regenerated after the switch. Clients must refresh colors with
   `wallflux palette generate` instead of calling `wallflux set` again.

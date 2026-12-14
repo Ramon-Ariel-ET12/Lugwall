@@ -14,6 +14,12 @@ Todos los cambios notables de Wallflux se registran aquí. El formato sigue
 
 La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
+### Añadido
+
+- Un ejemplo `hypr_lua.lua` para configuraciones de Hyprland 0.5x que usan el
+  archivo Lua. `hyprland.conf` sigue siendo el ejemplo para el formato clásico
+  `.conf`.
+
 ### Cambiado
 
 - `[wallpaper] transition` vuelve a ser la animación de cada pintado: un `set`
@@ -23,6 +29,8 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Corregido
 
+- El ejemplo clásico de Hyprland usa `decoration.shadow.color` en lugar de la
+  clave eliminada `decoration.col.shadow`.
 - Un cambio de espacio de trabajo ya no desliza el fondo por segunda vez cuando
   la paleta se regenera después del cambio. Los clientes deben refrescar los
   colores con `wallflux palette generate` en lugar de llamar otra vez a

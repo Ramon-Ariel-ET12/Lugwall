@@ -79,6 +79,7 @@ fn the_shipped_set_renders_through_the_catalog() {
         ("qt6ct", "qt6ct.conf"),
         ("kde", "kde.colors"),
         ("hyprland", "hyprland.conf"),
+        ("hypr_lua", "hypr_lua.lua"),
         ("waybar", "waybar.css"),
         ("kitty", "kitty.conf"),
         ("foot", "foot.ini"),
@@ -106,13 +107,14 @@ fn the_shipped_set_renders_through_the_catalog() {
     let catalog = Catalog::new(root.join("user"), vec![assets()]);
     let applied = apply_in(&entries, &catalog, &palette(), Some(&root));
     assert!(applied.all_ok(), "{}", applied.failure_summary());
-    assert_eq!(applied.changed, 14);
+    assert_eq!(applied.changed, 15);
     for (_, file) in [
         ("gtk3", "gtk3.css"),
         ("gtk4", "gtk4.css"),
         ("qt6ct", "qt6ct.conf"),
         ("kde", "kde.colors"),
         ("hyprland", "hyprland.conf"),
+        ("hypr_lua", "hypr_lua.lua"),
         ("waybar", "waybar.css"),
         ("kitty", "kitty.conf"),
         ("foot", "foot.ini"),

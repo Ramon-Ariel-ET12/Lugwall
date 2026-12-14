@@ -140,6 +140,13 @@ output_path = "~/.config/hypr/generated/colors.conf"
 post_hook = "hyprctl reload"
 ```
 
+:::note
+Hyprland 0.5x configured in Lua reads a Lua file, not this `.conf` fragment. Use
+the `hypr_lua.lua` example and point `[templates.hypr_lua]` at the generated
+`color.lua`; the `[templates.hyprland]` entry above is for the classic config
+format.
+:::
+
 Hooks may use the template context too:
 `post_hook = "hyprctl keyword general:col.active_border 'rgba({{ colors.primary.hex_stripped }}ee)'"`.
 

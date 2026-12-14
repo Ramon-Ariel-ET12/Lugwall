@@ -124,7 +124,8 @@ post_hook = "hyprctl reload"
 
 Full reference: [Configuration](https://ramon-ariel-et12.github.io/Wallflux/reference/configuration/). Examples for GTK,
 Qt, KDE, Hyprland, Waybar, kitty, foot, alacritty, zellij, tmux, a shell palette
-and a JSON palette ship in `assets/templates/`.
+and a JSON palette ship in `assets/templates/`. For a Hyprland configured in Lua,
+use `assets/templates/hypr_lua.lua`; `hyprland.conf` is the classic `.conf` example.
 
 ## Templates
 

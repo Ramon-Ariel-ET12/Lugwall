@@ -58,9 +58,14 @@ variant_mode = "auto"     # auto = follow the image brightness
 # ---------------------------------------------------------------------------
 # Examples — uncomment and adapt. These are NOT active defaults.
 #
-# Hyprland border colours:
+# Hyprland border colours (classic .conf config):
 # [templates.hyprland]
 # output_path = "~/.config/hypr/generated/colors.conf"
+# post_hook = "hyprctl reload"
+#
+# Hyprland 0.5x configured in Lua (a palette table required from hyprland.lua):
+# [templates.hypr_lua]
+# output_path = "~/.config/hypr/generated/color.lua"
 # post_hook = "hyprctl reload"
 #
 # GTK 3 and GTK 4 applications:
