@@ -83,5 +83,8 @@ package() {
   install -Dm644 packaging/wallflux.service "$pkgdir/usr/lib/systemd/user/wallflux.service"
 
   install -d "$pkgdir/usr/share/doc/wallflux/docs"
-  install -m644 docs/*.md "$pkgdir/usr/share/doc/wallflux/docs/"
+  find docs/src/content/docs -type f \( -name '*.md' -o -name '*.mdx' \) \
+    ! -name 'changelog.md' \
+    -exec install -m644 {} "$pkgdir/usr/share/doc/wallflux/docs/" \;
+  install -m644 CHANGELOG.md "$pkgdir/usr/share/doc/wallflux/docs/CHANGELOG.md"
 }

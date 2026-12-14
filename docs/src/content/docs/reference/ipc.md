@@ -1,4 +1,7 @@
-# IPC — JSON-RPC 2.0 over a Unix socket
+---
+title: IPC
+description: JSON-RPC 2.0 methods and events served over a Unix socket by the daemon.
+---
 
 Only the commands that need the running daemon are served over IPC. Palette
 generation, JSON export, template rendering and configuration reads are local
@@ -9,7 +12,11 @@ Socket path: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, mode `0600`. Without
 to `$TMPDIR/wallflux.sock`. A stale socket file is replaced only when no live
 daemon answers `ping`.
 
-Transport: UTF-8, **one JSON object per line**, both directions.
+:::note
+Access is controlled by the socket's `0600` mode; there is no separate
+authentication layer. Transport is UTF-8, **one JSON object per line**, in both
+directions. A client must frame every request on its own line.
+:::
 
 - Request: `{"jsonrpc":"2.0","id":1,"method":"status","params":{}}`
   (`params` may be omitted; `id` is echoed).

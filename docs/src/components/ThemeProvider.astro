@@ -1,0 +1,21 @@
+---
+// Starlight's ThemeProvider, with dark as the fallback instead of the system
+// preference. A stored light/dark choice still wins, and Auto (stored as
+// "auto" by ThemeSelect) follows the system preference.
+---
+<script is:inline>
+  (() => {
+    const stored =
+      typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+    const prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches;
+    const theme =
+      stored === 'light'
+        ? 'light'
+        : stored === 'auto' || stored === ''
+          ? prefersLight
+            ? 'light'
+            : 'dark'
+          : 'dark';
+    document.documentElement.dataset.theme = theme;
+  })();
+</script>

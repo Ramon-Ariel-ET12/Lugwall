@@ -1,0 +1,175 @@
+---
+interface Release {
+  version: string;
+  date: string;
+  categories: string[];
+  summary: string;
+  href: string;
+  unreleased?: boolean;
+}
+
+interface Props {
+  releases: Release[];
+}
+
+const { releases } = Astro.props;
+
+const formatDate = (date: string) =>
+  new Date(`${date}T00:00:00Z`).toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+---
+
+<ol class="activity-feed">
+  {
+    releases.map((release) => (
+      <li>
+        <div class="release-meta">
+          <span class="release-version">{release.version}</span>
+          {release.unreleased && <span class="release-state">unreleased</span>}
+          <time datetime={release.date}>{formatDate(release.date)}</time>
+          {release.categories.map((category) => (
+            <span class:list={['release-category', category.toLowerCase()]}>{category}</span>
+          ))}
+        </div>
+        <p class="release-summary">{release.summary}</p>
+        <a class="release-link" href={release.href}>
+          Details<span aria-hidden="true">→</span>
+        </a>
+      </li>
+    ))
+  }
+</ol>
+
+<style>
+  .activity-feed {
+    display: grid;
+    gap: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-top: 1px solid var(--sl-color-hairline-light);
+  }
+
+  .activity-feed li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'meta link'
+      'summary link';
+    column-gap: 1.5rem;
+    row-gap: 0.4rem;
+    padding: 1.15rem 0;
+    border-bottom: 1px solid var(--sl-color-hairline-light);
+  }
+
+  .release-meta {
+    grid-area: meta;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    font-size: var(--sl-text-xs);
+    color: var(--sl-color-gray-3);
+  }
+
+  .release-version {
+    font-family: var(--sl-font-mono);
+    font-size: var(--sl-text-sm);
+    font-weight: 600;
+    color: var(--sl-color-white);
+  }
+
+  .release-state {
+    border: 1px solid var(--sl-color-hairline-light);
+    border-radius: 999rem;
+    padding: 0 0.45rem;
+    font-size: var(--sl-text-2xs);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+
+  time {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .release-category {
+    border-radius: 999rem;
+    padding: 0.05rem 0.5rem;
+    font-size: var(--sl-text-2xs);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--sl-color-gray-2);
+    background: var(--sl-color-gray-6);
+  }
+
+  .release-category.added,
+  .release-category.release {
+    color: var(--sl-color-accent-high);
+    background: var(--sl-color-accent-low);
+  }
+
+  .release-category.fixed {
+    color: var(--sl-color-green-high);
+    background: color-mix(in srgb, var(--sl-color-green) 14%, transparent);
+  }
+
+  .release-category.breaking,
+  .release-category.changed {
+    color: var(--sl-color-orange-high);
+    background: color-mix(in srgb, var(--sl-color-orange) 14%, transparent);
+  }
+
+  .release-summary {
+    grid-area: summary;
+    margin: 0;
+    color: var(--sl-color-gray-2);
+    font-size: var(--sl-text-sm);
+    line-height: 1.6;
+    max-width: 60ch;
+  }
+
+  .release-link {
+    grid-area: link;
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: var(--sl-text-sm);
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .release-link span {
+    transition: transform 120ms ease;
+  }
+
+  .release-link:hover span {
+    transform: translateX(2px);
+  }
+
+  @media (max-width: 40rem) {
+    .activity-feed li {
+      grid-template-columns: 1fr;
+      grid-template-areas:
+        'meta'
+        'summary'
+        'link';
+    }
+
+    .release-link {
+      justify-self: start;
+      margin-top: 0.25rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .release-link span {
+      transition: none;
+    }
+  }
+</style>

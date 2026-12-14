@@ -1,4 +1,7 @@
-# CLI
+---
+title: CLI
+description: Local palette and template commands, plus the daemon commands served over JSON-RPC.
+---
 
 `wallflux` has two kinds of commands: **local** ones that run in your process and
 need no daemon (palette generation, JSON export, template rendering and the

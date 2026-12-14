@@ -1,0 +1,92 @@
+---
+// Starlight's theme picker, with Dark selected when no preference is stored.
+// The default is intentionally not "Auto": the site is dark-first and should
+// not follow a light system preference on the first visit.
+import { Icon } from '@astrojs/starlight/components';
+import Select from '@astrojs/starlight/components/Select.astro';
+---
+
+<starlight-theme-select>
+  <Select
+    label={Astro.locals.t('themeSelect.accessibleLabel')}
+    options={[
+      { label: Astro.locals.t('themeSelect.dark'), selected: true, value: 'dark' },
+      { label: Astro.locals.t('themeSelect.light'), selected: false, value: 'light' },
+      { label: Astro.locals.t('themeSelect.auto'), selected: false, value: 'auto' },
+    ]}
+    width="6.25em"
+  >
+    <Fragment slot="icon">
+      <Icon name="moon" class="sl-theme-icon-dark" />
+      <Icon name="sun" class="sl-theme-icon-light" />
+      <Icon name="laptop" class="sl-theme-icon-auto" />
+    </Fragment>
+  </Select>
+</starlight-theme-select>
+
+<script
+  is:inline
+  set:html={`(() => {
+    const theme = (typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme'));
+    if (theme) document.querySelectorAll('starlight-theme-select select').forEach((s) => { s.value = theme; });
+  })();`}
+></script>
+
+<style>
+  @layer starlight.components {
+    starlight-theme-select:has([value='dark']:not(:checked)) :global(.sl-theme-icon-dark),
+    starlight-theme-select:has([value='light']:not(:checked)) :global(.sl-theme-icon-light),
+    starlight-theme-select:has([value='auto']:not(:checked)) :global(.sl-theme-icon-auto) {
+      display: none;
+    }
+  }
+</style>
+
+<script>
+  type Theme = 'auto' | 'dark' | 'light';
+
+  const storageKey = 'starlight-theme';
+
+  /** Read the stored preference. Only an explicit empty/auto value means Auto. */
+  const loadTheme = (): Theme => {
+    const stored = typeof localStorage !== 'undefined' ? localStorage.getItem(storageKey) : null;
+    if (stored === 'light' || stored === 'dark') return stored;
+    if (stored === 'auto' || stored === '') return 'auto';
+    return 'dark';
+  };
+
+  /** Store the preference. Auto is stored as 'auto', not an empty string. */
+  function storeTheme(theme: Theme): void {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(storageKey, theme);
+  }
+
+  const getPreferredColorScheme = (): Theme =>
+    matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+
+  function onThemeChange(theme: Theme): void {
+    document.querySelectorAll<HTMLSelectElement>('starlight-theme-select select').forEach((select) => {
+      select.value = theme;
+    });
+    document.documentElement.dataset.theme = theme === 'auto' ? getPreferredColorScheme() : theme;
+    storeTheme(theme);
+  }
+
+  matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+    if (loadTheme() === 'auto') onThemeChange('auto');
+  });
+
+  class StarlightThemeSelect extends HTMLElement {
+    constructor() {
+      super();
+      onThemeChange(loadTheme());
+      this.querySelector('select')?.addEventListener('change', (event) => {
+        if (event.currentTarget instanceof HTMLSelectElement) {
+          const value = event.currentTarget.value;
+          onThemeChange(value === 'dark' || value === 'light' ? value : 'auto');
+        }
+      });
+    }
+  }
+
+  customElements.define('starlight-theme-select', StarlightThemeSelect);
+</script>

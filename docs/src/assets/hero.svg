@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" width="400" height="400" fill="none" role="img" aria-label="A wallpaper becoming a palette and then a rendered template">
+  <defs>
+    <clipPath id="wallpaper">
+      <rect x="56" y="24" width="288" height="148" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <!-- wallpaper -->
+  <rect x="56" y="24" width="288" height="148" rx="14" fill="#6f8cf2" fill-opacity="0.08" stroke="#6f8cf2" stroke-opacity="0.55" stroke-width="1.5"/>
+  <g clip-path="url(#wallpaper)">
+    <circle cx="112" cy="72" r="15" stroke="#8d99ab" stroke-width="1.5"/>
+    <path d="M56 146 128 94l46 38 40-26 94 48 36-18v48H56Z" fill="#6f8cf2" fill-opacity="0.10"/>
+    <path d="M56 150 128 98l46 38 40-26 94 48 36-18" stroke="#8d99ab" stroke-width="1.5" stroke-linejoin="round"/>
+  </g>
+
+  <!-- connector -->
+  <path d="M200 180v22" stroke="#8d99ab" stroke-width="1.5"/>
+  <path d="m194 197 6 6 6-6" stroke="#8d99ab" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- palette -->
+  <rect x="56" y="214" width="288" height="92" rx="14" fill="#6f8cf2" fill-opacity="0.06" stroke="#8d99ab" stroke-opacity="0.55" stroke-width="1.5"/>
+  <circle cx="112" cy="260" r="15" fill="#6f8cf2"/>
+  <circle cx="156" cy="260" r="15" fill="#6f8cf2" fill-opacity="0.62"/>
+  <circle cx="200" cy="260" r="15" fill="#8d99ab"/>
+  <circle cx="244" cy="260" r="15" fill="#8d99ab" fill-opacity="0.55"/>
+  <circle cx="288" cy="260" r="15" stroke="#8d99ab" stroke-width="1.5"/>
+  <path d="M96 288h208" stroke="#8d99ab" stroke-opacity="0.4" stroke-width="1.5" stroke-linecap="round"/>
+
+  <!-- connector -->
+  <path d="M200 314v22" stroke="#8d99ab" stroke-width="1.5"/>
+  <path d="m194 331 6 6 6-6" stroke="#8d99ab" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- rendered file -->
+  <rect x="116" y="348" width="168" height="36" rx="10" fill="#6f8cf2" fill-opacity="0.08" stroke="#6f8cf2" stroke-opacity="0.55" stroke-width="1.5"/>
+  <path d="M136 360h64M136 371h96" stroke="#8d99ab" stroke-width="1.5" stroke-linecap="round"/>
+  <rect x="238" y="356" width="26" height="20" rx="4" stroke="#8d99ab" stroke-width="1.5"/>
+</svg>

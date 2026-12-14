@@ -6,7 +6,8 @@
 //! - notifications: `{"jsonrpc":"2.0","method":"wallpaper.changed","params":{...}}`
 //!
 //! Method names, params and result shapes are part of Wallflux's public API and
-//! are documented in `docs/ipc.md`. The transport here only frames them.
+//! are documented in `docs/src/content/docs/reference/ipc.md`. The transport
+//! here only frames them.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};

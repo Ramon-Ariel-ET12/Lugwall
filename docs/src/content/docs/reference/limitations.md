@@ -1,4 +1,7 @@
-# Limitations
+---
+title: Limitations
+description: "Current boundaries: compositor support, optional tools, one palette at a time and verification scope."
+---
 
 What Wallflux does not claim, and where the verification stopped. Nothing here is
 a plan; it is the current boundary.
@@ -28,7 +31,7 @@ a plan; it is the current boundary.
 - **The palette is Wallflux's own Material-style construction**, not a
   byte-for-byte reproduction of Material You or of any other tool. Roles,
   ranges and the base16 mapping are documented in
-  [palette-mapping.md](palette-mapping.md).
+  [Palette mapping](../../guides/palette/).
 - **Wallflux writes files; it does not reload applications.** A `post_hook` is
   how a bar, terminal or compositor is told to re-read its colors. Which file a
   program reads, and whether it needs a reload signal, is up to the entry you

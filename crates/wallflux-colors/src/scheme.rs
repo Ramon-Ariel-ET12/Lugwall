@@ -3,7 +3,7 @@
 //!
 //! All conversions live in [`crate::rgb`]; this module decides *which* tones a
 //! palette uses. The formulas are textbook tonal construction, documented in
-//! `docs/palette-mapping.md`.
+//! `docs/src/content/docs/guides/palette.md`.
 
 use std::collections::BTreeMap;
 

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 420" width="900" height="420" fill="none" role="img" aria-label="wallflux-core is shared by the wallpaper and colors engines; the wallflux application layer links both engines">
+  <style>
+    .box { fill: #f6f8fa; stroke: #d6dbe4; stroke-width: 1.5; }
+    .engine { stroke: #3f62d9; }
+    .title { fill: #1d232d; font-family: Inter, system-ui, sans-serif; font-size: 19px; font-weight: 600; }
+    .sub { fill: #5b6676; font-family: Inter, system-ui, sans-serif; font-size: 13px; }
+    .arrow { stroke: #8a94a4; stroke-width: 1.5; }
+  </style>
+
+  <!-- core -->
+  <rect class="box" x="310" y="20" width="280" height="78" rx="12"/>
+  <text class="title" x="450" y="52" text-anchor="middle">wallflux-core</text>
+  <text class="sub" x="450" y="76" text-anchor="middle">config · XDG paths · media kind</text>
+
+  <!-- engines -->
+  <rect class="box engine" x="70" y="166" width="330" height="88" rx="12"/>
+  <text class="title" x="235" y="200" text-anchor="middle">wallflux-wallpaper</text>
+  <text class="sub" x="235" y="226" text-anchor="middle">assignments · transitions · surfaces</text>
+
+  <rect class="box engine" x="500" y="166" width="330" height="88" rx="12"/>
+  <text class="title" x="665" y="200" text-anchor="middle">wallflux-colors</text>
+  <text class="sub" x="665" y="226" text-anchor="middle">extraction · palettes · templates</text>
+
+  <!-- app -->
+  <rect class="box" x="280" y="322" width="340" height="78" rx="12"/>
+  <text class="title" x="450" y="354" text-anchor="middle">wallflux</text>
+  <text class="sub" x="450" y="378" text-anchor="middle">CLI · pipeline · daemon · state</text>
+
+  <!-- edges -->
+  <path class="arrow" d="M235 166v-34h215v-34"/>
+  <path class="arrow" d="M665 166v-34H450"/>
+  <path class="arrow" d="M235 322v-34h215v-34"/>
+  <path class="arrow" d="M665 322v-34H450"/>
+
+  <!-- arrow heads -->
+  <path class="arrow" d="m444 104 6-6 6 6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path class="arrow" d="m444 260 6-6 6 6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

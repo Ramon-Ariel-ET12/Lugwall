@@ -1,4 +1,7 @@
-# Templates
+---
+title: Templates
+description: Render text templates from the generated palette, with hooks, filters and a user/system catalog.
+---
 
 A template is a UTF-8 text file with `{{ … }}` keywords. Wallflux resolves them
 against the generated palette and writes the result to the destination declared
@@ -31,10 +34,12 @@ set -g status-style "fg={{ colors.primary.hex }}"
 {% endif %}
 ```
 
+:::danger
 An **undefined variable is an error** (`template '<name>': undefined value`), so
 a typo like `{{ colors.primry.hex }}` fails loudly instead of writing an empty
 string into your theme. Text that merely contains `{{` is fine: write it as
 `{{ "{{" }}` when the target format needs a literal.
+:::
 
 ## Context
 
@@ -100,7 +105,7 @@ inverse_surface inverse_on_surface inverse_primary shadow scrim
 ```
 
 `base16` carries the classic 16 slots (`base00` … `base0F`) derived from those
-roles; see [palette-mapping.md](palette-mapping.md).
+roles; see [Palette mapping](../palette/).
 
 ### Filters
 
@@ -137,8 +142,17 @@ post_hook = "hyprctl reload"
 
 Hooks may use the template context too:
 `post_hook = "hyprctl keyword general:col.active_border 'rgba({{ colors.primary.hex_stripped }}ee)'"`.
-A failing hook is reported (`hooks` component) but never fails the render.
-Hooks time out after 10 seconds and take their whole process group with them.
+
+:::note
+Hooks run only when the rendered bytes changed, so a reload hook is free on an
+unchanged wallpaper. A failing hook is reported (`hooks` component) but never
+fails the render.
+:::
+
+:::caution
+Hooks time out after 10 seconds and take their whole process group with them. A
+slow hook delays the next chain, because publishing is serialised.
+:::
 
 An entry with no `output_path` is an **include-only partial**: it is compiled and
 renderable from another entry, but never written:

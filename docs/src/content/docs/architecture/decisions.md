@@ -1,0 +1,119 @@
+---
+title: Design decisions
+description: The constraints that shaped Wallflux's crate boundaries, data formats and daemon behaviour.
+---
+
+These are the decisions that explain the shape of the code. Each one lists the
+reason and the consequence you will notice while using or changing Wallflux.
+
+## Two engines that do not know each other
+
+**Decision.** `wallflux-wallpaper` and `wallflux-colors` depend only on
+`wallflux-core`. The `wallflux` application layer is the only crate that links
+both.
+
+**Why.** The color engine has no desktop knowledge: it extracts a palette and
+renders text files. The wallpaper engine has no palette knowledge. Keeping the
+edge out lets local commands use colors without a daemon or a compositor, and it
+keeps a presentation bug from bending the color model.
+
+**Consequence.** A feature that spans both engines (the wallpaper → palette →
+templates chain) belongs in `wallflux`, not in either engine.
+
+## Files are declared, never assumed
+
+**Decision.** There are no built-in theme targets. A file is rendered only
+because a `[templates.<name>]` entry exists, and the entry names both the source
+and the destination.
+
+**Why.** Wallflux knows how to render text for a palette; it does not know which
+stylesheet a bar, terminal or compositor reads, or whether that program needs a
+reload signal. A compiled-in table of GTK/KDE/Qt outputs would encode another
+application's layout and go stale.
+
+**Consequence.** An empty configuration writes nothing. `post_hook` is how a
+program is told to re-read its colors, and the entry author decides it.
+
+## Template errors are loud
+
+**Decision.** Templates use MiniJinja with strict undefined values. An unknown
+variable fails the entry with `template '<name>': undefined value`. The file
+renderer and the string renderer (`wallflux palette render`) share the same
+environment.
+
+**Why.** A silently empty string produces a theme that looks broken with no
+error. A typo must fail before it overwrites a working file.
+
+**Consequence.** A bad template fails only its own entry; the palette JSON and
+the other entries are kept.
+
+## `palette.json` is the contract
+
+**Decision.** The exported palette document is exactly the template context.
+`Palette::from_json` reads it back, so templates can be regenerated without
+reading the image again.
+
+**Why.** One serialized document makes palette extraction, template rendering and
+the daemon agree on what "the current palette" means. It can be inspected,
+copied or edited.
+
+**Consequence.** Changes to the document are user-visible API changes: role
+names, base16 slots and their representations must be documented in
+[Palette mapping](../../guides/palette/) and tested for round-trip.
+
+## The CLI owns the daemon
+
+**Decision.** `wallflux` is the command surface, including
+`daemon run|restart|status|stop`. `wallfluxd` takes options only and never a
+command.
+
+**Why.** One interface avoids two implementations of the same verb. Keeping a
+distinct process name still makes the long-running process identifiable in `ps`,
+`pgrep`, systemd and logs.
+
+**Consequence.** `wallflux daemon run` spawns `wallfluxd --foreground` with a
+readiness pipe and exits with the child's real startup outcome. The user unit
+runs `wallfluxd --foreground` directly so systemd can supervise it. Run one or
+the other, not both.
+
+## Surfaces stay on their creating thread
+
+**Decision.** The daemon owns one layer-shell surface per output, created and
+painted on the same thread. Every paint is queued to that thread.
+
+**Why.** Painting a Wayland surface from another thread does not reach the
+screen. The workspace watcher and the pipeline worker therefore only signal; they
+never paint directly.
+
+**Consequence.** Shutdown stops the paint thread first, then external players, so
+no player is orphaned. A paint blocked in a hook is skipped after the short stop
+timeout.
+
+## One paint per workspace switch
+
+**Decision.** A switch paints once, with the configured
+`[wallpaper] transition`. The daemon's post-switch re-asserts use a cut and only
+run when the monitor is not already showing the target.
+
+**Why.** The compositor already animates the switch. A second full paint replays
+the transition after the workspace has changed, which reads as an extra slide.
+The re-asserts exist to correct a frame the compositor replaced with its
+pre-switch snapshot; they must not animate.
+
+**Consequence.** Clients that want fresh colors after a switch must call
+`wallflux palette generate`, not `wallflux set`. A transition cut short by a new
+request marks the monitor incomplete so the next repaint cannot skip it.
+
+## Publishing is serialised
+
+**Decision.** The worker, the startup pass and `theme set` share one publish
+lock. Every chain gets a monotonic `seq` that is persisted with the last summary
+and carried by events.
+
+**Why.** `palette.json`, the rendered files and the daemon's in-memory palette
+must never describe different wallpapers. Clients need to order notifications
+across a daemon restart.
+
+**Consequence.** A slow hook delays the next chain, and two processes (the
+daemon plus a local `palette generate`) can still race because the lock cannot
+cover another process. See [Limitations](../../reference/limitations/).

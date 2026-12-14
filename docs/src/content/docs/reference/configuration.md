@@ -1,4 +1,7 @@
-# Configuration
+---
+title: Configuration
+description: Every config.toml key, its default, and the environment variables that override it.
+---
 
 One file: `$XDG_CONFIG_HOME/wallflux/config.toml` (default
 `~/.config/wallflux/config.toml`). `$WALLFLUX_CONFIG` overrides the path. A
@@ -7,6 +10,13 @@ valid.
 
 Paths: a leading `~` is expanded against `$HOME`, an absolute path is kept, and a
 relative path is resolved against the directory holding `config.toml`.
+
+:::note
+Unknown keys are ignored so an old configuration keeps loading. Values the
+loader validates (for example `palette.contrast`) are errors, and
+`duration_ms` is clamped to 50..2000. Use `wallflux config get <key>` to see the
+effective value and where it came from.
+:::
 
 `wallflux config get [key]` prints every effective value with its origin
 (`file:…`, `env`, `default`); an unknown key is an error (exit 2).
@@ -67,6 +77,12 @@ re-applies the palette by calling `set` again would replay the animation after
 the workspace had changed, so the palette has to be regenerated with
 `wallflux palette generate`, which writes the JSON and templates without
 painting.
+
+:::caution
+`pre_hook` and `post_hook` run with `sh -c`, time out after 10 seconds, and take
+their whole process group with them. Hooks fire only when the rendered bytes
+change, but a slow hook delays the next publish.
+:::
 
 `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_DIRS` and `XDG_RUNTIME_DIR` are
 honoured as usual (the system template directories come from `XDG_DATA_DIRS`,

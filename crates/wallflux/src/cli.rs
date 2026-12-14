@@ -964,7 +964,7 @@ fn pretty_templates(value: &Value) -> String {
         if names.is_empty() {
             lines.push(
                 "available defaults: none (no system template directory found; see \
-                 docs/templates.md)"
+                 the Templates guide in the documentation)"
                     .into(),
             );
         } else {

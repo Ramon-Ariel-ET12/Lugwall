@@ -1,6 +1,7 @@
 # Wallflux — wallpaper, palette and template engine
 
 [![CI](https://github.com/Ramon-Ariel-ET12/Wallflux/actions/workflows/ci.yml/badge.svg)](https://github.com/Ramon-Ariel-ET12/Wallflux)
+[![Docs](https://github.com/Ramon-Ariel-ET12/Wallflux/actions/workflows/docs.yml/badge.svg)](https://github.com/Ramon-Ariel-ET12/Wallflux/actions/workflows/docs.yml)
 
 Wallflux paints wallpapers, derives a color palette from them, exports it as
 JSON, and renders your text templates with it. It is two engines and a thin
@@ -14,6 +15,21 @@ There are no built-in theme targets. A file is written only because you declared
 a `[templates.<name>]` entry for it, and the template it renders is ordinary text
 you can edit, delete or restore.
 
+## Documentation
+
+The full documentation is published at
+<https://ramon-ariel-et12.github.io/Wallflux/>:
+
+- [Installation](https://ramon-ariel-et12.github.io/Wallflux/getting-started/installation/)
+- [Quick start](https://ramon-ariel-et12.github.io/Wallflux/getting-started/quick-start/)
+- [Wallpapers](https://ramon-ariel-et12.github.io/Wallflux/guides/wallpapers/), [Palette](https://ramon-ariel-et12.github.io/Wallflux/guides/palette/), [Templates](https://ramon-ariel-et12.github.io/Wallflux/guides/templates/)
+- [Architecture](https://ramon-ariel-et12.github.io/Wallflux/architecture/overview/), [Design decisions](https://ramon-ariel-et12.github.io/Wallflux/architecture/decisions/)
+- [Configuration reference](https://ramon-ariel-et12.github.io/Wallflux/reference/configuration/), [CLI](https://ramon-ariel-et12.github.io/Wallflux/reference/cli/), [IPC](https://ramon-ariel-et12.github.io/Wallflux/reference/ipc/)
+- [Changelog](https://ramon-ariel-et12.github.io/Wallflux/changelog/)
+
+The source of every page is under `docs/src/content/docs/`. The site is built
+with Astro/Starlight and Bun; see [Build the documentation](#build-the-documentation).
+
 ## Status
 
 Working end to end: per-monitor and per-workspace wallpapers with animated
@@ -22,7 +38,7 @@ export, content-addressed caching, the template engine with hooks, the template
 catalog (system defaults, user copies, seeding, restore, fallback), the daemon
 with its IPC and events, and the CLI.
 
-Known boundaries are documented in [docs/limitations.md](docs/limitations.md):
+Known boundaries are documented in [Limitations](https://ramon-ariel-et12.github.io/Wallflux/reference/limitations/):
 live pixels need Hyprland with the `live` feature, animated wallpapers need
 `mpvpaper`, and a video's first frame needs `ffmpeg`.
 
@@ -37,8 +53,8 @@ crates/
                        template engine + template catalog
   wallflux             application layer: workflow, daemon, IPC, state, CLI
 assets/templates/      the default template examples (installed system-wide)
-docs/                  architecture, configuration, templates, cli, ipc,
-                       palette-mapping, installation, limitations
+docs/                  Astro Starlight documentation site
+  src/content/docs/    the documentation pages (Markdown and MDX)
 ```
 
 ## Install on Arch Linux
@@ -55,7 +71,7 @@ the default templates to `/usr/share/wallflux/templates/`. Optional dependencies
 (`mpvpaper`, `ffmpeg`, `hyprland`) enable animated wallpapers, video palettes and
 workspace-following; a missing one is reported, never fatal.
 
-See [docs/installation.md](docs/installation.md) for building from source and the
+See [Installation](https://ramon-ariel-et12.github.io/Wallflux/getting-started/installation/) for building from source and the
 systemd user unit.
 
 ## Quick start
@@ -104,7 +120,7 @@ output_path = "~/.config/hypr/generated/colors.conf"
 post_hook = "hyprctl reload"
 ```
 
-Full reference: [docs/configuration.md](docs/configuration.md). Examples for GTK,
+Full reference: [Configuration](https://ramon-ariel-et12.github.io/Wallflux/reference/configuration/). Examples for GTK,
 Qt, KDE, Hyprland, Waybar, kitty, foot, alacritty, zellij, tmux, a shell palette
 and a JSON palette ship in `assets/templates/`.
 
@@ -134,7 +150,7 @@ Lookup order for a template with no `input_path`:
 
 Your copies are never overwritten; deleting one falls back to the default;
 `wallflux template init` seeds the defaults and `wallflux template restore <file>`
-puts one back. See [docs/templates.md](docs/templates.md).
+puts one back. See [Templates](https://ramon-ariel-et12.github.io/Wallflux/guides/templates/).
 
 ## Palette JSON
 
@@ -157,6 +173,22 @@ cargo fmt --all --check
 Requirements: Rust 1.88+. No system Wayland library is linked (pure-Rust
 `wayland-client`).
 
+### Build the documentation
+
+The site uses [Astro](https://astro.build) with
+[Starlight](https://starlight.astro.build) and Bun. Content lives in
+`docs/src/content/docs/`; the sidebar is declared in `docs/astro.config.mjs`.
+
+```bash
+bun install
+bun run docs:dev       # local server with live reload
+bun run docs:build     # static site in docs/dist/
+bun run docs:preview   # serve the built site
+```
+
+A pull request that touches the documentation runs the same build; pushes to
+`master` deploy it to GitHub Pages.
+
 ## Daemon
 
 `wallflux daemon run` starts the daemon detached and returns once the socket is
@@ -168,7 +200,7 @@ the ones published. Everything else (palette generation, JSON, templates,
 configuration reads) runs in your process.
 
 IPC: JSON-RPC 2.0 over `$XDG_RUNTIME_DIR/wallflux/wallflux.sock` — see
-[docs/ipc.md](docs/ipc.md).
+[IPC](https://ramon-ariel-et12.github.io/Wallflux/reference/ipc/).
 
 ## Inspiration and acknowledgments
 

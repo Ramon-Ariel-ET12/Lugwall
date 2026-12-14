@@ -1,4 +1,10 @@
-# Installation
+---
+title: Installation
+description: Install Wallflux from the AUR or build both binaries from source.
+---
+
+Wallflux ships two binaries: `wallflux` (the CLI) and `wallfluxd` (the daemon
+process). Install one of the AUR packages or build them from source.
 
 ## Arch Linux
 
@@ -19,14 +25,18 @@ Both provide and conflict with `wallflux`. Either one installs:
 | `/usr/share/doc/wallflux/config.toml.example` | commented reference, never copied over your config |
 | `/usr/share/doc/wallflux/`, `/usr/share/licenses/wallflux/` | docs and MIT license |
 
+:::note
 Optional dependencies: `mpvpaper` (animated wallpapers), `ffmpeg` (a video's
 first frame for the palette), `hyprland` (workspace-aware repaints). A missing
 tool only disables that step; it is reported, never fatal.
+:::
 
+:::caution
 The package owns `/usr/bin`. If you previously symlinked a development build into
 `~/.local/bin` (`ln -s ~/Projects/Wallflux/target/release/wallflux{,d} …`),
 remove those links: `~/.local/bin` comes first in `PATH`, so they silently shadow
 the package and pin your session to whatever is in `target/release`.
+:::
 
 Removing the package leaves everything Wallflux wrote into your home directory in
 place (`palette.json`, the assignment files, the rendered templates and your
@@ -67,13 +77,8 @@ data, `WALLFLUX_SYSTEM_TEMPLATES_DIR` points the catalog at any directory;
 
 ## First run
 
-```bash
-wallflux template init                     # copy the default templates
-$EDITOR ~/.config/wallflux/config.toml     # declare the files you want written
-wallflux palette generate ~/walls/hero.jpg # palette + palette.json + templates
-wallflux daemon run                        # start the daemon
-wallflux status
-```
+Continue with the [quick start](../quick-start/): it starts the daemon, paints a
+wallpaper and renders a first template.
 
 `config.toml` starts empty; `packaging/config.toml.example` is a commented
 reference with one `[templates.<name>]` block per desktop technology. Wallflux

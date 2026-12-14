@@ -1,0 +1,117 @@
+# Changelog
+
+All notable changes to Wallflux are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+Version 0.2.3 is in the tree but not tagged yet.
+
+### Changed
+
+- `[wallpaper] transition` is the animation of every paint again: an explicit
+  `set`, a preview and a workspace switch. The `switch_transition` key added in
+  0.2.2 has been removed; `transition: "none"` still snaps.
+
+### Fixed
+
+- A workspace switch no longer slides the wallpaper a second time when the
+  palette is regenerated after the switch. Clients must refresh colors with
+  `wallflux palette generate` instead of calling `wallflux set` again.
+- `wallflux palette generate` honours a persisted `wallflux theme set`
+  override, so regenerating a palette cannot flip the light/dark variant the
+  daemon was told to keep.
+- `--debug` now traces `set`, `preview` and `preview-clear`, so a paint coming
+  from a client is visible in the log.
+
+### Packaging
+
+- `wallflux-bin` checksums are reset to `SKIP` for an unreleased tree, and the
+  release-assets job names that mistake instead of failing on a missing
+  download.
+
+## [0.2.2] - 2026-12-10
+
+### Added
+
+- `[wallpaper] switch_transition` (and `WALLFLUX_SWITCH_TRANSITION`) to animate
+  event-driven workspace repaints separately from an explicit `set`. This
+  option was removed again in 0.2.3; `transition` drives every paint.
+
+### Fixed
+
+- CI installs the real package when `makepkg` also produces a debug split
+  package.
+
+## [0.2.1] - 2026-12-10
+
+### Fixed
+
+- A workspace switch no longer replays the configured slide transition after
+  the compositor has already moved the workspace. Event-driven repaints cut;
+  an explicit `set` keeps the configured transition. A regression test counts
+  backend frames: one for a switch, many for a set.
+- `wallflux-git` produces a usable version on a tag-less or shallow clone by
+  falling back to the commit count instead of an empty `git describe`.
+
+### Changed
+
+- The release-assets job compares source trees between the tag and the tested
+  commit instead of requiring the tag to point at that exact commit.
+
+## [0.2.0] - 2026-12-10
+
+This release restructured the project around two engines and made the CLI the
+only user-facing interface. It changes configuration, packaging and the IPC
+surface.
+
+### Changed
+
+- **Breaking:** the workspace is four crates instead of eight:
+  `wallflux-core`, the independent engines `wallflux-wallpaper` and
+  `wallflux-colors`, and the `wallflux` application layer.
+- **Breaking:** `wf_theme` and its desktop integrations are gone. Wallflux no
+  longer applies themes itself: a `[templates.<name>]` entry declares the file
+  to render and where to write it.
+- **Breaking:** the `palette.get`, `palette.render`, `theme.apply`,
+  `template.list` and `config.get` RPCs were removed. Palette generation, JSON
+  export, template rendering and configuration reads are local CLI commands.
+- **Breaking:** `[daemon] autostart_theme` and `[palette] mode` were removed.
+  `[theme] variant_mode` is the single light/dark decision.
+- **Breaking:** AUR packaging split into `wallflux-bin` (prebuilt release
+  asset) and `wallflux-git` (builds `master`). Both provide and conflict with
+  `wallflux`.
+- `wallfluxd` accepts options only. `wallflux` owns the daemon lifecycle:
+  `daemon run`, `daemon restart` (new), `daemon status`, `daemon stop`.
+
+### Added
+
+- Palette extraction from images, GIFs and video first frames, the JSON palette
+  export/import, and a content-addressed palette cache.
+- The template catalog with user/system precedence, seeding, restore, per-entry
+  errors, hooks and a test that renders every shipped template.
+- 17 default template examples installed to
+  `/usr/share/wallflux/templates/`.
+- A daemon startup pass that primes and paints the visible workspace, so a
+  restart no longer leaves the background blank, plus a publish lock so the
+  worker, startup and `theme set` cannot interleave.
+- `packaging/release.sh` builds and verifies the release asset, refreshes the
+  `wallflux-bin` checksum and both `.SRCINFO` files, and supports a `--dev`
+  mode for CI.
+
+## [0.1.0] - 2026-12-09
+
+### Added
+
+- Initial release: wallpaper assignments with animated playback, a
+  layer-shell backend, palette generation and caching, theme rendering and
+  application, a JSON-RPC daemon, a CLI, events, and an Arch package.
+- Documentation for architecture, configuration, IPC, palette mapping,
+  integrations and known limitations.
+
+[Unreleased]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.2...master
+[0.2.2]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Ramon-Ariel-ET12/Wallflux/releases/tag/v0.1.0

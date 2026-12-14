@@ -1,20 +1,20 @@
-# Architecture
+---
+title: System overview
+description: The four crates behind Wallflux, the two engines and the daemon lifecycle.
+---
+
+import { Image } from 'astro:assets';
+import architectureDark from '../../../assets/architecture-dark.svg';
+import architectureLight from '../../../assets/architecture-light.svg';
 
 Wallflux is four crates: a small shared foundation, two domain engines, and a
 thin application layer. The engines do not depend on each other.
 
-```text
-wallflux-core        configuration, XDG paths, media classification
-    ▲         ▲
-    │         │
-wallflux-    wallflux-
-wallpaper    colors        (no edge between the two)
-    ▲         ▲
-    └────┬────┘
-      wallflux          application layer: CLI, color pipeline glue, daemon
+<figure class="architecture-figure">
+  <Image src={architectureDark} alt="wallflux-core is shared by wallflux-wallpaper and wallflux-colors; the wallflux application layer links both engines" class="light:sl-hidden" loading="lazy" />
+  <Image src={architectureLight} alt="wallflux-core is shared by wallflux-wallpaper and wallflux-colors; the wallflux application layer links both engines" class="dark:sl-hidden" loading="lazy" />
+</figure>
 
-binaries: wallflux (CLI)  wallfluxd (daemon)
-```
 
 | Crate | Responsibility |
 |---|---|
