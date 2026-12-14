@@ -1,0 +1,82 @@
+---
+title: IPC
+description: Métodos y eventos JSON-RPC 2.0 servidos por el demonio en un socket Unix.
+---
+
+Solo los comandos que necesitan el demonio en ejecución se sirven por IPC. La
+generación de paletas, la exportación JSON, el renderizado de plantillas y la
+lectura de configuración son trabajo local de la CLI y no tienen método RPC.
+
+Ruta del socket: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, modo `0600`. Sin
+`XDG_RUNTIME_DIR` cae a `$HOME/.cache/wallflux/wallflux.sock` y después a
+`$TMPDIR/wallflux.sock`. Un archivo de socket obsoleto solo se reemplaza cuando
+ningún demonio vivo responde a `ping`.
+
+:::note
+El acceso se controla con el modo `0600` del socket; no hay una capa de
+autenticación separada. El transporte es UTF-8, **un objeto JSON por línea**, en
+ambas direcciones. Un cliente debe enmarcar cada petición en su propia línea.
+:::
+
+- Petición: `{"jsonrpc":"2.0","id":1,"method":"status","params":{}}`
+  (`params` puede omitirse; `id` se devuelve).
+- Respuesta: `{"jsonrpc":"2.0","id":1,"result":{…}}` o
+  `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"…",
+  "data":{"stage":"palette"}}}`.
+- Notificación (servidor→cliente): `{"jsonrpc":"2.0","method":"palette.changed",
+  "params":{…}}`. Los eventos de cadena llevan un `seq` monotónico;
+  `engine.status_changed` no.
+
+Códigos de error: `-32700` parseo, `-32601` método desconocido, `-32602` parámetros
+inválidos, `-32000` fallo del motor (`data.stage` es `wallpaper` o `theme`; un
+fallo de la etapa de color se informa con el evento `pipeline.failed` con
+`stage:"color"`).
+
+## Métodos
+
+| Método | Parámetros | Resultado |
+|---|---|---|
+| `wallpaper.set` | `{path, monitor?, workspace?="1", wallpaper_only?, only_if_missing?}` | `{applied:[{monitor,workspace}], skipped?:[{monitor,workspace,reason}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
+| `wallpaper.get` | `{monitor?, workspace?}` | `{entries:[{monitor,workspace,path}]}` |
+| `wallpaper.list` | — | `{monitors:[{name,workspaces:{ws:path}}], known_monitors:[…]}` |
+| `wallpaper.transition` | `{name?}` | `{transition}`; un nombre desconocido es `-32602` |
+| `wallpaper.preview` | `{monitor?, path}` | `{ok}` (no se persiste) |
+| `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restaura la asignación) |
+| `theme.get` | — | `{variant, override, variant_mode}` |
+| `theme.set` | `{variant: "dark"\|"light"\|"auto"}` | `{variant, applied, resolved, override}` |
+| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, last_pipeline{…}}` |
+| `cache.info` | — | `{palette{entries,bytes}, posters{…}, palette_json{path,bytes}, state_bytes}` |
+| `cache.clear` | `{scope: "palette"\|"posters"\|"all"}` | `{removed}` |
+| `daemon.reload` | — | `{ok}` |
+| `daemon.quit` | — | `{ok}` (responde primero y después se apaga) |
+| `events.subscribe` | `{events?:[…]}` (vacío = todos) | `{subscribed:true}`, después notificaciones |
+| `ping` | — | `{pong:true}` |
+
+`wallpaper.set` con `wallpaper_only` pinta y asigna sin generar una paleta ni
+renderizar plantillas, y no publica `palette.changed` / `theme.changed`. Con
+`only_if_missing` no hace nada para un espacio que ya tiene asignación (y lo dice
+en `skipped`).
+
+## Eventos
+
+| Evento | Parámetros |
+|---|---|
+| `wallpaper.changed` | `{monitor,workspace,path,seq}` |
+| `palette.changed` | `{mode,from_cache,seq}` |
+| `theme.changed` | `{variant,partial,seq}` |
+| `engine.status_changed` | `{engine,status}` |
+| `pipeline.failed` | `{stage,detail,seq}` |
+
+Una cadena completa emite `wallpaper.changed`, después `palette.changed` y
+después `theme.changed` (`partial:true` cuando falla una plantilla).
+`engine.status_changed` informa transiciones reales: `{daemon, ready}` después de
+enlazar el socket, `{daemon, reloaded}` después de una recarga correcta,
+`{daemon, stopping}` una vez antes de salir, y `{wallpaper, ready|degraded}`
+cuando cambia la disponibilidad del compositor.
+
+## Ejemplo
+
+```bash
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"status","params":{}}' \
+  | socat - "UNIX-CONNECT:$XDG_RUNTIME_DIR/wallflux/wallflux.sock"
+```

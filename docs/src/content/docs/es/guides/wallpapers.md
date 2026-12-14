@@ -1,0 +1,106 @@
+---
+title: Fondos de pantalla
+description: Asigna, pinta y previsualiza fondos por monitor y por espacio de trabajo.
+---
+
+El motor de fondos responde una pregunta: *qué imagen se ve en esta salida y cómo
+es*. Es dueño de las superficies layer-shell, decodifica y recorta imágenes
+estáticas, anima transiciones y sigue los cambios de espacio de trabajo a través
+del compositor.
+
+## Asignaciones
+
+Cada pintado guarda una asignación, un archivo TOML por monitor:
+
+```toml
+# ~/.config/wallflux/wallpapers/DP-1.toml
+[workspaces]
+"1" = "/home/u/walls/hero.jpg"
+"3" = "/home/u/walls/forest.png"
+```
+
+```bash
+wallflux set ~/walls/hero.jpg                 # espacio 1, primer monitor
+wallflux set ~/walls/hero.jpg -m DP-1 -w 3    # salida y espacio concretos
+wallflux wallpaper get -m DP-1 -w 3
+wallflux wallpaper list
+```
+
+Un espacio de trabajo sin asignación conserva lo que ya está en pantalla. El
+demonio no adivina la imagen de otro espacio, porque eso mostraría un fondo
+equivocado durante una animación del compositor.
+
+El directorio de asignaciones es `[wallpaper] dir`
+(`$XDG_CONFIG_HOME/wallflux/wallpapers` por defecto). Las escrituras son atómicas.
+
+## Qué hace un `set`
+
+```text
+pinta el fondo
+  → extrae una paleta
+    → escribe palette.json
+      → renderiza cada plantilla configurada
+```
+
+`wallflux set --wallpaper-only` termina después de pintar. `--only-if-missing`
+hace que la llamada no haga nada en un espacio que ya tiene asignación, que es lo
+que necesita un barrido de siembra.
+
+:::caution
+Un segundo `set` es un segundo pintado, incluida la transición. Para actualizar
+los colores después de cambiar de espacio de trabajo, ejecuta
+`wallflux palette generate`: regenera el JSON y las plantillas sin volver a pintar.
+:::
+
+## Previsualizaciones
+
+```bash
+wallflux wallpaper preview ~/walls/other.jpg -m DP-1   # no se guarda
+wallflux wallpaper preview-clear -m DP-1               # restaura la asignación
+```
+
+## Transiciones
+
+```toml
+[wallpaper]
+transition = "slide"   # slide | fade | none (alias: cut)
+duration_ms = 200      # 50..2000
+```
+
+`transition` es la animación de cada pintado: un `set` explícito, una
+previsualización y un cambio de espacio de trabajo. `wallflux wallpaper transition
+[slide|fade|none]` imprime o cambia la transición del demonio en ejecución; el
+archivo de configuración es la fuente persistente.
+
+:::note
+El compositor ya anima un cambio de espacio de trabajo. Wallflux pinta exactamente
+una vez para ese cambio, así que la transición es la única animación adicional que
+verás.
+:::
+
+## Cambio de espacio de trabajo
+
+Con Hyprland, el demonio observa
+`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock` y reacciona a
+los eventos `focusedmon`, `workspace`, `moveworkspace`, `monitor*` y
+`createworkspace`; después repinta cada monitor para su espacio visible.
+
+En otro compositor, las asignaciones por monitor y por espacio siguen
+funcionando y se mantienen aplicadas; solo se pierde el seguimiento automático.
+Consulta [Limitaciones](../../reference/limitations/).
+
+## Fondos animados
+
+Los fondos GIF y de vídeo se entregan a `mpvpaper`, una instancia por monitor.
+Wallflux no decodifica vídeo por sí mismo. Un fotograma póster une el cambio y la
+paleta se extrae de ese póster (o de la imagen estática).
+
+Sin `mpvpaper`, una asignación animada se informa como error del motor de fondos;
+las imágenes estáticas no se ven afectadas.
+
+## Modo degradado
+
+Una compilación sin la característica `live`, o una sesión sin un compositor
+compatible, sigue guardando asignaciones, generando paletas y renderizando
+plantillas, pero nada llega a la pantalla. `wallflux status` informa
+`degraded: true` y nombra el backend del fondo.

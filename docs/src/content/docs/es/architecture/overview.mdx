@@ -1,0 +1,100 @@
+---
+title: Visión general del sistema
+description: Los cuatro crates de Wallflux, los dos motores y el ciclo de vida del demonio.
+---
+
+import ArchitectureDiagram from '../../../../components/ArchitectureDiagram.astro';
+
+Wallflux son cuatro crates: una pequeña base compartida, dos motores de dominio y
+una capa de aplicación fina. Los motores no dependen entre sí.
+
+<ArchitectureDiagram />
+
+| Crate | Responsabilidad |
+|---|---|
+| `wallflux-core` | Las estructuras de `config.toml`, las ubicaciones XDG (configuración, caché, el directorio de plantillas del usuario, los directorios de plantillas del sistema, el JSON de paleta), las rutas de la caché/estado de paleta y `MediaKind` (imagen / GIF / vídeo). Sin lógica de motores. |
+| `wallflux-wallpaper` | Asignaciones por monitor y por espacio de trabajo, decodificación y ajuste de imágenes estáticas, mezcla de transiciones, reproducción animada mediante un reproductor externo, el observador de espacios de trabajo de Hyprland y la presentación detrás de `SurfaceBackend` (layer-shell en vivo, o `NullBackend` cuando no hay compositor). |
+| `wallflux-colors` | Extracción de color del primer fotograma de una imagen/GIF/vídeo, generación de paletas (asignaciones oscura + clara, compañero base16 de 16 ranuras), el documento JSON de paleta, la caché de paletas direccionada por contenido y el motor de plantillas: compilar, renderizar, escribir, hooks, además del catálogo de plantillas de usuario/sistema (`seed`, `restore`, fallback). |
+| `wallflux` | La capa de aplicación. Es dueña del flujo (fondo → paleta → JSON → plantillas), del demonio JSON-RPC, del archivo de estado duradero y de la CLI. Es el único crate que enlaza ambos motores. |
+
+## Los dos motores
+
+**Motor de fondos.** Responde una pregunta: *qué imagen se ve en esta salida y
+cómo es*. Las asignaciones viven en un archivo TOML por monitor dentro del
+directorio de fondos. El pintado ocurre en el hilo que creó las superficies
+Wayland (los pintados desde otros hilos nunca llegan a la pantalla), así que la
+capa de aplicación encola cada pintado a ese hilo. Dos reafirmaciones posteriores
+al cambio, espaciadas por un periodo de asentamiento, corrigen un fotograma que la
+animación de espacios de trabajo del compositor sustituyó por su instantánea
+anterior; repintan con un corte y solo cuando el monitor no muestra ya el destino.
+
+**Motor de color.** Responde dos preguntas sin ningún conocimiento del escritorio:
+*qué colores implica esta imagen* y *qué archivos de texto deben escribirse para
+esos colores*. La extracción muestrea un primer fotograma reducido, agrupa píxeles
+por RGB de 5 bits y puntúa cada grupo por población × saturación × preferencia de
+luminosidad media. La generación de paletas deriva ambas asignaciones y el
+compañero base16. El renderizado de plantillas compila cada plantilla configurada
+en un único entorno MiniJinja (para que `{% include %}` funcione entre entradas),
+la renderiza contra el contexto de la paleta, escribe el destino solo cuando
+cambian los bytes y ejecuta los hooks de la entrada cuando eso ocurre.
+
+Una `Palette` es un valor normal. Se serializa a
+`~/.cache/wallflux/palette.json` —el mismo documento contra el que renderizan las
+plantillas— y se puede leer de vuelta con `Palette::from_json`, así que las
+plantillas se pueden regenerar sin volver a leer la imagen.
+
+## La capa de aplicación
+
+El flujo son tres pasos en línea recta:
+
+```text
+motor de fondos: pinta la imagen, informa la ruta a muestrear
+motor de color:  genera una paleta, exporta palette.json, renderiza plantillas
+demonio:         publica eventos, persiste el resultado
+```
+
+La generación de paletas, la exportación JSON, el renderizado de plantillas y la
+lectura de configuración no necesitan el demonio: `wallflux palette generate`,
+`wallflux palette render`, `wallflux template render|list|init|restore` y
+`wallflux config get` se ejecutan en el proceso de quien llama. El demonio existe
+para lo que un proceso puntual no puede hacer: ser dueño de las superficies
+layer-shell, mover fondos animados y seguir los cambios de espacio de trabajo para
+que los colores del espacio visible sean los publicados.
+
+Dentro del demonio, un hilo trabajador es dueño de la cadena
+fondo→paleta→plantillas y del hilo de pintado. Las llamadas concurrentes a
+`wallpaper.set` se agrupan: el trabajador vacía la cola, aplica la petición más
+reciente y responde a todos los que esperan, así que un renderizado lento de
+paleta nunca bloquea el bucle de aceptación IPC.
+
+## Ciclo de vida del demonio
+
+`wallflux daemon run` lo inicia en segundo plano: la CLI lanza `wallfluxd` con
+`--foreground` y una tubería de disponibilidad de una línea, después termina con
+el resultado real de arranque del hijo. Una configuración inválida, un archivo de
+estado ilegible y un socket propiedad de otro demonio llegan al código de salida y
+a stderr de quien llama, así que `wallflux daemon run && wallflux status` no puede
+adelantarse. La disponibilidad se publica después de la paleta y el pintado
+iniciales (con un límite de 10 s), así que un cliente que arranca cuando el comando
+vuelve no puede pintar un respaldo antes del primer pintado del demonio.
+`--foreground` se queda adjunto para systemd. El demonio no tiene comandos
+propios; la CLI es la interfaz.
+
+El apagado está ordenado: se responde primero a `daemon.quit`, después el demonio
+publica `engine.status_changed{daemon,stopping}`, detiene los reproductores
+externos (hijos del demonio), elimina el socket y sale del bucle de aceptación.
+SIGTERM/SIGINT siguen el mismo camino; ningún hilo trabajador llama a
+`process::exit`.
+
+## Modelo de fallos
+
+- Un fallo del fondo aborta la cadena: no se escribe nada.
+- Un fallo de la paleta conserva el fondo: `pipeline.failed{stage:"color"}`.
+- Un fallo de una plantilla conserva el JSON de paleta y las demás plantillas: el
+  componente de renderizado informa qué entradas fallaron
+  (`pipeline.failed{stage:"theme"}`).
+- Un hook que falla o agota su tiempo se informa, nunca es fatal: es un efecto
+  secundario del usuario (recargar una barra), no parte de producir el tema.
+- Cada cadena recibe un `seq` monotónico, persistido con el último resumen y
+  transportado por cada evento, para que los clientes puedan ordenar
+  notificaciones entre reinicios.

@@ -1,8 +1,13 @@
 ---
+interface Category {
+  label: string;
+  tone: 'added' | 'release' | 'fixed' | 'breaking' | 'changed';
+}
+
 interface Release {
   version: string;
   date: string;
-  categories: string[];
+  categories: Category[];
   summary: string;
   href: string;
   unreleased?: boolean;
@@ -13,9 +18,10 @@ interface Props {
 }
 
 const { releases } = Astro.props;
+const es = Astro.currentLocale === 'es';
 
 const formatDate = (date: string) =>
-  new Date(`${date}T00:00:00Z`).toLocaleDateString('en-GB', {
+  new Date(`${date}T00:00:00Z`).toLocaleDateString(es ? 'es-ES' : 'en-GB', {
     day: 'numeric',
     month: 'short',
     year: 'numeric',
@@ -29,15 +35,17 @@ const formatDate = (date: string) =>
       <li>
         <div class="release-meta">
           <span class="release-version">{release.version}</span>
-          {release.unreleased && <span class="release-state">unreleased</span>}
+          {release.unreleased && (
+            <span class="release-state">{es ? 'sin publicar' : 'unreleased'}</span>
+          )}
           <time datetime={release.date}>{formatDate(release.date)}</time>
           {release.categories.map((category) => (
-            <span class:list={['release-category', category.toLowerCase()]}>{category}</span>
+            <span class:list={['release-category', category.tone]}>{category.label}</span>
           ))}
         </div>
         <p class="release-summary">{release.summary}</p>
         <a class="release-link" href={release.href}>
-          Details<span aria-hidden="true">→</span>
+          {es ? 'Detalles' : 'Details'}<span aria-hidden="true">→</span>
         </a>
       </li>
     ))

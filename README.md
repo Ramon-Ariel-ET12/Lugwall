@@ -18,7 +18,8 @@ you can edit, delete or restore.
 ## Documentation
 
 The full documentation is published at
-<https://ramon-ariel-et12.github.io/Wallflux/>:
+<https://ramon-ariel-et12.github.io/Wallflux/> in English and
+[Spanish](https://ramon-ariel-et12.github.io/Wallflux/es/):
 
 - [Installation](https://ramon-ariel-et12.github.io/Wallflux/getting-started/installation/)
 - [Quick start](https://ramon-ariel-et12.github.io/Wallflux/getting-started/quick-start/)
@@ -27,8 +28,9 @@ The full documentation is published at
 - [Configuration reference](https://ramon-ariel-et12.github.io/Wallflux/reference/configuration/), [CLI](https://ramon-ariel-et12.github.io/Wallflux/reference/cli/), [IPC](https://ramon-ariel-et12.github.io/Wallflux/reference/ipc/)
 - [Changelog](https://ramon-ariel-et12.github.io/Wallflux/changelog/)
 
-The source of every page is under `docs/src/content/docs/`. The site is built
-with Astro/Starlight and Bun; see [Build the documentation](#build-the-documentation).
+The source of every page is under `docs/src/content/docs/` (English) and
+`docs/src/content/docs/es/` (Spanish). The site is built with Astro/Starlight and
+Bun; see [Build the documentation](#build-the-documentation).
 
 ## Status
 
@@ -176,8 +178,9 @@ Requirements: Rust 1.88+. No system Wayland library is linked (pure-Rust
 ### Build the documentation
 
 The site uses [Astro](https://astro.build) with
-[Starlight](https://starlight.astro.build) and Bun. Content lives in
-`docs/src/content/docs/`; the sidebar is declared in `docs/astro.config.mjs`.
+[Starlight](https://starlight.astro.build) and Bun. English content lives in
+`docs/src/content/docs/` and Spanish in `docs/src/content/docs/es/`; the sidebar
+and its translations are declared in `docs/astro.config.mjs`.
 
 ```bash
 bun install

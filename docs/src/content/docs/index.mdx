@@ -36,7 +36,7 @@ Latest changes across releases and the unreleased tree, newest first.
       version: '0.2.3',
       date: '2026-12-11',
       unreleased: true,
-      categories: ['Fixed'],
+      categories: [{ label: 'Fixed', tone: 'fixed' }],
       summary:
         'One paint per workspace switch again: palette regeneration no longer replays the transition, and palette generation honours the theme override.',
       href: 'changelog/',
@@ -44,7 +44,7 @@ Latest changes across releases and the unreleased tree, newest first.
     {
       version: '0.2.2',
       date: '2026-12-10',
-      categories: ['Changed'],
+      categories: [{ label: 'Changed', tone: 'changed' }],
       summary:
         'Workspace switches could use a separate transition, and CI installs the package when makepkg emits a debug split package. The separate transition was reverted in 0.2.3.',
       href: 'changelog/',
@@ -52,7 +52,7 @@ Latest changes across releases and the unreleased tree, newest first.
     {
       version: '0.2.1',
       date: '2026-12-10',
-      categories: ['Fixed'],
+      categories: [{ label: 'Fixed', tone: 'fixed' }],
       summary:
         'A workspace switch cuts instead of replaying the slide transition, and the git package always gets a usable version.',
       href: 'changelog/',
@@ -60,7 +60,7 @@ Latest changes across releases and the unreleased tree, newest first.
     {
       version: '0.2.0',
       date: '2026-12-10',
-      categories: ['Breaking'],
+      categories: [{ label: 'Breaking', tone: 'breaking' }],
       summary:
         'Four crates, declared templates instead of built-in desktop integrations, a CLI-owned daemon lifecycle and split AUR packages.',
       href: 'changelog/',
@@ -68,7 +68,7 @@ Latest changes across releases and the unreleased tree, newest first.
     {
       version: '0.1.0',
       date: '2026-12-09',
-      categories: ['Release'],
+      categories: [{ label: 'Release', tone: 'release' }],
       summary:
         'Initial release: wallpaper assignments, palette generation, theme files, the JSON-RPC daemon and the CLI.',
       href: 'changelog/',

@@ -12,8 +12,9 @@ Read this file before changing either one.
   engine and catalog.
 - `crates/wallflux` — application layer: workflow, daemon, IPC, state, CLI.
 - `assets/templates/` — default template examples installed system-wide.
-- `docs/` — Astro Starlight documentation site (content in
-  `docs/src/content/docs/`).
+- `docs/` — Astro Starlight documentation site. English content is in
+  `docs/src/content/docs/`; Spanish content mirrors it under
+  `docs/src/content/docs/es/`.
 - `CHANGELOG.md` — the single source of truth for the changelog. The docs
   `/changelog/` page is generated from it by `docs/scripts/sync-changelog.ts`
   before every dev/build run.
@@ -42,7 +43,7 @@ bun run docs:preview
   override in `reference/configuration.md` and, when relevant,
   `packaging/config.toml.example`.
 - A bug fix that changes user-visible behaviour gets a `### Fixed` entry in
-  `CHANGELOG.md`.
+  `CHANGELOG.md` and its Spanish counterpart.
 - Internal refactors do not need documentation changes unless they alter
   behaviour, configuration or the public interface.
 - Never document functionality that is not implemented. Do not add placeholder
@@ -57,35 +58,45 @@ bun run docs:preview
 
 ## Documentation maintenance
 
-- Content lives in `docs/src/content/docs/`. Markdown for text pages, MDX when a
-  page imports a component or an image.
-- Add new pages to the sidebar in `docs/astro.config.mjs`; do not leave a page
-  out of navigation without a reason.
+- Content lives in `docs/src/content/docs/` (English) and
+  `docs/src/content/docs/es/` (Spanish). Markdown for text pages, MDX when a page
+  imports a component or an image. Every page exists in both locales; do not
+  leave one language on a fallback page.
+- Add new pages to the sidebar in `docs/astro.config.mjs` in both languages;
+  group and link labels use `translations: { es: '…' }`. Do not leave a page out
+  of navigation without a reason.
 - Use relative links between pages (for example `../../reference/cli/`). The site
   is deployed under a repository base path, and root-absolute links would lose
   that prefix.
 - Import images from `docs/src/assets/` in MDX so Astro can prefix and optimize
   the URL. Put only static files that must keep their name in `docs/public/`.
-- The homepage activity feed in `docs/src/content/docs/index.mdx` is a summary;
-  keep its latest entries consistent with `CHANGELOG.md` when a notable change
-  ships.
+- The homepage activity feed in `docs/src/content/docs/index.mdx` and
+  `docs/src/content/docs/es/index.mdx` is a summary; update both with the same
+  release facts when a notable change ships. The shared `ActivityFeed` component
+  formats dates and labels from the active locale.
 - `docs/dist/` and `docs/.astro/` are generated. Never edit them.
 - `docs/src/content/docs/changelog.md` is generated from `CHANGELOG.md`. Do not
-  edit it; change the root file and rerun a docs command.
+  edit it; change the root file and rerun a docs command. The Spanish changelog
+  at `docs/src/content/docs/es/changelog.md` is a tracked translation and must be
+  updated with the same entries.
 - `docs/src/components/ThemeProvider.astro` and `ThemeSelect.astro` override
-  Starlight internals to keep dark as the first-visit default. Re-check them
-  after a Starlight upgrade.
+  Starlight internals to keep dark as the first-visit default. The language
+  selector and UI strings come from Starlight's built-in translations; re-check
+  both overrides after a Starlight upgrade.
+- `docs/src/components/ArchitectureDiagram.astro` is inline SVG styled with theme
+  variables; keep its labels in the locale dictionary when changing it.
 
 ## Changelog
 
 - Follow Keep a Changelog: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
-  `Security`, and a `Packaging` section when packaging behaviour changes.
+  `Security`, and a `Packaging` section when packaging behaviour changes. Keep
+  the Spanish changelog in sync.
 - Put unreleased work under `## [Unreleased]`; when a release is tagged, rename
   that heading to the version and date and add a compare link.
 - Record only changes supported by Git history or verified project information.
   Never invent versions, dates or features.
 - Mark breaking changes explicitly.
-- The changelog is also packaged, so keep it plain Markdown.
+- The English changelog is also packaged, so keep it plain Markdown.
 
 ## Packaging and deployment
 

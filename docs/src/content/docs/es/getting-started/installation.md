@@ -1,0 +1,116 @@
+---
+title: Instalación
+description: Instala Wallflux desde el AUR o compila ambos binarios desde el código fuente.
+---
+
+Wallflux distribuye dos binarios: `wallflux` (la CLI) y `wallfluxd` (el proceso
+demonio). Instala uno de los paquetes del AUR o compílalos desde el código fuente.
+
+## Arch Linux
+
+Dos paquetes del AUR se construyen desde este repositorio; elige uno:
+
+| Paquete | Qué instala |
+|---|---|
+| `wallflux-bin` | binarios precompilados de la versión publicada (no necesita Rust) |
+| `wallflux-git` | compila el último `master` con cargo |
+
+Ambos proporcionan y entran en conflicto con `wallflux`. Cualquiera de los dos instala:
+
+| Ruta | Contenido |
+|---|---|
+| `/usr/bin/wallflux`, `/usr/bin/wallfluxd` | CLI y demonio |
+| `/usr/lib/systemd/user/wallflux.service` | unidad de usuario (instalada, **no** habilitada) |
+| `/usr/share/wallflux/templates/` | los ejemplos de plantillas por defecto |
+| `/usr/share/doc/wallflux/config.toml.example` | referencia comentada; nunca sobrescribe tu configuración |
+| `/usr/share/doc/wallflux/`, `/usr/share/licenses/wallflux/` | documentación y licencia MIT |
+
+:::note
+Dependencias opcionales: `mpvpaper` (fondos animados), `ffmpeg` (primer fotograma
+de un vídeo para la paleta), `hyprland` (repintados al cambiar de espacio de
+trabajo). Si falta una herramienta solo se desactiva ese paso; se informa, nunca
+es fatal.
+:::
+
+:::caution
+El paquete es dueño de `/usr/bin`. Si antes enlazaste una compilación de desarrollo
+en `~/.local/bin` (`ln -s ~/Projects/Wallflux/target/release/wallflux{,d} …`),
+elimina esos enlaces: `~/.local/bin` aparece primero en `PATH`, así que ocultan el
+paquete y fijan tu sesión a lo que haya en `target/release`.
+:::
+
+Desinstalar el paquete deja intacto todo lo que Wallflux escribió en tu directorio
+personal (`palette.json`, los archivos de asignación, las plantillas renderizadas y
+tus copias de plantillas). Borra `~/.config/wallflux/` y `~/.cache/wallflux/` si
+quieres eliminarlo.
+
+### Compilar el paquete localmente
+
+`packaging/release.sh` produce el archivo precompilado que consume `wallflux-bin`
+y actualiza los archivos de sumas de comprobación; la etiqueta debe existir antes.
+La CI ejecuta `makepkg` para ambos paquetes en cada push.
+
+## Desde el código fuente
+
+Requisitos: Rust **1.88+**. No se enlaza ninguna biblioteca de Wayland del sistema:
+`wayland-client` usa su backend puro en Rust, así que la característica `live`
+solo necesita libc/libgcc en tiempo de ejecución.
+
+```bash
+cargo build --workspace                     # ambos binarios, modo degradado
+cargo build -p wallflux --features live     # + backend layer-shell en vivo
+cargo test --workspace --all-features       # también compila el backend live
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo fmt --all --check
+```
+
+Ejecuta la compilación de desarrollo desde el checkout en lugar de ponerla en `PATH`:
+
+```bash
+./target/release/wallflux daemon run
+./target/release/wallflux set ~/walls/hero.jpg
+```
+
+`wallflux daemon run` inicia el binario del demonio que está junto a la CLI, así que
+ambos provienen siempre de la misma compilación. Para una instalación sin paquete
+de los datos de plantillas, `WALLFLUX_SYSTEM_TEMPLATES_DIR` apunta el catálogo a
+cualquier directorio; `/usr/local/share` ya está en el `$XDG_DATA_DIRS` por defecto.
+
+## Primera ejecución
+
+Continúa con el [inicio rápido](../quick-start/): inicia el demonio, pinta un fondo
+de pantalla y renderiza una primera plantilla.
+
+`config.toml` empieza vacío; `packaging/config.toml.example` es una referencia
+comentada con un bloque `[templates.<name>]` por cada tecnología de escritorio.
+Wallflux no añade entradas por su cuenta: un archivo solo se escribe si lo declaras.
+
+## Ejecutar el demonio como servicio de usuario
+
+```bash
+systemctl --user enable --now wallflux.service
+systemctl --user status wallflux.service
+journalctl --user -u wallflux.service -f
+systemctl --user stop wallflux.service
+systemctl --user disable wallflux.service
+```
+
+La unidad es `PartOf=graphical-session.target` y la inicia ese objetivo. Un
+compositor lanzado desde una TTY no pone su entorno en el gestor de usuario, así que
+importa las variables una vez por sesión
+
+```bash
+systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+```
+
+o inicia el demonio desde el autostart del propio compositor
+(`exec-once = wallflux daemon run`), donde esas variables ya están definidas.
+`wallflux daemon run` vuelve cuando el socket está enlazado; la unidad usa
+`/usr/bin/wallfluxd --foreground` para que systemd lo supervise directamente.
+Ejecuta uno u otro, no ambos: la segunda instancia termina con
+«another daemon owns …».
+
+Un compositor que no sea Hyprland también funciona: las asignaciones, las paletas,
+las plantillas y la exportación JSON no se ven afectadas. El seguimiento de
+espacios de trabajo y el backend de píxeles en vivo son específicos de
+Hyprland/wlroots.

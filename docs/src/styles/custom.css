@@ -299,7 +299,7 @@ h4 {
   overflow-x: auto;
 }
 
-.architecture-figure img {
+.architecture-figure svg {
   width: 100%;
   min-width: 38rem;
   height: auto;

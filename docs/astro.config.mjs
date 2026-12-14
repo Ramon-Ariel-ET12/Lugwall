@@ -47,41 +47,82 @@ export default defineConfig({
         },
       },
       lastUpdated: true,
+      locales: {
+        root: { label: 'English', lang: 'en' },
+        es: { label: 'Español', lang: 'es' },
+      },
       sidebar: [
         {
           label: 'Getting started',
+          translations: { es: 'Primeros pasos' },
           items: [
-            { label: 'Installation', slug: 'getting-started/installation' },
-            { label: 'Quick start', slug: 'getting-started/quick-start' },
+            {
+              label: 'Installation',
+              translations: { es: 'Instalación' },
+              slug: 'getting-started/installation',
+            },
+            {
+              label: 'Quick start',
+              translations: { es: 'Inicio rápido' },
+              slug: 'getting-started/quick-start',
+            },
           ],
         },
         {
           label: 'Guides',
+          translations: { es: 'Guías' },
           items: [
-            { label: 'Wallpapers', slug: 'guides/wallpapers' },
-            { label: 'Palette', slug: 'guides/palette' },
-            { label: 'Templates', slug: 'guides/templates' },
+            {
+              label: 'Wallpapers',
+              translations: { es: 'Fondos de pantalla' },
+              slug: 'guides/wallpapers',
+            },
+            { label: 'Palette', translations: { es: 'Paleta' }, slug: 'guides/palette' },
+            {
+              label: 'Templates',
+              translations: { es: 'Plantillas' },
+              slug: 'guides/templates',
+            },
           ],
         },
         {
           label: 'Architecture',
+          translations: { es: 'Arquitectura' },
           items: [
-            { label: 'System overview', slug: 'architecture/overview' },
-            { label: 'Design decisions', slug: 'architecture/decisions' },
+            {
+              label: 'System overview',
+              translations: { es: 'Visión general del sistema' },
+              slug: 'architecture/overview',
+            },
+            {
+              label: 'Design decisions',
+              translations: { es: 'Decisiones de diseño' },
+              slug: 'architecture/decisions',
+            },
           ],
         },
         {
           label: 'Reference',
+          translations: { es: 'Referencia' },
           items: [
-            { label: 'CLI', slug: 'reference/cli' },
-            { label: 'Configuration', slug: 'reference/configuration' },
-            { label: 'IPC', slug: 'reference/ipc' },
-            { label: 'Limitations', slug: 'reference/limitations' },
+            { label: 'CLI', translations: { es: 'CLI' }, slug: 'reference/cli' },
+            {
+              label: 'Configuration',
+              translations: { es: 'Configuración' },
+              slug: 'reference/configuration',
+            },
+            { label: 'IPC', translations: { es: 'IPC' }, slug: 'reference/ipc' },
+            {
+              label: 'Limitations',
+              translations: { es: 'Limitaciones' },
+              slug: 'reference/limitations',
+            },
           ],
         },
         {
           label: 'Project',
-          items: [{ label: 'Changelog', slug: 'changelog' }],
+          translations: { es: 'Proyecto' },
+          items: [{ label: 'Changelog', translations: { es: 'Registro de cambios' }, slug: 'changelog' }],
         },
       ],
     }),

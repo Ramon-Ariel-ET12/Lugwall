@@ -82,9 +82,12 @@ package() {
   install -Dm644 packaging/config.toml.example "$pkgdir/usr/share/doc/wallflux/config.toml.example"
   install -Dm644 packaging/wallflux.service "$pkgdir/usr/lib/systemd/user/wallflux.service"
 
-  install -d "$pkgdir/usr/share/doc/wallflux/docs"
-  find docs/src/content/docs -type f \( -name '*.md' -o -name '*.mdx' \) \
-    ! -name 'changelog.md' \
+  install -d "$pkgdir/usr/share/doc/wallflux/docs/es"
+  find docs/src/content/docs -path '*/es' -prune -o -type f \
+    \( -name '*.md' -o -name '*.mdx' \) \
+    ! -path 'docs/src/content/docs/changelog.md' \
     -exec install -m644 {} "$pkgdir/usr/share/doc/wallflux/docs/" \;
+  find docs/src/content/docs/es -type f \( -name '*.md' -o -name '*.mdx' \) \
+    -exec install -m644 {} "$pkgdir/usr/share/doc/wallflux/docs/es/" \;
   install -m644 CHANGELOG.md "$pkgdir/usr/share/doc/wallflux/docs/CHANGELOG.md"
 }

@@ -1,0 +1,125 @@
+---
+title: Decisiones de diseño
+description: Las restricciones que dieron forma a los límites de crates, los formatos de datos y el comportamiento del demonio.
+---
+
+Estas son las decisiones que explican la forma del código. Cada una indica el
+motivo y la consecuencia que notarás al usar o cambiar Wallflux.
+
+## Dos motores que no se conocen
+
+**Decisión.** `wallflux-wallpaper` y `wallflux-colors` dependen solo de
+`wallflux-core`. La capa de aplicación `wallflux` es el único crate que enlaza
+ambos.
+
+**Por qué.** El motor de color no tiene conocimiento del escritorio: extrae una
+paleta y renderiza archivos de texto. El motor de fondos no tiene conocimiento de
+paletas. Mantener fuera esa arista permite que los comandos locales usen colores
+sin demonio ni compositor, y evita que un fallo de presentación deforme el modelo
+de color.
+
+**Consecuencia.** Una función que abarca ambos motores (la cadena fondo → paleta →
+plantillas) pertenece a `wallflux`, no a ninguno de los motores.
+
+## Los archivos se declaran, nunca se suponen
+
+**Decisión.** No hay destinos de tema integrados. Un archivo se renderiza solo
+porque existe una entrada `[templates.<name>]`, y la entrada nombra tanto el origen
+como el destino.
+
+**Por qué.** Wallflux sabe renderizar texto para una paleta; no sabe qué hoja de
+estilos lee una barra, una terminal o un compositor, ni si ese programa necesita
+una señal de recarga. Una tabla compilada de salidas GTK/KDE/Qt codificaría el
+diseño de otra aplicación y quedaría obsoleta.
+
+**Consecuencia.** Una configuración vacía no escribe nada. `post_hook` es la forma
+de decirle a un programa que vuelva a leer sus colores, y quien escribe la entrada
+lo decide.
+
+## Los errores de plantilla son visibles
+
+**Decisión.** Las plantillas usan MiniJinja con valores indefinidos estrictos. Una
+variable desconocida hace fallar la entrada con
+`template '<name>': undefined value`. El renderizador de archivos y el de cadenas
+(`wallflux palette render`) comparten el mismo entorno.
+
+**Por qué.** Una cadena vacía silenciosa produce un tema que parece roto sin
+ningún error. Una errata debe fallar antes de sobrescribir un archivo que funciona.
+
+**Consecuencia.** Una plantilla mala falla solo en su propia entrada; el JSON de
+paleta y las demás entradas se conservan.
+
+## `palette.json` es el contrato
+
+**Decisión.** El documento de paleta exportado es exactamente el contexto de las
+plantillas. `Palette::from_json` lo lee de vuelta, así que las plantillas se pueden
+regenerar sin volver a leer la imagen.
+
+**Por qué.** Un único documento serializado hace que la extracción de paleta, el
+renderizado de plantillas y el demonio coincidan en qué significa «la paleta
+actual». Se puede inspeccionar, copiar o editar.
+
+**Consecuencia.** Los cambios en el documento son cambios de API visibles para el
+usuario: los nombres de rol, las ranuras base16 y sus representaciones deben estar
+documentados en [Mapeo de paleta](../../guides/palette/) y probados con ida y
+vuelta.
+
+## La CLI es dueña del demonio
+
+**Decisión.** `wallflux` es la superficie de comandos, incluidos
+`daemon run|restart|status|stop`. `wallfluxd` solo acepta opciones y nunca un
+comando.
+
+**Por qué.** Una sola interfaz evita dos implementaciones del mismo verbo. Mantener
+un nombre de proceso distinto sigue haciendo identificable el proceso de larga
+duración en `ps`, `pgrep`, systemd y los registros.
+
+**Consecuencia.** `wallflux daemon run` lanza `wallfluxd --foreground` con una
+tubería de disponibilidad y termina con el resultado real de arranque del hijo. La
+disponibilidad se publica después de la paleta y el pintado iniciales, con un
+límite de 10 segundos, así que un cliente puede arrancar de inmediato sin repintar
+sobre el demonio. La unidad de usuario ejecuta `wallfluxd --foreground`
+directamente para que systemd lo supervise. Ejecuta uno u otro, no ambos.
+
+## Las superficies se quedan en su hilo creador
+
+**Decisión.** El demonio es dueño de una superficie layer-shell por salida,
+creada y pintada en el mismo hilo. Cada pintado se encola a ese hilo.
+
+**Por qué.** Pintar una superficie Wayland desde otro hilo no llega a la pantalla.
+Por eso el observador de espacios de trabajo y el trabajador del flujo solo envían
+señales; nunca pintan directamente.
+
+**Consecuencia.** El apagado detiene primero el hilo de pintado y después los
+reproductores externos, así que ningún reproductor queda huérfano. Un pintado
+bloqueado en un hook se omite tras el breve tiempo de parada.
+
+## Un pintado por cambio de espacio de trabajo
+
+**Decisión.** Un cambio pinta una vez, con la `[wallpaper] transition` configurada.
+Las reafirmaciones posteriores del demonio usan un corte y solo se ejecutan cuando
+el monitor no muestra ya el destino.
+
+**Por qué.** El compositor ya anima el cambio. Un segundo pintado completo repite
+la transición después de que el espacio cambió, y se percibe como un deslizamiento
+extra. Las reafirmaciones existen para corregir un fotograma que el compositor
+sustituyó por su instantánea anterior; no deben animar.
+
+**Consecuencia.** Los clientes que quieren colores nuevos después de un cambio
+deben llamar a `wallflux palette generate`, no a `wallflux set`. Una transición
+interrumpida por una petición nueva marca el monitor como incompleto para que el
+siguiente repintado no pueda omitirse.
+
+## La publicación está serializada
+
+**Decisión.** El trabajador, la pasada de arranque y `theme set` comparten un
+bloqueo de publicación. Cada cadena recibe un `seq` monotónico que se persiste con
+el último resumen y se transporta en los eventos.
+
+**Por qué.** `palette.json`, los archivos renderizados y la paleta en memoria del
+demonio nunca deben describir fondos distintos. Los clientes necesitan ordenar
+notificaciones entre reinicios del demonio.
+
+**Consecuencia.** Un hook lento retrasa la siguiente cadena, y dos procesos (el
+demonio más un `palette generate` local) todavía pueden competir porque el bloqueo
+no cubre otro proceso. Consulta [Limitaciones](../../reference/limitations/).
