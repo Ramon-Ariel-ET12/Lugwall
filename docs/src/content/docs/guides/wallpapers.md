@@ -84,9 +84,10 @@ The effects are:
 - `blur`: progressively blurs the outgoing frame (a coarse box blur prepared
   once per transition) and fades to the new one.
 - `wipe`: reveals the new frame across a moving boundary from one edge.
+  Direction follows workspace order.
 - `circle`: reveals the new frame through a circle expanding from the centre.
 - `split`: reveals the new frame through two moving sections from opposite
-  sides.
+  sides; direction swaps the sides the two bands open from.
 - `none` (alias `cut`): draws the new frame in one step, with no animation.
 
 `easing` defaults to the cubic `ease-out` used by earlier releases; `ease-in`,

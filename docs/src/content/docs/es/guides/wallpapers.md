@@ -85,10 +85,12 @@ Los efectos son:
 - `blur`: desenfoca progresivamente el fotograma anterior (un desenfoque de caja
   grueso preparado una vez por transición) y funde hacia el nuevo.
 - `wipe`: revela el nuevo fotograma tras un borde en movimiento desde un lado.
+  La dirección sigue el orden de los espacios de trabajo.
 - `circle`: revela el nuevo fotograma mediante un círculo que crece desde el
   centro.
 - `split`: revela el nuevo fotograma mediante dos secciones en movimiento desde
-  lados opuestos.
+  lados opuestos; la dirección intercambia los lados desde los que se abren las
+  dos secciones.
 - `none` (alias `cut`): dibuja el nuevo fotograma de una vez, sin animación.
 
 `easing` usa por defecto el `ease-out` cúbico de las versiones anteriores;
