@@ -765,14 +765,6 @@ fn render_human(method: &str, value: &Value) -> String {
         crate::ipc::methods::WALLPAPER_SET => pretty_set(value),
         crate::ipc::methods::WALLPAPER_GET => pretty_entries(value),
         crate::ipc::methods::WALLPAPER_LIST => pretty_monitors(value),
-        crate::ipc::methods::WALLPAPER_TRANSITION => format!(
-            "transition={} easing={}",
-            value
-                .get("transition")
-                .and_then(Value::as_str)
-                .unwrap_or("?"),
-            value.get("easing").and_then(Value::as_str).unwrap_or("?"),
-        ),
         crate::ipc::methods::THEME_GET => {
             let variant = value.get("variant").and_then(Value::as_str).unwrap_or("?");
             match value.get("override").and_then(Value::as_str) {
