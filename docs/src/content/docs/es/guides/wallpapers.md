@@ -96,6 +96,13 @@ Los efectos son:
 `easing` usa por defecto el `ease-out` cúbico de las versiones anteriores;
 también están disponibles `ease-in`, `ease-in-out` y `linear`.
 
+Una transición dura `duration_ms` de tiempo real. El progreso sigue el tiempo
+transcurrido, así que si un fotograma tarda más que el intervalo de 60 Hz, los
+fotogramas intermedios perdidos se omiten en lugar de alargar la animación; el
+último fotograma es siempre el fondo nuevo exacto. La preparación del efecto
+(el búfer de desenfoque y las tablas) se ejecuta antes de arrancar el reloj de
+la animación.
+
 :::note
 El compositor ya anima un cambio de espacio de trabajo. Wallflux pinta exactamente
 una vez para ese cambio, así que la transición es la única animación adicional que

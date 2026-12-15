@@ -93,6 +93,12 @@ The effects are:
 `easing` defaults to the cubic `ease-out` used by earlier releases; `ease-in`,
 `ease-in-out` and `linear` are also available.
 
+A transition lasts `duration_ms` of wall-clock time. Progress follows the actual
+elapsed time, so if a frame takes longer than the 60 Hz interval, missed
+intermediate frames are skipped instead of extending the animation; the last
+frame is always the exact incoming wallpaper. Effect preparation (the blur
+buffer and lookup tables) runs before the animation clock starts.
+
 :::note
 The compositor already animates a workspace switch. Wallflux paints exactly once
 for that switch, so the transition is the only additional animation you see.

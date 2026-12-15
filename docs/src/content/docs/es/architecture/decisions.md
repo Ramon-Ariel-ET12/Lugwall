@@ -114,19 +114,25 @@ siguiente repintado no pueda omitirse.
 
 **Decisión.** `transition::Transition` posee el trabajo por píxel de cada efecto
 y las entradas compartidas: fotogramas, geometría, dirección, progreso y
-suavizado. `Engine` posee el bucle de animación: tiempos, cadencia, selección del
-fotograma anterior, cancelación, presentación en el backend y fotograma final.
+suavizado. `Engine` posee el bucle de animación: planificación, cancelación,
+selección del fotograma anterior, presentación en el backend y fotograma final.
 Los efectos son variantes de un enum resueltas con un `match`, no una jerarquía
-de traits ni un registro; blur y zoom preparan sus búferes una vez por transición.
+de traits ni un registro. La preparación cara de cada efecto (tablas y búferes de
+`blur`, `zoom`, `circle`) se ejecuta en `Transition::prepare` antes de arrancar el
+reloj.
 
 **Por qué.** Un efecto nuevo debe añadir un renderizador y pruebas sin duplicar el
 bucle, la cadencia, la cancelación ni la interacción con Wayland. La misma
 separación mantiene el trabajo específico de cada efecto fuera del estado del
 motor.
 
-**Consecuencia.** La cancelación de pintados se sigue por monitor, más una época
-global para peticiones que no nombran salida; un pintado en un monitor ya no corta
-la transición en curso de otro monitor.
+**Consecuencia.** El módulo privado `pacing::FrameScheduler` es una función pura
+del tiempo transcurrido: plazos nominales de 60 Hz, progreso a partir de
+`elapsed / duration_ms`, muestras atrasadas omitidas en lugar de renderizarse
+obsoletas, y un fotograma final exacto en `duration_ms`. La cancelación de
+pintados se sigue por monitor, más una época global para peticiones que no
+nombran salida; un pintado en un monitor ya no corta la transición en curso de
+otro monitor.
 
 ## La publicación está serializada
 

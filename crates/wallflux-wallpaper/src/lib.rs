@@ -18,6 +18,7 @@ pub mod decode;
 pub mod live;
 pub mod locks;
 pub mod monitor;
+mod pacing;
 pub mod player;
 pub mod transition;
 pub mod watch;
@@ -793,36 +794,60 @@ impl Engine {
             dir,
             settings.easing,
         );
-        // Wall-clock pacing on the caller thread: frame i is due at
-        // `start + i * period`, and a slow frame is skipped over rather than
-        // stretching the animation past its configured duration.
-        let period = transition::frame_period();
+        // Build effect-specific buffers before the clock starts, so the first
+        // animation frame is not delayed by blur/zoom/circle setup.
+        let prep_start = std::time::Instant::now();
+        renderer.prepare();
+        let prep = prep_start.elapsed();
+        let mut scheduler = pacing::FrameScheduler::new(settings.duration_ms);
         let start = std::time::Instant::now();
-        for i in 1..=n {
-            if i > 1 && !self.paint_is_current(monitor, token) {
-                // A newer paint request is waiting: stop here and leave the
-                // frame that is on screen as the next transition's source. The
-                // caller records the monitor as incomplete, so a repeat of this
-                // target paints a full frame instead of trusting `shown`.
-                debug_log(&format!("animation: superseded at frame {i}/{n}"));
-                self.remember_frame(monitor, Arc::new(out));
-                return false;
-            }
-            let p = i as f64 / n as f64;
-            renderer.render(&mut out, p);
-            self.backend.show(monitor, &out, w, h);
-            if i < n {
-                let due = start + period * i as u32;
-                let now = std::time::Instant::now();
-                if due > now {
-                    std::thread::sleep(due - now);
+        let mut first_frame = true;
+        loop {
+            let elapsed = start.elapsed();
+            match scheduler.next(elapsed) {
+                pacing::SchedulerStep::Wait(wait) => {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
                 }
+                pacing::SchedulerStep::Render(frame) => {
+                    if !first_frame && !self.paint_is_current(monitor, token) {
+                        // A newer paint request is waiting: stop before rendering
+                        // another frame and leave the frame that is on screen as
+                        // the next transition's source. The caller records the
+                        // monitor as incomplete, so a repeat of this target paints
+                        // a full frame instead of trusting `shown`.
+                        let stats = scheduler.stats();
+                        debug_log(&format!(
+                            "animation: superseded before frame {}/{} after {} ms",
+                            stats.frames,
+                            n,
+                            elapsed.as_millis()
+                        ));
+                        self.remember_frame(monitor, Arc::new(out));
+                        return false;
+                    }
+                    first_frame = false;
+                    renderer.render(&mut out, frame.progress);
+                    self.backend.show(monitor, &out, w, h);
+                    if frame.final_frame {
+                        break;
+                    }
+                }
+                pacing::SchedulerStep::Done => break,
             }
         }
+        let stats = scheduler.stats();
+        let elapsed = start.elapsed();
         debug_log(&format!(
-            "animation: {n} frames in {} ms (target {} ms)",
-            start.elapsed().as_millis(),
-            settings.duration_ms
+            "animation: {} frames ({} skipped, {} late >1 ms, max late {:.1} ms) in {:.1} ms (target {} ms, prep {:.1} ms)",
+            stats.frames,
+            stats.skipped,
+            stats.late_frames,
+            stats.max_lateness.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0,
+            settings.duration_ms,
+            prep.as_secs_f64() * 1000.0
         ));
         self.remember_frame(monitor, new_frame);
         true
@@ -1606,6 +1631,72 @@ mod tests {
                 "{effect:?} did not finish on the incoming frame"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_animation_that_misses_deadlines_skips_frames_and_ends_on_the_incoming_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        /// Backend that spends longer than a 60 Hz frame interval on each
+        /// presentation, forcing the scheduler to drop intermediate samples.
+        struct SlowBackend {
+            frames: AtomicUsize,
+            last: Mutex<Option<(u32, u32, Vec<u8>)>>,
+        }
+        impl SurfaceBackend for SlowBackend {
+            fn name(&self) -> &'static str {
+                "slow"
+            }
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&self, _monitor: &str, frame: &[u8], w: u32, h: u32) {
+                *locks::lock(&self.last) = Some((w, h, frame.to_vec()));
+                self.frames.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("wf-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(SlowBackend {
+            frames: AtomicUsize::new(0),
+            last: Mutex::new(None),
+        });
+        let eng = Engine::open(
+            &dir,
+            dir.join("posters"),
+            Arc::new(NullPlayer::default()),
+            backend.clone(),
+        )
+        .unwrap();
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        png(&a, [200, 40, 40]);
+        png(&b, [40, 40, 200]);
+        // Cache both frames and leave `a` on screen as the transition source.
+        eng.set_effect(transition::Effect::Cut);
+        eng.present("DP-1", None, &b.to_string_lossy()).unwrap();
+        eng.present("DP-1", None, &a.to_string_lossy()).unwrap();
+        backend.frames.store(0, Ordering::SeqCst);
+
+        eng.set_effect(transition::Effect::Slide);
+        eng.set_transition_ms(200);
+        eng.present("DP-1", None, &b.to_string_lossy()).unwrap();
+
+        let shown = backend.frames.load(Ordering::SeqCst);
+        assert!(
+            shown >= 2 && shown < transition::frame_count(200),
+            "slow rendering must skip intermediate samples, showed {shown}"
+        );
+        let (_, _, frame) = locks::lock(&backend.last).clone().expect("final frame");
+        assert_eq!(
+            &frame[0..4],
+            &[200, 40, 40, 255],
+            "the final frame must be the exact incoming wallpaper"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

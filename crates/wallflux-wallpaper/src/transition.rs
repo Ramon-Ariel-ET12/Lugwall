@@ -3,8 +3,10 @@
 //! This module owns effect identification, easing and per-frame pixel work.
 //! [`crate::Engine`] owns the animation loop: timing, frame pacing, cancellation,
 //! previous-frame selection and presentation. A [`Transition`] is created once
-//! per animation and reused for every frame, so effects that need extra buffers
-//! (blur, zoom) prepare them once rather than per frame.
+//! per animation and reused for every frame. Expensive effect setup runs in
+//! [`Transition::prepare`], which the engine calls before starting its clock;
+//! effects that need extra buffers (blur, zoom, circle) keep them for every
+//! frame instead of allocating or computing them during rendering.
 //!
 //! Effects are a closed set with a `match` in [`Transition::render`], not a
 //! plugin system: adding one means adding a variant, a name, a render arm and
@@ -139,10 +141,11 @@ pub fn direction_for(from: Option<i32>, to: i32) -> Direction {
 /// should feel immediate, and the compositor already animates workspace
 /// changes. Override with `[wallpaper] duration_ms`.
 pub const DEFAULT_DURATION_MS: u64 = 200;
-/// Animation cadence. Matched to the common 60 Hz refresh rate: the compositor
-/// presents at most one frame per vblank, so producing faster only makes the
-/// producer wait on buffer releases (measured: 120 fps stretched a 200 ms
-/// slide to ~370 ms because every frame blocked ~8 ms for a free slot).
+/// Nominal sampling cadence. The scheduler targets deadlines at `k / FPS`
+/// seconds; if rendering takes longer, overdue samples are skipped rather than
+/// stretching the timeline. The live backend also blocks up to one frame period
+/// when all SHM slots are busy (measured: 120 fps stretched a 200 ms slide to
+/// ~370 ms because every frame blocked ~8 ms for a free slot).
 pub const FPS: u64 = 60;
 /// How much the outgoing image grows during `zoom` at full progress.
 const ZOOM_AMOUNT: f64 = 0.12;
@@ -153,12 +156,16 @@ const ZOOM_AMOUNT: f64 = 0.12;
 const BLUR_DOWNSCALE: usize = 4;
 const BLUR_RADIUS: usize = 2;
 
-/// Frames for `duration_ms` at [`FPS`].
+/// Nominal 60 Hz sample count for `duration_ms` (at least two). The scheduler
+/// always adds the exact final frame at `duration_ms`, so a duration that is not
+/// a whole number of periods can present one more sample.
 pub fn frame_count(duration_ms: u64) -> usize {
     ((duration_ms.clamp(50, 2000) * FPS) / 1000).max(2) as usize
 }
 
-/// Wall-clock spacing of one animation frame at [`FPS`].
+/// Nominal frame spacing at [`FPS`] (truncated to nanoseconds). The scheduler
+/// computes each deadline as `ceil(k / FPS)` instead of multiplying this value,
+/// so deadlines do not drift.
 pub fn frame_period() -> std::time::Duration {
     std::time::Duration::from_nanos(1_000_000_000 / FPS)
 }
@@ -174,9 +181,11 @@ struct Axis {
 
 /// A transition prepared for one animation.
 ///
-/// Construct it once with the old and new frames, then call [`Self::render`] for
-/// each frame. Expensive effect data (the blurred old frame, the zoom lookup
-/// tables, the circle distance table) is built on first use and reused.
+/// Construct it once with the old and new frames, call [`Self::prepare`] before
+/// starting the animation clock, then call [`Self::render`] for each frame.
+/// [`Self::render`] still prepares on demand for callers that render directly,
+/// but the engine prepares explicitly so the first frame is not delayed by
+/// effect setup.
 pub struct Transition<'a> {
     old: &'a [u8],
     new: &'a [u8],
@@ -185,6 +194,7 @@ pub struct Transition<'a> {
     effect: Effect,
     direction: Direction,
     easing: Easing,
+    prepared: bool,
     blurred_old: Option<Vec<u8>>,
     blur_x: Vec<Axis>,
     blur_y: Vec<Axis>,
@@ -213,6 +223,7 @@ impl<'a> Transition<'a> {
             effect,
             direction,
             easing,
+            prepared: false,
             blurred_old: None,
             blur_x: Vec::new(),
             blur_y: Vec::new(),
@@ -221,6 +232,67 @@ impl<'a> Transition<'a> {
             circle_dx2: Vec::new(),
             row_scratch: Vec::new(),
         }
+    }
+
+    /// Build effect-specific buffers and lookup data before the animation clock
+    /// starts. Idempotent; [`Self::render`] calls it on demand as a fallback.
+    ///
+    /// The old frame is immutable, so for `blur` this downsamples and box-blurs
+    /// it once and upsamples the result into a full-size buffer. `zoom` can only
+    /// preallocate its per-axis tables because the scaling factor changes with
+    /// progress each frame; filling those small tables is cheap compared with
+    /// rendering. `circle` precomputes its horizontal distance table.
+    pub fn prepare(&mut self) {
+        if self.prepared {
+            return;
+        }
+        let (w, h) = (self.width, self.height);
+        match self.effect {
+            Effect::Blur => {
+                let (small, bw, bh) = blur_small(self.old, w, h);
+                fill_axis(&mut self.blur_x, w, bw, |x| {
+                    (x as f64 + 0.5) * bw as f64 / w as f64 - 0.5
+                });
+                fill_axis(&mut self.blur_y, h, bh, |y| {
+                    (y as f64 + 0.5) * bh as f64 / h as f64 - 0.5
+                });
+                let mut blurred = vec![0u8; w * h * 4];
+                let small_pixels = small.as_chunks::<4>().0;
+                let blurred_pixels = blurred.as_chunks_mut::<4>().0;
+                if self.row_scratch.len() != w {
+                    self.row_scratch.resize(w, 0);
+                }
+                let row_scratch = &mut self.row_scratch[..bw];
+                for (y, ay) in self.blur_y.iter().copied().enumerate() {
+                    let row = y * w;
+                    vertical_row(small_pixels, bw, ay, row_scratch);
+                    let row_out = &mut blurred_pixels[row..row + w];
+                    for (dst, ax) in row_out.iter_mut().zip(self.blur_x.iter().copied()) {
+                        *dst = mix_px(row_scratch[ax.i0], row_scratch[ax.i1], ax.frac as u32)
+                            .to_le_bytes();
+                    }
+                }
+                self.blurred_old = Some(blurred);
+            }
+            Effect::Zoom => {
+                self.zoom_x.reserve(w);
+                self.zoom_y.reserve(h);
+                if self.row_scratch.len() != w {
+                    self.row_scratch.resize(w, 0);
+                }
+            }
+            Effect::Circle => {
+                let cx = w as f64 / 2.0;
+                self.circle_dx2.clear();
+                self.circle_dx2.reserve(w);
+                for x in 0..w {
+                    let dx = x as f64 + 0.5 - cx;
+                    self.circle_dx2.push(dx * dx);
+                }
+            }
+            _ => {}
+        }
+        self.prepared = true;
     }
 
     /// Render one frame at `progress` (0.0 = old, 1.0 = new).
@@ -238,6 +310,7 @@ impl<'a> Transition<'a> {
             out.copy_from_slice(self.old);
             return;
         }
+        self.prepare();
         match self.effect {
             Effect::Slide => self.render_slide(out, t),
             Effect::Fade => blend_into(out, self.old, self.new, weight(t)),
@@ -316,15 +389,7 @@ impl<'a> Transition<'a> {
 
     fn render_circle(&mut self, out: &mut [u8], t: f64) {
         let (w, h) = (self.width, self.height);
-        if self.circle_dx2.len() != w {
-            let cx = w as f64 / 2.0;
-            self.circle_dx2.clear();
-            self.circle_dx2.reserve(w);
-            for x in 0..w {
-                let dx = x as f64 + 0.5 - cx;
-                self.circle_dx2.push(dx * dx);
-            }
-        }
+        debug_assert_eq!(self.circle_dx2.len(), w);
         let cx = w as f64 / 2.0;
         let cy = h as f64 / 2.0;
         let max_dx = (0.5 - cx).abs().max((w as f64 - 0.5 - cx).abs());
@@ -381,40 +446,13 @@ impl<'a> Transition<'a> {
     }
 
     fn render_blur(&mut self, out: &mut [u8], t: f64) {
-        if self.blurred_old.is_none() {
-            let (w, h) = (self.width, self.height);
-            let (small, bw, bh) = blur_small(self.old, w, h);
-            fill_axis(&mut self.blur_x, w, bw, |x| {
-                (x as f64 + 0.5) * bw as f64 / w as f64 - 0.5
-            });
-            fill_axis(&mut self.blur_y, h, bh, |y| {
-                (y as f64 + 0.5) * bh as f64 / h as f64 - 0.5
-            });
-            let mut blurred = vec![0u8; w * h * 4];
-            let small_pixels = small.as_chunks::<4>().0;
-            let blurred_pixels = blurred.as_chunks_mut::<4>().0;
-            if self.row_scratch.len() != w {
-                self.row_scratch.resize(w, 0);
-            }
-            let row_scratch = &mut self.row_scratch[..bw];
-            for (y, ay) in self.blur_y.iter().copied().enumerate() {
-                let row = y * w;
-                vertical_row(small_pixels, bw, ay, row_scratch);
-                for (x, ax) in self.blur_x.iter().copied().enumerate() {
-                    blurred_pixels[row + x] =
-                        mix_px(row_scratch[ax.i0], row_scratch[ax.i1], ax.frac as u32)
-                            .to_le_bytes();
-                }
-            }
-            self.blurred_old = Some(blurred);
-        }
         // Blur the outgoing frame, then fade it into the incoming one on the
         // same progress curve so both effects stay visible together.
         let blend = weight(t);
         blend_into(
             out,
             self.old,
-            self.blurred_old.as_deref().expect("prepared above"),
+            self.blurred_old.as_deref().expect("prepared before render"),
             blend,
         );
         blend_in_place(out, self.new, blend);
@@ -1012,6 +1050,29 @@ mod tests {
             } else {
                 assert!(out == old, "{effect:?} did not start on the blank frame");
             }
+        }
+    }
+
+    /// Explicit preparation is idempotent and produces the same pixels as the
+    /// lazy path used by direct renderer callers.
+    #[test]
+    fn explicit_preparation_matches_lazy_render() {
+        let (w, h) = (9u32, 5u32);
+        let old = frame(w, h, |i| (i * 7 % 251) as u8);
+        let new = frame(w, h, |i| (240 - i * 5 % 220) as u8);
+        for effect in [Effect::Blur, Effect::Zoom, Effect::Circle] {
+            let mut lazy =
+                Transition::new(&old, &new, w, h, effect, Direction::Forward, Easing::Linear);
+            let mut lazy_out = vec![0u8; old.len()];
+            lazy.render(&mut lazy_out, 0.5);
+
+            let mut prepared =
+                Transition::new(&old, &new, w, h, effect, Direction::Forward, Easing::Linear);
+            prepared.prepare();
+            prepared.prepare();
+            let mut prepared_out = vec![0u8; old.len()];
+            prepared.render(&mut prepared_out, 0.5);
+            assert_eq!(lazy_out, prepared_out, "{effect:?}");
         }
     }
 

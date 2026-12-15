@@ -33,6 +33,11 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Fixed
 
+- Transitions now derive progress from elapsed wall-clock time, skip overdue
+  frames when rendering falls behind, and always finish on the exact incoming
+  frame at `duration_ms` instead of stretching the timeline. Expensive effect
+  setup (the blur buffer and lookup tables) runs before the animation clock
+  starts.
 - A paint on one output no longer cancels a running transition on another
   output; paint cancellation is now tracked per monitor.
 - A workspace switch no longer slides the wallpaper a second time when the

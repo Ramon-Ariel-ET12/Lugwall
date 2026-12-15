@@ -40,6 +40,11 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Corregido
 
+- Las transiciones ahora derivan el progreso del tiempo real transcurrido,
+  omiten fotogramas atrasados cuando el renderizado se retrasa y siempre
+  terminan en el fotograma nuevo exacto en `duration_ms` en lugar de alargar la
+  línea temporal. La preparación cara de cada efecto (el búfer de desenfoque y
+  las tablas) se ejecuta antes de arrancar el reloj de la animación.
 - Un pintado en una salida ya no cancela una transición en curso en otra
   salida; la cancelación de pintados se sigue por monitor.
 - Un cambio de espacio de trabajo ya no desliza el fondo por segunda vez cuando

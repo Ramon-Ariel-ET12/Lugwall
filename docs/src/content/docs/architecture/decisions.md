@@ -110,16 +110,20 @@ request marks the monitor incomplete so the next repaint cannot skip it.
 
 **Decision.** `transition::Transition` owns per-effect pixel work and the shared
 frame inputs, geometry, direction, progress and easing. `Engine` owns the
-animation loop: timing, pacing, previous-frame selection, cancellation, backend
+animation loop: scheduling, cancellation, previous-frame selection, backend
 presentation and the final frame. Effects are enum variants rendered by a
-`match`, not a trait hierarchy or registry; blur and zoom prepare their buffers
-once per transition.
+`match`, not a trait hierarchy or registry. Expensive effect setup (`blur`,
+`zoom`, `circle` tables and buffers) runs in `Transition::prepare` before the
+clock starts.
 
 **Why.** A new effect should add a renderer and tests without duplicating the
 loop, frame pacing, cancellation or Wayland interaction. The same separation
 keeps effect-specific work out of engine state.
 
-**Consequence.** Paint cancellation is tracked per monitor, plus a global epoch
+**Consequence.** The private `pacing::FrameScheduler` is a pure function of
+elapsed time: nominal 60 Hz deadlines, progress from `elapsed / duration_ms`,
+overdue samples skipped instead of rendered stale, and an exact final frame at
+`duration_ms`. Paint cancellation is tracked per monitor, plus a global epoch
 for requests that name no output; a paint on one monitor no longer cuts another
 monitor's running transition short.
 
