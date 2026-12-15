@@ -63,14 +63,34 @@ wallflux wallpaper preview-clear -m DP-1               # restore the assignment
 
 ```toml
 [wallpaper]
-transition = "slide"   # slide | fade | none (alias: cut)
+transition = "slide"   # slide | fade | zoom | blur | wipe | circle | split | none (alias: cut)
 duration_ms = 200      # 50..2000
+easing = "ease-out"    # linear | ease-in | ease-out | ease-in-out
 ```
 
 `transition` is the animation of every paint: an explicit `set`, a preview and a
-workspace switch. `wallflux wallpaper transition [slide|fade|none]` prints or
-changes the running daemon's transition; the configuration file is the
-persistent source.
+workspace switch. `wallflux wallpaper transition [NAME]` prints or changes the
+running daemon's transition; add `--easing CURVE` (or pass only `--easing`) to
+change the progress curve. Without either option it prints both values, and the
+configuration file is the persistent source.
+
+The effects are:
+
+- `slide`: moves the outgoing frame out while the new one enters. Direction
+  follows workspace order.
+- `fade`: crossfades old and new.
+- `zoom`: slightly enlarges the outgoing frame around the centre while fading in
+  the new one.
+- `blur`: progressively blurs the outgoing frame (a coarse box blur prepared
+  once per transition) and fades to the new one.
+- `wipe`: reveals the new frame across a moving boundary from one edge.
+- `circle`: reveals the new frame through a circle expanding from the centre.
+- `split`: reveals the new frame through two moving sections from opposite
+  sides.
+- `none` (alias `cut`): draws the new frame in one step, with no animation.
+
+`easing` defaults to the cubic `ease-out` used by earlier releases; `ease-in`,
+`ease-in-out` and `linear` are also available.
 
 :::note
 The compositor already animates a workspace switch. Wallflux paints exactly once

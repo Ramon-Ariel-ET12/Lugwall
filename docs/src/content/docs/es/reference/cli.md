@@ -28,11 +28,15 @@ wallflux wallpaper get [-m DP-1] [-w 3]
 wallflux wallpaper list
 wallflux wallpaper preview ~/walls/other.jpg [-m DP-1]
 wallflux wallpaper preview-clear [-m DP-1]
-wallflux wallpaper transition [slide|fade|none]   # sin nombre: lo imprime
+wallflux wallpaper transition [NAME] [--easing CURVE]   # sin argumentos: imprime ambos
 ```
 
 `--only-if-missing` convierte `set` en una operación vacía para un espacio que ya
 tiene asignación, que es lo que necesita un barrido de siembra.
+
+`wallpaper transition` acepta `slide`, `fade`, `zoom`, `blur`, `wipe`, `circle`,
+`split` o `none` (alias `cut`), y `--easing` acepta `linear`, `ease-in`,
+`ease-out` o `ease-in-out`. Cualquiera de las dos opciones se puede pasar sola.
 
 ## Paleta (local)
 

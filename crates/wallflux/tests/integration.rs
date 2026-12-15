@@ -638,8 +638,28 @@ fn protocol_errors_are_typed() {
         .call(methods::WALLPAPER_TRANSITION, json!({"name": "fade"}))
         .unwrap();
     assert_eq!(tr["transition"], json!("fade"));
+    assert_eq!(tr["easing"], json!("ease-out"));
+    for name in ["zoom", "blur", "wipe", "circle", "split", "none"] {
+        let reply: Value = c
+            .call(methods::WALLPAPER_TRANSITION, json!({"name": name}))
+            .unwrap();
+        assert_eq!(reply["transition"], json!(name));
+    }
+    let err = c
+        .call(methods::WALLPAPER_TRANSITION, json!({"easing": "bounce"}))
+        .unwrap_err();
+    match err {
+        ipc::IpcError::Remote { code, .. } => assert_eq!(code, -32602),
+        other => panic!("unexpected error: {other}"),
+    }
+    let eased: Value = c
+        .call(methods::WALLPAPER_TRANSITION, json!({"easing": "linear"}))
+        .unwrap();
+    assert_eq!(eased["easing"], json!("linear"));
+    assert_eq!(eased["transition"], json!("none"), "name must be unchanged");
     let current: Value = c.call(methods::WALLPAPER_TRANSITION, json!({})).unwrap();
-    assert_eq!(current["transition"], json!("fade"));
+    assert_eq!(current["transition"], json!("none"));
+    assert_eq!(current["easing"], json!("linear"));
 }
 
 /// The user copy wins, and deleting it falls back to the system default.

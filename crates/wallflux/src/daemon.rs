@@ -404,19 +404,24 @@ impl Daemon {
     }
 
     fn transition(&self, params: &Value) -> Result<Value, RpcError> {
-        match crate::ipc::opt_str(params, "name") {
-            Some(name) => match self.pipeline.set_transition(&name) {
-                Ok(()) => Ok(json!({"transition": name})),
-                // An unknown transition is a bad request, not a successful
-                // reply carrying an `error` field.
-                Err(e) => Err(RpcError {
-                    code: Response::INVALID_PARAMS,
-                    message: e,
-                    data: Some(json!({"stage": "wallpaper"})),
-                }),
-            },
-            None => Ok(json!({"transition": self.pipeline.transition()})),
+        let name = crate::ipc::opt_str(params, "name");
+        let easing = crate::ipc::opt_str(params, "easing");
+        if let Err(message) = self
+            .pipeline
+            .set_animation(name.as_deref(), easing.as_deref())
+        {
+            // An unknown transition/easing is a bad request, not a successful
+            // reply carrying an `error` field.
+            return Err(RpcError {
+                code: Response::INVALID_PARAMS,
+                message,
+                data: Some(json!({"stage": "wallpaper"})),
+            });
         }
+        Ok(json!({
+            "transition": self.pipeline.transition(),
+            "easing": self.pipeline.easing(),
+        }))
     }
 
     fn preview(&self, params: &Value, clear: bool) -> Result<Value, RpcError> {

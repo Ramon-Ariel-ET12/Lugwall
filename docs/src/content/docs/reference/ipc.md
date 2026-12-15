@@ -38,7 +38,7 @@ stage is reported through the `pipeline.failed` event with `stage:"color"`).
 | `wallpaper.set` | `{path, monitor?, workspace?="1", wallpaper_only?, only_if_missing?}` | `{applied:[{monitor,workspace}], skipped?:[{monitor,workspace,reason}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
 | `wallpaper.get` | `{monitor?, workspace?}` | `{entries:[{monitor,workspace,path}]}` |
 | `wallpaper.list` | — | `{monitors:[{name,workspaces:{ws:path}}], known_monitors:[…]}` |
-| `wallpaper.transition` | `{name?}` | `{transition}`; an unknown name is `-32602` |
+| `wallpaper.transition` | `{name?, easing?}` | `{transition, easing}`; an unknown name or curve is `-32602` |
 | `wallpaper.preview` | `{monitor?, path}` | `{ok}` (not persisted) |
 | `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restores the assignment) |
 | `theme.get` | — | `{variant, override, variant_mode}` |

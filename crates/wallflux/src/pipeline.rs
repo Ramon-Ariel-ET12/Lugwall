@@ -19,9 +19,9 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wallflux_colors::{Palette, RequestedMode, Source};
-use wallflux_core::{Config, TransitionKind};
+use wallflux_core::{Config, EasingKind, TransitionKind};
 use wallflux_wallpaper::player::MpvpaperPlayer;
-use wallflux_wallpaper::transition::Effect;
+use wallflux_wallpaper::transition::{Easing, Effect};
 use wallflux_wallpaper::{watch::Switch, Engine};
 
 use crate::app;
@@ -113,7 +113,7 @@ struct Inner {
     /// Animation settings last applied to the engine, so a reload only
     /// re-applies them when the file actually changed (a runtime
     /// `wallpaper transition` choice must survive an unrelated reload).
-    applied_anim: Mutex<(TransitionKind, u64)>,
+    applied_anim: Mutex<(TransitionKind, u64, EasingKind)>,
     /// Last reported compositor availability, to publish transitions only.
     backend_was_degraded: AtomicBool,
     /// The worker thread, observed on shutdown so it does not paint after the
@@ -151,6 +151,7 @@ impl Pipeline {
         engine.refresh_sizes();
         engine.set_effect(effect_for(config.wallpaper.transition));
         engine.set_transition_ms(config.wallpaper.duration_ms);
+        engine.set_easing(easing_for(config.wallpaper.easing));
         engine.preload_all(config.wallpaper.preload_threads);
 
         let known_monitors = discover_monitors(&engine);
@@ -165,7 +166,11 @@ impl Pipeline {
             publish_lock: Mutex::new(()),
             variant_override: Mutex::new(variant_override),
             known_monitors: Mutex::new(known_monitors),
-            applied_anim: Mutex::new((config.wallpaper.transition, config.wallpaper.duration_ms)),
+            applied_anim: Mutex::new((
+                config.wallpaper.transition,
+                config.wallpaper.duration_ms,
+                config.wallpaper.easing,
+            )),
             worker: Mutex::new(None),
             stopping: AtomicBool::new(false),
         });
@@ -277,10 +282,48 @@ impl Pipeline {
         self.inner.engine.effect().name().into()
     }
 
+    pub fn easing(&self) -> String {
+        self.inner.engine.easing().name().into()
+    }
+
     pub fn set_transition(&self, name: &str) -> Result<(), String> {
         Effect::from_name(name)
             .map(|e| self.inner.engine.set_effect(e))
-            .ok_or_else(|| format!("unknown transition '{name}' (slide|fade|none)"))
+            .ok_or_else(|| format!("unknown transition '{name}' ({})", Effect::NAMES))
+    }
+
+    pub fn set_easing(&self, name: &str) -> Result<(), String> {
+        Easing::from_name(name)
+            .map(|e| self.inner.engine.set_easing(e))
+            .ok_or_else(|| format!("unknown easing '{name}' ({})", Easing::NAMES))
+    }
+
+    /// Validate and apply the two animation choices together, so an invalid
+    /// second value cannot leave the first one half-applied.
+    pub fn set_animation(
+        &self,
+        transition: Option<&str>,
+        easing: Option<&str>,
+    ) -> Result<(), String> {
+        let effect = transition
+            .map(|name| {
+                Effect::from_name(name)
+                    .ok_or_else(|| format!("unknown transition '{name}' ({})", Effect::NAMES))
+            })
+            .transpose()?;
+        let easing = easing
+            .map(|name| {
+                Easing::from_name(name)
+                    .ok_or_else(|| format!("unknown easing '{name}' ({})", Easing::NAMES))
+            })
+            .transpose()?;
+        if let Some(effect) = effect {
+            self.inner.engine.set_effect(effect);
+        }
+        if let Some(easing) = easing {
+            self.inner.engine.set_easing(easing);
+        }
+        Ok(())
     }
 
     pub fn preview(&self, monitor: &str, path: &str) -> Result<(), String> {
@@ -423,7 +466,12 @@ impl Pipeline {
             _ => false,
         };
         if !same_target {
-            self.inner.engine.request_repaint();
+            // Named switches cancel only their own monitor: one output's change
+            // must not abort another output's running transition.
+            match switch.monitor.as_deref() {
+                Some(monitor) => self.inner.engine.request_repaint_for(monitor),
+                None => self.inner.engine.request_repaint(),
+            }
         }
         let _ = self.queue.send(Job::ApplyCurrent { switch });
     }
@@ -435,11 +483,16 @@ impl Pipeline {
         *wallflux_wallpaper::locks::lock(&self.inner.config) = config.clone();
         // Only when the file actually changed: a reload for an unrelated key
         // must not undo a transition picked at runtime through the CLI.
-        let wanted = (config.wallpaper.transition, config.wallpaper.duration_ms);
+        let wanted = (
+            config.wallpaper.transition,
+            config.wallpaper.duration_ms,
+            config.wallpaper.easing,
+        );
         let mut applied = wallflux_wallpaper::locks::lock(&self.inner.applied_anim);
         if *applied != wanted {
             self.inner.engine.set_effect(effect_for(wanted.0));
             self.inner.engine.set_transition_ms(wanted.1);
+            self.inner.engine.set_easing(easing_for(wanted.2));
             *applied = wanted;
         }
     }
@@ -450,6 +503,20 @@ fn effect_for(kind: TransitionKind) -> Effect {
         TransitionKind::Slide => Effect::Slide,
         TransitionKind::Fade => Effect::Fade,
         TransitionKind::None => Effect::Cut,
+        TransitionKind::Zoom => Effect::Zoom,
+        TransitionKind::Blur => Effect::Blur,
+        TransitionKind::Wipe => Effect::Wipe,
+        TransitionKind::Circle => Effect::Circle,
+        TransitionKind::Split => Effect::Split,
+    }
+}
+
+fn easing_for(kind: EasingKind) -> Easing {
+    match kind {
+        EasingKind::Linear => Easing::Linear,
+        EasingKind::EaseIn => Easing::EaseIn,
+        EasingKind::EaseOut => Easing::EaseOut,
+        EasingKind::EaseInOut => Easing::EaseInOut,
     }
 }
 

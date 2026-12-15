@@ -102,6 +102,8 @@ struct GetArgs {
 #[derive(Debug, Args)]
 struct TransitionArgs {
     name: Option<String>,
+    #[arg(long)]
+    easing: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -446,7 +448,7 @@ fn dispatch(cli: &Cli) -> Outcome {
             WallpaperSub::Transition(a) => remote(
                 &sock,
                 crate::ipc::methods::WALLPAPER_TRANSITION,
-                json!({"name": a.name}),
+                json!({"name": a.name, "easing": a.easing}),
             ),
             WallpaperSub::Preview(a) => remote(
                 &sock,
@@ -763,6 +765,14 @@ fn render_human(method: &str, value: &Value) -> String {
         crate::ipc::methods::WALLPAPER_SET => pretty_set(value),
         crate::ipc::methods::WALLPAPER_GET => pretty_entries(value),
         crate::ipc::methods::WALLPAPER_LIST => pretty_monitors(value),
+        crate::ipc::methods::WALLPAPER_TRANSITION => format!(
+            "transition={} easing={}",
+            value
+                .get("transition")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            value.get("easing").and_then(Value::as_str).unwrap_or("?"),
+        ),
         crate::ipc::methods::THEME_GET => {
             let variant = value.get("variant").and_then(Value::as_str).unwrap_or("?");
             match value.get("override").and_then(Value::as_str) {
@@ -1209,6 +1219,29 @@ mod tests {
         assert_eq!(value["only_if_missing"], serde_json::json!(false));
         assert_eq!(value["path"], json!("/a.jpg"));
         assert_eq!(value["monitor"], json!("DP-1"));
+    }
+
+    #[test]
+    fn transition_args_accept_name_and_easing() {
+        let cli = parse(&["wallpaper", "transition", "zoom", "--easing", "linear"]);
+        let Command::Wallpaper(w) = cli.cmd else {
+            panic!("not a wallpaper command");
+        };
+        let WallpaperSub::Transition(a) = w.cmd else {
+            panic!("not a transition command");
+        };
+        assert_eq!(a.name.as_deref(), Some("zoom"));
+        assert_eq!(a.easing.as_deref(), Some("linear"));
+
+        let cli = parse(&["wallpaper", "transition"]);
+        let Command::Wallpaper(w) = cli.cmd else {
+            panic!("not a wallpaper command");
+        };
+        let WallpaperSub::Transition(a) = w.cmd else {
+            panic!("not a transition command");
+        };
+        assert!(a.name.is_none());
+        assert!(a.easing.is_none());
     }
 
     #[test]

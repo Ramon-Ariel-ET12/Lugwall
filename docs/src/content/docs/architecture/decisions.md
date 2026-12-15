@@ -106,6 +106,23 @@ pre-switch snapshot; they must not animate.
 `wallflux palette generate`, not `wallflux set`. A transition cut short by a new
 request marks the monitor incomplete so the next repaint cannot skip it.
 
+## Transitions render, the engine animates
+
+**Decision.** `transition::Transition` owns per-effect pixel work and the shared
+frame inputs, geometry, direction, progress and easing. `Engine` owns the
+animation loop: timing, pacing, previous-frame selection, cancellation, backend
+presentation and the final frame. Effects are enum variants rendered by a
+`match`, not a trait hierarchy or registry; blur and zoom prepare their buffers
+once per transition.
+
+**Why.** A new effect should add a renderer and tests without duplicating the
+loop, frame pacing, cancellation or Wayland interaction. The same separation
+keeps effect-specific work out of engine state.
+
+**Consequence.** Paint cancellation is tracked per monitor, plus a global epoch
+for requests that name no output; a paint on one monitor no longer cuts another
+monitor's running transition short.
+
 ## Publishing is serialised
 
 **Decision.** The worker, the startup pass and `theme set` share one publish

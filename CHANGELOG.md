@@ -10,6 +10,13 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Added
 
+- Five new wallpaper transitions: `zoom`, `blur`, `wipe`, `circle` and
+  `split`, alongside `slide`, `fade` and `none`.
+- An independent easing curve for transitions: `[wallpaper] easing`
+  (`linear`, `ease-in`, `ease-out` default, `ease-in-out`), overridable with
+  `WALLFLUX_EASING` or at runtime with `wallflux wallpaper transition --easing`
+  and the `easing` field of the `wallpaper.transition` IPC method. The default
+  keeps the previous cubic ease-out.
 - A `hypr_lua.lua` example for Hyprland 0.5x configurations that use the Lua
   config.
 
@@ -26,6 +33,8 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Fixed
 
+- A paint on one output no longer cancels a running transition on another
+  output; paint cancellation is now tracked per monitor.
 - A workspace switch no longer slides the wallpaper a second time when the
   palette is regenerated after the switch. Clients must refresh colors with
   `wallflux palette generate` instead of calling `wallflux set` again.

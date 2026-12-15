@@ -11,8 +11,10 @@
 [wallpaper]
 # dir = "~/.config/wallflux/wallpapers"   # default: $XDG_CONFIG_HOME/wallflux/wallpapers
 preload_threads = 0       # 0 = one per CPU
-transition = "slide"      # slide | fade | none (alias: cut)
+transition = "slide"      # slide | fade | zoom | blur | wipe | circle | split | none
+                          # (none alias: cut)
 duration_ms = 200         # animation length, 50..2000 ms
+easing = "ease-out"       # linear | ease-in | ease-out | ease-in-out
 
 [palette]
 scheme = ""               # "" = default; vibrant | expressive | neutral | monochrome

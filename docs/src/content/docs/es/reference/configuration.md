@@ -27,8 +27,10 @@ son errores, y `duration_ms` se limita a 50..2000. Usa
 [wallpaper]
 # dir = "~/.config/wallflux/wallpapers"   # archivos de asignación, uno por monitor
 preload_threads = 0                       # 0 = uno por CPU
-transition = "slide"                      # slide | fade | none (alias: cut)
+transition = "slide"                      # slide | fade | zoom | blur | wipe | circle | split | none
+                                           # none acepta el alias cut
 duration_ms = 200                         # 50..2000 ms
+easing = "ease-out"                       # linear | ease-in | ease-out | ease-in-out
 
 [palette]
 scheme = ""                               # "" = por defecto; vibrant | expressive
@@ -64,7 +66,8 @@ Un `wallflux theme set dark|light` explícito (servido por el demonio) sobrescri
 | Variable | Efecto |
 |---|---|
 | `WALLFLUX_CONFIG` | Ruta del archivo de configuración. |
-| `WALLFLUX_TRANSITION` | `slide` \| `fade` \| `none` (alias `cut`). |
+| `WALLFLUX_TRANSITION` | `slide` \| `fade` \| `zoom` \| `blur` \| `wipe` \| `circle` \| `split` \| `none` (alias `cut`). |
+| `WALLFLUX_EASING` | `linear` \| `ease-in` \| `ease-out` \| `ease-in-out`. |
 | `WALLFLUX_VARIANT_MODE` | `auto` \| `dark` \| `light`. |
 | `WALLFLUX_WALLPAPER_DIR` | Directorio de fondos. |
 | `WALLFLUX_TEMPLATES_DIR` | Directorio de plantillas del usuario. |
@@ -76,6 +79,10 @@ previsualización y un cambio de espacio de trabajo. Un cambio es un pintado: un
 cliente que vuelve a aplicar la paleta llamando otra vez a `set` repetiría la
 animación después de que el espacio cambió, así que la paleta debe regenerarse con
 `wallflux palette generate`, que escribe el JSON y las plantillas sin pintar.
+
+`easing` se aplica al progreso normalizado antes de que cualquier efecto renderice
+un fotograma. `ease-out` (por defecto) es la curva cúbica de salida que usaban las
+versiones anteriores; `ease-in-out` es simétrica y `linear` desactiva la curva.
 
 :::caution
 `pre_hook` y `post_hook` se ejecutan con `sh -c`, agotan su tiempo a los 10

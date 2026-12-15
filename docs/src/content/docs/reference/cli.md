@@ -28,11 +28,15 @@ wallflux wallpaper get [-m DP-1] [-w 3]
 wallflux wallpaper list
 wallflux wallpaper preview ~/walls/other.jpg [-m DP-1]
 wallflux wallpaper preview-clear [-m DP-1]
-wallflux wallpaper transition [slide|fade|none]   # without a name: print it
+wallflux wallpaper transition [NAME] [--easing CURVE]   # no arguments: print both
 ```
 
 `--only-if-missing` makes `set` a no-op for a workspace that already has an
 assignment, which is what a seeding sweep needs.
+
+`wallpaper transition` accepts `slide`, `fade`, `zoom`, `blur`, `wipe`, `circle`,
+`split` or `none` (alias `cut`), and `--easing` accepts `linear`, `ease-in`,
+`ease-out` or `ease-in-out`. Either option can be passed alone.
 
 ## Palette (local)
 

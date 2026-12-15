@@ -27,8 +27,10 @@ effective value and where it came from.
 [wallpaper]
 # dir = "~/.config/wallflux/wallpapers"   # assignment files, one per monitor
 preload_threads = 0                       # 0 = one per CPU
-transition = "slide"                      # slide | fade | none (alias: cut)
+transition = "slide"                      # slide | fade | zoom | blur | wipe | circle | split | none
+                                           # none accepts the alias cut
 duration_ms = 200                         # 50..2000 ms
+easing = "ease-out"                       # linear | ease-in | ease-out | ease-in-out
 
 [palette]
 scheme = ""                               # "" = default; vibrant | expressive
@@ -64,7 +66,8 @@ An explicit `wallflux theme set dark|light` (served by the daemon) overrides
 | Variable | Effect |
 |---|---|
 | `WALLFLUX_CONFIG` | Configuration file path. |
-| `WALLFLUX_TRANSITION` | `slide` \| `fade` \| `none` (alias `cut`). |
+| `WALLFLUX_TRANSITION` | `slide` \| `fade` \| `zoom` \| `blur` \| `wipe` \| `circle` \| `split` \| `none` (alias `cut`). |
+| `WALLFLUX_EASING` | `linear` \| `ease-in` \| `ease-out` \| `ease-in-out`. |
 | `WALLFLUX_VARIANT_MODE` | `auto` \| `dark` \| `light`. |
 | `WALLFLUX_WALLPAPER_DIR` | Wallpapers directory. |
 | `WALLFLUX_TEMPLATES_DIR` | User template directory. |
@@ -77,6 +80,10 @@ re-applies the palette by calling `set` again would replay the animation after
 the workspace had changed, so the palette has to be regenerated with
 `wallflux palette generate`, which writes the JSON and templates without
 painting.
+
+`easing` is applied to the normalized progress before any effect renders a
+frame. `ease-out` (the default) is the cubic ease-out used by earlier releases;
+`ease-in-out` is symmetric, and `linear` disables the curve.
 
 :::caution
 `pre_hook` and `post_hook` run with `sh -c`, time out after 10 seconds, and take

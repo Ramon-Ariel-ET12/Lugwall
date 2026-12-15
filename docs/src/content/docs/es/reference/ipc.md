@@ -39,7 +39,7 @@ fallo de la etapa de color se informa con el evento `pipeline.failed` con
 | `wallpaper.set` | `{path, monitor?, workspace?="1", wallpaper_only?, only_if_missing?}` | `{applied:[{monitor,workspace}], skipped?:[{monitor,workspace,reason}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
 | `wallpaper.get` | `{monitor?, workspace?}` | `{entries:[{monitor,workspace,path}]}` |
 | `wallpaper.list` | — | `{monitors:[{name,workspaces:{ws:path}}], known_monitors:[…]}` |
-| `wallpaper.transition` | `{name?}` | `{transition}`; un nombre desconocido es `-32602` |
+| `wallpaper.transition` | `{name?, easing?}` | `{transition, easing}`; un nombre o curva desconocidos son `-32602` |
 | `wallpaper.preview` | `{monitor?, path}` | `{ok}` (no se persiste) |
 | `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restaura la asignación) |
 | `theme.get` | — | `{variant, override, variant_mode}` |

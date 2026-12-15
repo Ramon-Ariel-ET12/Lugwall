@@ -1,9 +1,14 @@
-//! Workspace-switch transition effects.
+//! Transition effects and their rendering.
 //!
-//! Original design: three effects (`slide`, `fade`, `cut`) rendered by the
-//! backend as a sequence of frames over a fixed duration. This module owns the
-//! direction choice and the per-frame blending math; the backend owns timing
-//! and presentation.
+//! This module owns effect identification, easing and per-frame pixel work.
+//! [`crate::Engine`] owns the animation loop: timing, frame pacing, cancellation,
+//! previous-frame selection and presentation. A [`Transition`] is created once
+//! per animation and reused for every frame, so effects that need extra buffers
+//! (blur, zoom) prepare them once rather than per frame.
+//!
+//! Effects are a closed set with a `match` in [`Transition::render`], not a
+//! plugin system: adding one means adding a variant, a name, a render arm and
+//! tests.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,15 +19,29 @@ pub enum Effect {
     #[default]
     Slide,
     Fade,
+    #[serde(rename = "none", alias = "cut")]
     Cut,
+    Zoom,
+    Blur,
+    Wipe,
+    #[serde(alias = "circular")]
+    Circle,
+    Split,
 }
 
 impl Effect {
+    pub const NAMES: &'static str = "slide|fade|zoom|blur|wipe|circle|split|none";
+
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
+        match name.trim().to_ascii_lowercase().as_str() {
             "slide" => Some(Self::Slide),
             "fade" => Some(Self::Fade),
-            "cut" | "none" => Some(Self::Cut),
+            "none" | "cut" => Some(Self::Cut),
+            "zoom" => Some(Self::Zoom),
+            "blur" => Some(Self::Blur),
+            "wipe" => Some(Self::Wipe),
+            "circle" | "circular" => Some(Self::Circle),
+            "split" => Some(Self::Split),
             _ => None,
         }
     }
@@ -32,11 +51,74 @@ impl Effect {
             Self::Slide => "slide",
             Self::Fade => "fade",
             Self::Cut => "none",
+            Self::Zoom => "zoom",
+            Self::Blur => "blur",
+            Self::Wipe => "wipe",
+            Self::Circle => "circle",
+            Self::Split => "split",
+        }
+    }
+
+    /// A cut is a single frame; the engine must not start an animation.
+    pub fn is_instant(&self) -> bool {
+        matches!(self, Self::Cut)
+    }
+}
+
+/// Progress curve applied before an effect renders a frame.
+///
+/// `EaseOut` is the default and keeps the existing cubic ease-out behaviour, so
+/// configurations written before easing existed animate exactly as they did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Easing {
+    Linear,
+    EaseIn,
+    #[default]
+    EaseOut,
+    EaseInOut,
+}
+
+impl Easing {
+    pub const NAMES: &'static str = "linear|ease-in|ease-out|ease-in-out";
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "linear" => Some(Self::Linear),
+            "ease-in" | "ease_in" | "easein" => Some(Self::EaseIn),
+            "ease-out" | "ease_out" | "easeout" => Some(Self::EaseOut),
+            "ease-in-out" | "ease_in_out" | "easeinout" => Some(Self::EaseInOut),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::EaseIn => "ease-in",
+            Self::EaseOut => "ease-out",
+            Self::EaseInOut => "ease-in-out",
+        }
+    }
+
+    pub fn apply(&self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::EaseIn => t * t * t,
+            Self::EaseOut => 1.0 - (1.0 - t).powi(3),
+            Self::EaseInOut if t < 0.5 => 4.0 * t * t * t,
+            Self::EaseInOut => 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0,
         }
     }
 }
 
-/// Slide direction derived from workspace order.
+/// The default cubic ease-out, kept for callers that only need a curve.
+pub fn ease(t: f64) -> f64 {
+    Easing::default().apply(t)
+}
+
+/// Slide/wipe direction derived from workspace order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Forward,
@@ -62,6 +144,14 @@ pub const DEFAULT_DURATION_MS: u64 = 200;
 /// producer wait on buffer releases (measured: 120 fps stretched a 200 ms
 /// slide to ~370 ms because every frame blocked ~8 ms for a free slot).
 pub const FPS: u64 = 60;
+/// How much the outgoing image grows during `zoom` at full progress.
+const ZOOM_AMOUNT: f64 = 0.12;
+/// Downscale factor for the one-time blur preparation. The blur is computed on
+/// this smaller buffer and upsampled once, then every frame only blends three
+/// full frames; blurring 1080p from scratch on every frame would not fit the
+/// frame budget.
+const BLUR_DOWNSCALE: usize = 4;
+const BLUR_RADIUS: usize = 2;
 
 /// Frames for `duration_ms` at [`FPS`].
 pub fn frame_count(duration_ms: u64) -> usize {
@@ -73,92 +163,335 @@ pub fn frame_period() -> std::time::Duration {
     std::time::Duration::from_nanos(1_000_000_000 / FPS)
 }
 
-/// Ease-out cubic.
-pub fn ease(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+/// One axis sample for bilinear scaling: source pixels `i0`/`i1` and an 8-bit
+/// weight between them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Axis {
+    i0: usize,
+    i1: usize,
+    frac: u16,
 }
 
-/// Blend `old_frame` into `new_frame` (both `w*h` RGBA) into `out`.
-/// `progress` runs 0.0 (all old) to 1.0 (all new).
+/// A transition prepared for one animation.
 ///
-/// Nine scalar parameters is the honest shape of this function (two frames +
-/// geometry + effect + direction + progress); call sites pass them through.
-#[allow(clippy::too_many_arguments)]
-pub fn render_into(
-    old_frame: &[u8],
-    new_frame: &[u8],
-    out: &mut [u8],
-    w: u32,
-    h: u32,
+/// Construct it once with the old and new frames, then call [`Self::render`] for
+/// each frame. Expensive effect data (the blurred old frame, the zoom lookup
+/// tables, the circle distance table) is built on first use and reused.
+pub struct Transition<'a> {
+    old: &'a [u8],
+    new: &'a [u8],
+    width: usize,
+    height: usize,
     effect: Effect,
-    dir: Direction,
-    progress: f64,
-) {
-    let px = (w as usize) * (h as usize);
-    debug_assert_eq!(old_frame.len(), px * 4);
-    debug_assert_eq!(new_frame.len(), px * 4);
-    debug_assert_eq!(out.len(), px * 4);
-    let t = ease(progress);
-    match effect {
-        Effect::Cut => out.copy_from_slice(new_frame),
-        Effect::Fade => {
-            // Weighted blend in integer space, 2 packed bytes at a time: the
-            // previous version did four f64 conversions and a `round()` per pixel
-            // (8M of them per 1080p frame), which cost ~13 ms per frame and pushed
-            // a 200 ms fade to ~350 ms.
-            let weight = (t.clamp(0.0, 1.0) * 256.0).round() as u32;
-            let inv = 256 - weight;
-            let (pairs_out, rest_out) = out.as_chunks_mut::<8>();
-            let (pairs_old, rest_old) = old_frame.as_chunks::<8>();
-            let (pairs_new, rest_new) = new_frame.as_chunks::<8>();
-            for ((o, a), b) in pairs_out.iter_mut().zip(pairs_old).zip(pairs_new) {
-                *o = blend_pair(*a, *b, inv, weight);
-            }
-            // A trailing pixel when the frame has an odd number of them.
-            for ((o, a), b) in rest_out
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(rest_old.as_chunks::<4>().0)
-                .zip(rest_new.as_chunks::<4>().0)
-            {
-                for c in 0..4 {
-                    o[c] = ((a[c] as u32 * inv + b[c] as u32 * weight) >> 8) as u8;
+    direction: Direction,
+    easing: Easing,
+    blurred_old: Option<Vec<u8>>,
+    blur_x: Vec<Axis>,
+    blur_y: Vec<Axis>,
+    zoom_x: Vec<Axis>,
+    zoom_y: Vec<Axis>,
+    circle_dx2: Vec<f64>,
+    /// One vertically resampled row, reused by zoom and blur upsampling.
+    row_scratch: Vec<u32>,
+}
+
+impl<'a> Transition<'a> {
+    pub fn new(
+        old: &'a [u8],
+        new: &'a [u8],
+        width: u32,
+        height: u32,
+        effect: Effect,
+        direction: Direction,
+        easing: Easing,
+    ) -> Self {
+        Self {
+            old,
+            new,
+            width: width as usize,
+            height: height as usize,
+            effect,
+            direction,
+            easing,
+            blurred_old: None,
+            blur_x: Vec::new(),
+            blur_y: Vec::new(),
+            zoom_x: Vec::new(),
+            zoom_y: Vec::new(),
+            circle_dx2: Vec::new(),
+            row_scratch: Vec::new(),
+        }
+    }
+
+    /// Render one frame at `progress` (0.0 = old, 1.0 = new).
+    pub fn render(&mut self, out: &mut [u8], progress: f64) {
+        let pixels = self.width * self.height * 4;
+        debug_assert_eq!(self.old.len(), pixels);
+        debug_assert_eq!(self.new.len(), pixels);
+        debug_assert_eq!(out.len(), pixels);
+        let t = self.easing.apply(progress);
+        if self.effect.is_instant() || t >= 1.0 {
+            out.copy_from_slice(self.new);
+            return;
+        }
+        if t <= 0.0 {
+            out.copy_from_slice(self.old);
+            return;
+        }
+        match self.effect {
+            Effect::Slide => self.render_slide(out, t),
+            Effect::Fade => blend_into(out, self.old, self.new, weight(t)),
+            Effect::Zoom => self.render_zoom(out, t),
+            Effect::Blur => self.render_blur(out, t),
+            Effect::Wipe => self.render_wipe(out, t),
+            Effect::Circle => self.render_circle(out, t),
+            Effect::Split => self.render_split(out, t),
+            // Handled above.
+            Effect::Cut => out.copy_from_slice(self.new),
+        }
+    }
+
+    fn render_slide(&self, out: &mut [u8], t: f64) {
+        let (w, h) = (self.width, self.height);
+        let shift = ((t * w as f64).round() as usize).min(w);
+        if shift == 0 {
+            out.copy_from_slice(self.old);
+            return;
+        }
+        if shift >= w {
+            out.copy_from_slice(self.new);
+            return;
+        }
+        let row_bytes = w * 4;
+        for y in 0..h {
+            let row = y * row_bytes;
+            let o = &mut out[row..row + row_bytes];
+            let old = &self.old[row..row + row_bytes];
+            let new = &self.new[row..row + row_bytes];
+            match self.direction {
+                Direction::Backward => {
+                    let (head, tail) = o.split_at_mut(shift * 4);
+                    head.copy_from_slice(&new[(w - shift) * 4..]);
+                    tail.copy_from_slice(&old[..(w - shift) * 4]);
+                }
+                _ => {
+                    let (head, tail) = o.split_at_mut((w - shift) * 4);
+                    head.copy_from_slice(&old[shift * 4..]);
+                    tail.copy_from_slice(&new[..shift * 4]);
                 }
             }
         }
-        Effect::Slide => {
-            let w = w as usize;
-            let h = h as usize;
-            let shift = ((t * w as f64).round() as usize).min(w);
-            if shift == 0 {
-                out.copy_from_slice(old_frame);
-                return;
+    }
+
+    fn render_wipe(&self, out: &mut [u8], t: f64) {
+        let boundary = boundary(self.width, t);
+        for y in 0..self.height {
+            let row = y * self.width * 4;
+            copy_reveal_row(
+                &mut out[row..row + self.width * 4],
+                &self.old[row..row + self.width * 4],
+                &self.new[row..row + self.width * 4],
+                boundary,
+                !matches!(self.direction, Direction::Backward),
+            );
+        }
+    }
+
+    fn render_split(&self, out: &mut [u8], t: f64) {
+        let boundary = boundary(self.width, t);
+        let top_rows = self.height / 2;
+        let forward = !matches!(self.direction, Direction::Backward);
+        for y in 0..self.height {
+            let row = y * self.width * 4;
+            let from_right = if y < top_rows { forward } else { !forward };
+            copy_reveal_row(
+                &mut out[row..row + self.width * 4],
+                &self.old[row..row + self.width * 4],
+                &self.new[row..row + self.width * 4],
+                boundary,
+                from_right,
+            );
+        }
+    }
+
+    fn render_circle(&mut self, out: &mut [u8], t: f64) {
+        let (w, h) = (self.width, self.height);
+        if self.circle_dx2.len() != w {
+            let cx = w as f64 / 2.0;
+            self.circle_dx2.clear();
+            self.circle_dx2.reserve(w);
+            for x in 0..w {
+                let dx = x as f64 + 0.5 - cx;
+                self.circle_dx2.push(dx * dx);
             }
-            if shift >= w {
-                out.copy_from_slice(new_frame);
-                return;
-            }
-            // `out` is the concatenation `old[shift..] ++ new[..shift]` (forward) or
-            // `new[w-shift..] ++ old[..w-shift]` (backward), so each row is two
-            // slice copies instead of a per-pixel branch over 2M pixels.
-            for y in 0..h {
-                let row = y * w * 4;
-                let o = &mut out[row..row + w * 4];
-                match dir {
-                    Direction::Backward => {
-                        let (head, tail) = o.split_at_mut(shift * 4);
-                        head.copy_from_slice(&new_frame[row + (w - shift) * 4..row + w * 4]);
-                        tail.copy_from_slice(&old_frame[row..row + (w - shift) * 4]);
-                    }
-                    _ => {
-                        let (head, tail) = o.split_at_mut((w - shift) * 4);
-                        head.copy_from_slice(&old_frame[row + shift * 4..row + w * 4]);
-                        tail.copy_from_slice(&new_frame[row..row + shift * 4]);
-                    }
+        }
+        let cx = w as f64 / 2.0;
+        let cy = h as f64 / 2.0;
+        let max_dx = (0.5 - cx).abs().max((w as f64 - 0.5 - cx).abs());
+        let max_dy = (0.5 - cy).abs().max((h as f64 - 0.5 - cy).abs());
+        let radius = (max_dx * max_dx + max_dy * max_dy).sqrt() * t;
+        let radius2 = radius * radius;
+        for y in 0..h {
+            let dy = y as f64 + 0.5 - cy;
+            let dy2 = dy * dy;
+            let row = y * w * 4;
+            for x in 0..w {
+                let px = row + x * 4;
+                if self.circle_dx2[x] + dy2 <= radius2 {
+                    out[px..px + 4].copy_from_slice(&self.new[px..px + 4]);
+                } else {
+                    out[px..px + 4].copy_from_slice(&self.old[px..px + 4]);
                 }
             }
+        }
+    }
+
+    fn render_zoom(&mut self, out: &mut [u8], t: f64) {
+        let (w, h) = (self.width, self.height);
+        let scale = 1.0 + ZOOM_AMOUNT * t;
+        let (zoom_x, zoom_y) = (&mut self.zoom_x, &mut self.zoom_y);
+        fill_axis(zoom_x, w, w, |x| {
+            let cx = w as f64 / 2.0;
+            (x as f64 + 0.5 - cx) / scale + cx - 0.5
+        });
+        fill_axis(zoom_y, h, h, |y| {
+            let cy = h as f64 / 2.0;
+            (y as f64 + 0.5 - cy) / scale + cy - 0.5
+        });
+        let weight = weight(t);
+        let old_pixels = self.old.as_chunks::<4>().0;
+        let new_pixels = self.new.as_chunks::<4>().0;
+        let out_pixels = out.as_chunks_mut::<4>().0;
+        if self.row_scratch.len() != w {
+            self.row_scratch.resize(w, 0);
+        }
+        for (y, ay) in self.zoom_y.iter().copied().enumerate() {
+            let row = y * w;
+            vertical_row(old_pixels, w, ay, &mut self.row_scratch[..w]);
+            for (x, ax) in self.zoom_x.iter().copied().enumerate() {
+                let old = mix_px(
+                    self.row_scratch[ax.i0],
+                    self.row_scratch[ax.i1],
+                    ax.frac as u32,
+                );
+                let new = u32::from_le_bytes(new_pixels[row + x]);
+                out_pixels[row + x] = mix_px(old, new, weight).to_le_bytes();
+            }
+        }
+    }
+
+    fn render_blur(&mut self, out: &mut [u8], t: f64) {
+        if self.blurred_old.is_none() {
+            let (w, h) = (self.width, self.height);
+            let (small, bw, bh) = blur_small(self.old, w, h);
+            fill_axis(&mut self.blur_x, w, bw, |x| {
+                (x as f64 + 0.5) * bw as f64 / w as f64 - 0.5
+            });
+            fill_axis(&mut self.blur_y, h, bh, |y| {
+                (y as f64 + 0.5) * bh as f64 / h as f64 - 0.5
+            });
+            let mut blurred = vec![0u8; w * h * 4];
+            let small_pixels = small.as_chunks::<4>().0;
+            let blurred_pixels = blurred.as_chunks_mut::<4>().0;
+            if self.row_scratch.len() != w {
+                self.row_scratch.resize(w, 0);
+            }
+            let row_scratch = &mut self.row_scratch[..bw];
+            for (y, ay) in self.blur_y.iter().copied().enumerate() {
+                let row = y * w;
+                vertical_row(small_pixels, bw, ay, row_scratch);
+                for (x, ax) in self.blur_x.iter().copied().enumerate() {
+                    blurred_pixels[row + x] =
+                        mix_px(row_scratch[ax.i0], row_scratch[ax.i1], ax.frac as u32)
+                            .to_le_bytes();
+                }
+            }
+            self.blurred_old = Some(blurred);
+        }
+        // Blur the outgoing frame, then fade it into the incoming one on the
+        // same progress curve so both effects stay visible together.
+        let blend = weight(t);
+        blend_into(
+            out,
+            self.old,
+            self.blurred_old.as_deref().expect("prepared above"),
+            blend,
+        );
+        blend_in_place(out, self.new, blend);
+    }
+}
+
+/// New-image width in pixels for a moving boundary.
+fn boundary(width: usize, t: f64) -> usize {
+    ((t * width as f64).round() as usize).min(width)
+}
+
+/// Put `new` on one side of `boundary` and `old` on the other.
+/// `from_right` means the new image grows in from the right edge.
+fn copy_reveal_row(out: &mut [u8], old: &[u8], new: &[u8], boundary: usize, from_right: bool) {
+    let split = boundary * 4;
+    if split == 0 {
+        out.copy_from_slice(old);
+        return;
+    }
+    if split >= out.len() {
+        out.copy_from_slice(new);
+        return;
+    }
+    if from_right {
+        let (head, tail) = out.split_at_mut(out.len() - split);
+        head.copy_from_slice(&old[..old.len() - split]);
+        tail.copy_from_slice(&new[new.len() - split..]);
+    } else {
+        let (head, tail) = out.split_at_mut(split);
+        head.copy_from_slice(&new[..split]);
+        tail.copy_from_slice(&old[split..]);
+    }
+}
+
+/// 8-bit blend weight for `t` in 0.0..=1.0.
+fn weight(t: f64) -> u32 {
+    (t.clamp(0.0, 1.0) * 256.0).round() as u32
+}
+
+/// Blend `a` into `b` by `weight` (0 = all `a`, 256 = all `b`).
+fn blend_into(out: &mut [u8], a: &[u8], b: &[u8], weight: u32) {
+    let inv = 256 - weight;
+    let (pairs_out, rest_out) = out.as_chunks_mut::<8>();
+    let (pairs_a, rest_a) = a.as_chunks::<8>();
+    let (pairs_b, rest_b) = b.as_chunks::<8>();
+    for ((o, a), b) in pairs_out.iter_mut().zip(pairs_a).zip(pairs_b) {
+        *o = blend_pair(*a, *b, inv, weight);
+    }
+    for ((o, a), b) in rest_out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rest_a.as_chunks::<4>().0)
+        .zip(rest_b.as_chunks::<4>().0)
+    {
+        for c in 0..4 {
+            o[c] = ((a[c] as u32 * inv + b[c] as u32 * weight) >> 8) as u8;
+        }
+    }
+}
+
+/// Blend `b` into `out` by `weight` (0 = unchanged, 256 = all `b`).
+fn blend_in_place(out: &mut [u8], b: &[u8], weight: u32) {
+    let inv = 256 - weight;
+    let (pairs_out, rest_out) = out.as_chunks_mut::<8>();
+    let (pairs_b, rest_b) = b.as_chunks::<8>();
+    for (o, b) in pairs_out.iter_mut().zip(pairs_b) {
+        *o = blend_pair(*o, *b, inv, weight);
+    }
+    for (o, b) in rest_out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rest_b.as_chunks::<4>().0)
+    {
+        for c in 0..4 {
+            o[c] = ((o[c] as u32 * inv + b[c] as u32 * weight) >> 8) as u8;
         }
     }
 }
@@ -184,20 +517,254 @@ fn blend_pair(old: [u8; 8], new: [u8; 8], inv: u32, weight: u32) -> [u8; 8] {
     ]
 }
 
+/// Downsample, blur and return the small image plus its dimensions.
+fn blur_small(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+    let bw = (w / BLUR_DOWNSCALE).max(1);
+    let bh = (h / BLUR_DOWNSCALE).max(1);
+    let mut small = vec![0u8; bw * bh * 4];
+    for by in 0..bh {
+        let y0 = by * h / bh;
+        let y1 = (((by + 1) * h / bh).max(y0 + 1)).min(h);
+        for bx in 0..bw {
+            let x0 = bx * w / bw;
+            let x1 = (((bx + 1) * w / bw).max(x0 + 1)).min(w);
+            let mut sum = [0u32; 4];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = (y * w + x) * 4;
+                    for c in 0..4 {
+                        sum[c] += src[px + c] as u32;
+                    }
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u32;
+            let px = (by * bw + bx) * 4;
+            for c in 0..4 {
+                small[px + c] = (sum[c] / count) as u8;
+            }
+        }
+    }
+    let mut tmp = vec![0u8; small.len()];
+    box_pass(&small, &mut tmp, bw, bh, true);
+    box_pass(&tmp, &mut small, bw, bh, false);
+    (small, bw, bh)
+}
+
+/// One separable box-blur pass with edge clamping.
+fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, horizontal: bool) {
+    let radius = BLUR_RADIUS as isize;
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            for d in -radius..=radius {
+                let (sx, sy) = if horizontal {
+                    ((x as isize + d).clamp(0, w as isize - 1) as usize, y)
+                } else {
+                    (x, (y as isize + d).clamp(0, h as isize - 1) as usize)
+                };
+                let px = (sy * w + sx) * 4;
+                for c in 0..4 {
+                    sum[c] += src[px + c] as u32;
+                }
+            }
+            let taps = (radius * 2 + 1) as u32;
+            let px = (y * w + x) * 4;
+            for c in 0..4 {
+                dst[px + c] = (sum[c] / taps) as u8;
+            }
+        }
+    }
+}
+
+/// Rebuild a lookup table in place (no allocation after the first call).
+fn fill_axis(axes: &mut Vec<Axis>, len_dst: usize, len_src: usize, coord: impl Fn(usize) -> f64) {
+    axes.clear();
+    axes.reserve(len_dst);
+    let max = len_src.saturating_sub(1) as f64;
+    for i in 0..len_dst {
+        let s = coord(i).clamp(0.0, max);
+        let i0 = s.floor() as usize;
+        let i1 = (i0 + 1).min(len_src.saturating_sub(1));
+        let frac = ((s - i0 as f64) * 256.0).round() as u16;
+        axes.push(Axis { i0, i1, frac });
+    }
+}
+
+/// Mix two packed 4-byte pixels by `weight` (0 = all `a`, 256 = all `b`).
+/// Each byte is independent: `255 * 256` fits in 16 bits, so no carry crosses
+/// a pixel-channel boundary. Packed processing cuts the zoom/blur inner loops
+/// from four byte samples to one word sample per corner.
+#[inline(always)]
+fn mix_px(a: u32, b: u32, weight: u32) -> u32 {
+    const LO: u32 = 0x00ff_00ff;
+    let inv = 256 - weight;
+    let lo = (((a & LO) * inv + (b & LO) * weight) >> 8) & LO;
+    let hi = ((((a >> 8) & LO) * inv + ((b >> 8) & LO) * weight) >> 8) & LO;
+    lo | (hi << 8)
+}
+
+/// Interpolate two source rows into `row` once, so a bilinear pass only does
+/// the horizontal mix per output pixel.
+#[inline]
+fn vertical_row(src: &[[u8; 4]], stride: usize, y: Axis, row: &mut [u32]) {
+    let fy = y.frac as u32;
+    let base0 = y.i0 * stride;
+    let base1 = y.i1 * stride;
+    for (x, slot) in row.iter_mut().enumerate().take(stride) {
+        *slot = mix_px(
+            u32::from_le_bytes(src[base0 + x]),
+            u32::from_le_bytes(src[base1 + x]),
+            fy,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn effect_names() {
-        assert_eq!(Effect::from_name("slide"), Some(Effect::Slide));
-        assert_eq!(Effect::from_name("FADE"), Some(Effect::Fade));
-        assert_eq!(Effect::from_name("none"), Some(Effect::Cut));
-        assert_eq!(Effect::from_name("wipe"), None);
+    const ALL: [Effect; 8] = [
+        Effect::Slide,
+        Effect::Fade,
+        Effect::Cut,
+        Effect::Zoom,
+        Effect::Blur,
+        Effect::Wipe,
+        Effect::Circle,
+        Effect::Split,
+    ];
+
+    fn frame(w: u32, h: u32, f: impl Fn(usize) -> u8) -> Vec<u8> {
+        (0..(w * h * 4) as usize)
+            .map(|i| if i % 4 == 3 { 255 } else { f(i) })
+            .collect()
     }
 
-    /// The integer blend must agree with the linear definition at the endpoints
-    /// and in the middle (it replaced a per-pixel f64 version for speed).
+    #[allow(clippy::too_many_arguments)]
+    fn render(
+        effect: Effect,
+        old: &[u8],
+        new: &[u8],
+        w: u32,
+        h: u32,
+        dir: Direction,
+        easing: Easing,
+        progress: f64,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; old.len()];
+        Transition::new(old, new, w, h, effect, dir, easing).render(&mut out, progress);
+        out
+    }
+
+    #[test]
+    fn effect_names() {
+        for effect in ALL {
+            assert_eq!(Effect::from_name(effect.name()), Some(effect));
+            let json = serde_json::to_string(&effect).unwrap();
+            assert_eq!(json.trim_matches('"'), effect.name());
+            let parsed: Effect = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, effect);
+        }
+        assert_eq!(Effect::from_name("FADE"), Some(Effect::Fade));
+        assert_eq!(Effect::from_name("cut"), Some(Effect::Cut));
+        assert_eq!(Effect::from_name("circular"), Some(Effect::Circle));
+        assert_eq!(Effect::from_name("wipe"), Some(Effect::Wipe));
+        assert_eq!(Effect::from_name("unknown"), None);
+    }
+
+    #[test]
+    fn easing_names_and_curves() {
+        for easing in [
+            Easing::Linear,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+        ] {
+            assert_eq!(Easing::from_name(easing.name()), Some(easing));
+            assert!((easing.apply(0.0) - 0.0).abs() < 1e-9);
+            assert!((easing.apply(1.0) - 1.0).abs() < 1e-9);
+            assert!(easing.apply(0.25) < easing.apply(0.75));
+        }
+        assert!((Easing::Linear.apply(0.5) - 0.5).abs() < 1e-9);
+        assert!((Easing::EaseIn.apply(0.5) - 0.125).abs() < 1e-9);
+        assert!((Easing::EaseOut.apply(0.5) - 0.875).abs() < 1e-9);
+        assert!((Easing::EaseInOut.apply(0.5) - 0.5).abs() < 1e-9);
+        assert!((ease(0.5) - 0.875).abs() < 1e-9, "existing default curve");
+        for easing in [
+            Easing::Linear,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+        ] {
+            let json = serde_json::to_string(&easing).unwrap();
+            assert_eq!(json.trim_matches('"'), easing.name());
+            let parsed: Easing = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, easing);
+        }
+    }
+
+    /// Every effect must render a valid, distinct mid frame at progress 0.5,
+    /// and the endpoints must be exact.
+    #[test]
+    fn every_effect_renders_at_zero_half_and_one() {
+        let (w, h) = (7u32, 5u32);
+        let old = frame(w, h, |i| (i * 3 % 251) as u8);
+        let new = frame(w, h, |i| (255 - i * 5 % 241) as u8);
+        for effect in ALL {
+            for progress in [0.0, 0.5, 1.0] {
+                let out = render(
+                    effect,
+                    &old,
+                    &new,
+                    w,
+                    h,
+                    Direction::Forward,
+                    Easing::Linear,
+                    progress,
+                );
+                assert_eq!(out.len(), old.len(), "{effect:?} at {progress}");
+                if progress == 1.0 || effect.is_instant() {
+                    assert!(out == new, "{effect:?} at {progress} must be new");
+                } else if progress == 0.0 {
+                    assert!(out == old, "{effect:?} at 0 must be old");
+                } else {
+                    assert!(out != old && out != new, "{effect:?} mid frame");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn directions() {
+        assert_eq!(direction_for(None, 2), Direction::Flat);
+        assert_eq!(direction_for(Some(1), 2), Direction::Forward);
+        assert_eq!(direction_for(Some(3), 2), Direction::Backward);
+        assert_eq!(direction_for(Some(2), 2), Direction::Flat);
+    }
+
+    /// Every effect must be the old frame at 0 and the exact new frame at 1,
+    /// including odd dimensions and every direction.
+    #[test]
+    fn every_effect_hits_the_exact_endpoints() {
+        let (w, h) = (7, 5);
+        let old = frame(w, h, |i| (i * 3 % 251) as u8);
+        let new = frame(w, h, |i| (255 - i * 5 % 241) as u8);
+        for effect in ALL {
+            for dir in [Direction::Forward, Direction::Backward, Direction::Flat] {
+                let at_zero = render(effect, &old, &new, w, h, dir, Easing::Linear, 0.0);
+                if effect.is_instant() {
+                    assert!(at_zero == new, "{effect:?} {dir:?} cut at 0");
+                } else {
+                    assert!(at_zero == old, "{effect:?} {dir:?} at 0");
+                }
+                let at_one = render(effect, &old, &new, w, h, dir, Easing::Linear, 1.0);
+                assert!(at_one == new, "{effect:?} {dir:?} at 1");
+            }
+        }
+    }
+
+    /// The integer fade must agree with the linear definition while using the
+    /// existing ease-out default.
     #[test]
     fn fade_matches_linear_blend() {
         let (w, h) = (8u32, 4u32);
@@ -205,43 +772,16 @@ mod tests {
         let new: Vec<u8> = (0..(w * h * 4))
             .map(|i| (255 - (i * 3 % 241)) as u8)
             .collect();
-        let mut out = vec![0u8; old.len()];
-
-        render_into(
-            &old,
-            &new,
-            &mut out,
-            w,
-            h,
-            Effect::Fade,
-            Direction::Flat,
-            0.0,
-        );
-        assert_eq!(out, old, "progress 0 must be the old frame");
-        render_into(
-            &old,
-            &new,
-            &mut out,
-            w,
-            h,
-            Effect::Fade,
-            Direction::Flat,
-            1.0,
-        );
-        assert_eq!(out, new, "progress 1 must be the new frame");
-
-        // 0.5 eased to 0.875 by ease-out cubic, so compare against the linear
-        // definition at the same eased weight rather than a plain average.
         let progress = 0.5;
         let t = ease(progress);
-        render_into(
+        let out = render(
+            Effect::Fade,
             &old,
             &new,
-            &mut out,
             w,
             h,
-            Effect::Fade,
             Direction::Flat,
+            Easing::default(),
             progress,
         );
         for (i, (a, b)) in old.iter().zip(&new).enumerate() {
@@ -259,132 +799,251 @@ mod tests {
     #[test]
     fn slide_rows_are_two_copies() {
         let (w, h) = (5u32, 2u32);
-        let old: Vec<u8> = (0..(w * h * 4))
-            .map(|i| if i % 4 == 3 { 255 } else { 10 })
-            .collect();
-        let new: Vec<u8> = (0..(w * h * 4))
-            .map(|i| if i % 4 == 3 { 255 } else { 200 })
-            .collect();
-        // Progress 1.0 shifts by the full width; use a partial shift by choosing
-        // the progress that yields exactly 2 columns after easing inversion.
+        let old = frame(w, h, |i| if i % 4 == 0 { 10 } else { 0 });
+        let new = frame(w, h, |i| if i % 4 == 0 { 200 } else { 0 });
         let shift = 2usize;
-        // Solve ease(p) * w == shift numerically (ease is monotonic).
         let mut p = 0.0f64;
         while (ease(p) * w as f64).round() as usize != shift && p < 1.0 {
             p += 0.001;
         }
-        let mut out = vec![0u8; old.len()];
-        render_into(
+        let out = render(
+            Effect::Slide,
             &old,
             &new,
-            &mut out,
             w,
             h,
-            Effect::Slide,
             Direction::Forward,
+            Easing::default(),
             p,
         );
         for y in 0..h as usize {
-            let row = y * w as usize * 4;
             for x in 0..w as usize {
-                let px = &out[row + x * 4..row + x * 4 + 4];
-                // Forward: the old frame slides out to the left, so it occupies
-                // the left part and the new frame enters on the right.
+                let px = (y * w as usize + x) * 4;
                 if x < w as usize - shift {
-                    assert_eq!(px[0], 10, "forward x={x} y={y} should be old");
+                    assert_eq!(out[px], 10, "forward x={x} y={y} should be old");
                 } else {
-                    assert_eq!(px[0], 200, "forward x={x} y={y} should be new");
+                    assert_eq!(out[px], 200, "forward x={x} y={y} should be new");
                 }
             }
         }
-        render_into(
+        let out = render(
+            Effect::Slide,
             &old,
             &new,
-            &mut out,
             w,
             h,
-            Effect::Slide,
             Direction::Backward,
+            Easing::default(),
             p,
         );
         for y in 0..h as usize {
-            let row = y * w as usize * 4;
             for x in 0..w as usize {
-                let px = &out[row + x * 4..row + x * 4 + 4];
-                // Backward mirrors it: new content comes in from the left.
+                let px = (y * w as usize + x) * 4;
                 if x < shift {
-                    assert_eq!(px[0], 200, "backward x={x} y={y} should be new");
+                    assert_eq!(out[px], 200, "backward x={x} y={y} should be new");
                 } else {
-                    assert_eq!(px[0], 10, "backward x={x} y={y} should be old");
+                    assert_eq!(out[px], 10, "backward x={x} y={y} should be old");
                 }
             }
         }
     }
 
     #[test]
-    fn directions() {
-        assert_eq!(direction_for(None, 2), Direction::Flat);
-        assert_eq!(direction_for(Some(1), 2), Direction::Forward);
-        assert_eq!(direction_for(Some(3), 2), Direction::Backward);
-        assert_eq!(direction_for(Some(2), 2), Direction::Flat);
+    fn wipe_reveals_from_the_direction() {
+        let (w, h) = (6u32, 3u32);
+        let old = frame(w, h, |_| 10);
+        let new = frame(w, h, |_| 200);
+        for (dir, from_right) in [(Direction::Forward, true), (Direction::Backward, false)] {
+            let out = render(Effect::Wipe, &old, &new, w, h, dir, Easing::Linear, 0.5);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let px = (y * w as usize + x) * 4;
+                    let expected = if (x >= 3) == from_right { 200 } else { 10 };
+                    assert_eq!(out[px], expected, "{dir:?} x={x} y={y}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn fade_endpoints() {
-        let old = vec![0u8; 4 * 4];
-        let new = vec![255u8; 4 * 4];
-        let mut out = vec![0u8; 4 * 4];
-        render_into(
+    fn split_reveals_two_sections() {
+        let (w, h) = (6u32, 4u32);
+        let old = frame(w, h, |_| 10);
+        let new = frame(w, h, |_| 200);
+        let out = render(
+            Effect::Split,
             &old,
             &new,
-            &mut out,
-            2,
-            2,
-            Effect::Fade,
-            Direction::Flat,
-            0.0,
-        );
-        assert!(out.iter().all(|&b| b == 0));
-        render_into(
-            &old,
-            &new,
-            &mut out,
-            2,
-            2,
-            Effect::Fade,
-            Direction::Flat,
-            1.0,
-        );
-        assert!(out.iter().all(|&b| b == 255));
-        render_into(
-            &old,
-            &new,
-            &mut out,
-            2,
-            2,
-            Effect::Cut,
-            Direction::Flat,
+            w,
+            h,
+            Direction::Forward,
+            Easing::Linear,
             0.5,
         );
-        assert!(out.iter().all(|&b| b == 255));
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let px = (y * w as usize + x) * 4;
+                // Top section opens from the right, bottom from the left.
+                let expected = if y < 2 {
+                    if x >= 3 {
+                        200
+                    } else {
+                        10
+                    }
+                } else if x < 3 {
+                    200
+                } else {
+                    10
+                };
+                assert_eq!(out[px], expected, "x={x} y={y}");
+            }
+        }
     }
 
     #[test]
-    fn slide_endpoints_cover_all_pixels() {
-        let old = vec![1u8; 8 * 4 * 4];
-        let new = vec![2u8; 8 * 4 * 4];
-        let mut out = vec![0u8; 8 * 4 * 4];
-        for dir in [Direction::Forward, Direction::Backward, Direction::Flat] {
-            render_into(&old, &new, &mut out, 8, 4, Effect::Slide, dir, 1.0);
-            assert!(
-                out.as_chunks::<4>().0.iter().all(|p| p == &[2, 2, 2, 2]),
-                "{dir:?}"
+    fn circle_reveals_from_the_center() {
+        let (w, h) = (9u32, 9u32);
+        let old = frame(w, h, |_| 10);
+        let new = frame(w, h, |_| 200);
+        let out = render(
+            Effect::Circle,
+            &old,
+            &new,
+            w,
+            h,
+            Direction::Flat,
+            Easing::Linear,
+            0.5,
+        );
+        let center = ((h / 2 * w + w / 2) * 4) as usize;
+        assert_eq!(out[center], 200, "center must be revealed");
+        assert_eq!(out[0], 10, "corner must still be old");
+        let at_one = render(
+            Effect::Circle,
+            &old,
+            &new,
+            w,
+            h,
+            Direction::Flat,
+            Easing::Linear,
+            1.0,
+        );
+        assert!(at_one == new);
+    }
+
+    #[test]
+    fn blur_softens_the_old_frame() {
+        let (w, h) = (7u32, 3u32);
+        let old = frame(w, h, |i| {
+            if i % 4 == 0 && i / 4 == w as usize + 3 {
+                255
+            } else {
+                0
+            }
+        });
+        let new = frame(w, h, |_| 0);
+        let out = render(
+            Effect::Blur,
+            &old,
+            &new,
+            w,
+            h,
+            Direction::Flat,
+            Easing::Linear,
+            0.25,
+        );
+        let center = ((h / 2 * w + w / 2) * 4) as usize;
+        assert!(out[center] < 255, "the bright pixel must lose contrast");
+        assert!(
+            out[center + 4] > 0,
+            "blur must spread into the neighbouring pixel"
+        );
+    }
+
+    #[test]
+    fn zoom_scales_around_the_center() {
+        let (w, h) = (5u32, 1u32);
+        let old = frame(w, h, |i| if i % 4 == 0 { (i / 4 * 60) as u8 } else { 0 });
+        let new = frame(w, h, |_| 0);
+        let out = render(
+            Effect::Zoom,
+            &old,
+            &new,
+            w,
+            h,
+            Direction::Flat,
+            Easing::Linear,
+            0.5,
+        );
+        // Scaling brings a brighter pixel from the inside to the left edge; a
+        // plain crossfade would leave that edge at zero.
+        assert!(out[0] > 0, "left edge was not sampled from inside: {out:?}");
+    }
+
+    #[test]
+    fn a_blank_previous_frame_is_valid_for_every_effect() {
+        let (w, h) = (5u32, 3u32);
+        let old = vec![0u8; (w * h * 4) as usize];
+        let new = frame(w, h, |_| 220);
+        for effect in ALL {
+            let out = render(
+                effect,
+                &old,
+                &new,
+                w,
+                h,
+                Direction::Forward,
+                Easing::Linear,
+                1.0,
             );
-            render_into(&old, &new, &mut out, 8, 4, Effect::Slide, dir, 0.0);
-            assert!(
-                out.as_chunks::<4>().0.iter().all(|p| p == &[1, 1, 1, 1]),
-                "{dir:?}"
+            assert!(out == new, "{effect:?} did not finish on the new frame");
+            let out = render(
+                effect,
+                &old,
+                &new,
+                w,
+                h,
+                Direction::Forward,
+                Easing::Linear,
+                0.0,
             );
+            if effect == Effect::Cut {
+                assert!(out == new);
+            } else {
+                assert!(out == old, "{effect:?} did not start on the blank frame");
+            }
+        }
+    }
+
+    #[test]
+    fn effects_handle_one_pixel_and_tiny_frames() {
+        for (w, h) in [(1u32, 1u32), (2, 1), (1, 3), (3, 2)] {
+            let old = frame(w, h, |i| (i * 17 % 200) as u8);
+            let new = frame(w, h, |i| (220 - i * 11 % 190) as u8);
+            for effect in ALL {
+                let mid = render(
+                    effect,
+                    &old,
+                    &new,
+                    w,
+                    h,
+                    Direction::Forward,
+                    Easing::Linear,
+                    0.5,
+                );
+                assert_eq!(mid.len(), old.len());
+                let done = render(
+                    effect,
+                    &old,
+                    &new,
+                    w,
+                    h,
+                    Direction::Backward,
+                    Easing::Linear,
+                    1.0,
+                );
+                assert!(done == new, "{effect:?} {w}x{h}");
+            }
         }
     }
 }

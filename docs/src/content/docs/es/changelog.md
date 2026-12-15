@@ -16,6 +16,13 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Añadido
 
+- Cinco transiciones nuevas de fondo: `zoom`, `blur`, `wipe`, `circle` y
+  `split`, junto a `slide`, `fade` y `none`.
+- Una curva de suavizado independiente para las transiciones: `[wallpaper] easing`
+  (`linear`, `ease-in`, `ease-out` por defecto, `ease-in-out`), sobrescribible con
+  `WALLFLUX_EASING` o en ejecución con `wallflux wallpaper transition --easing` y
+  el campo `easing` del método IPC `wallpaper.transition`. El valor por defecto
+  mantiene el `ease-out` cúbico anterior.
 - Un ejemplo `hypr_lua.lua` para configuraciones de Hyprland 0.5x que usan el
   archivo Lua.
 
@@ -33,6 +40,8 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Corregido
 
+- Un pintado en una salida ya no cancela una transición en curso en otra
+  salida; la cancelación de pintados se sigue por monitor.
 - Un cambio de espacio de trabajo ya no desliza el fondo por segunda vez cuando
   la paleta se regenera después del cambio. Los clientes deben refrescar los
   colores con `wallflux palette generate` en lugar de llamar otra vez a

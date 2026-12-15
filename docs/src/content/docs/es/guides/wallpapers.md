@@ -63,14 +63,36 @@ wallflux wallpaper preview-clear -m DP-1               # restaura la asignación
 
 ```toml
 [wallpaper]
-transition = "slide"   # slide | fade | none (alias: cut)
+transition = "slide"   # slide | fade | zoom | blur | wipe | circle | split | none (alias: cut)
 duration_ms = 200      # 50..2000
+easing = "ease-out"    # linear | ease-in | ease-out | ease-in-out
 ```
 
 `transition` es la animación de cada pintado: un `set` explícito, una
 previsualización y un cambio de espacio de trabajo. `wallflux wallpaper transition
-[slide|fade|none]` imprime o cambia la transición del demonio en ejecución; el
-archivo de configuración es la fuente persistente.
+[NAME]` imprime o cambia la transición del demonio en ejecución; añade
+`--easing CURVE` (o pasa solo `--easing`) para cambiar la curva de progreso. Sin
+ninguna de las dos opciones imprime ambos valores, y el archivo de configuración
+es la fuente persistente.
+
+Los efectos son:
+
+- `slide`: saca el fotograma anterior mientras entra el nuevo. La dirección sigue
+  el orden de los espacios de trabajo.
+- `fade`: funde el anterior con el nuevo.
+- `zoom`: agranda ligeramente el fotograma anterior alrededor del centro mientras
+  aparece el nuevo.
+- `blur`: desenfoca progresivamente el fotograma anterior (un desenfoque de caja
+  grueso preparado una vez por transición) y funde hacia el nuevo.
+- `wipe`: revela el nuevo fotograma tras un borde en movimiento desde un lado.
+- `circle`: revela el nuevo fotograma mediante un círculo que crece desde el
+  centro.
+- `split`: revela el nuevo fotograma mediante dos secciones en movimiento desde
+  lados opuestos.
+- `none` (alias `cut`): dibuja el nuevo fotograma de una vez, sin animación.
+
+`easing` usa por defecto el `ease-out` cúbico de las versiones anteriores;
+también están disponibles `ease-in`, `ease-in-out` y `linear`.
 
 :::note
 El compositor ya anima un cambio de espacio de trabajo. Wallflux pinta exactamente

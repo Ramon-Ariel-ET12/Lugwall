@@ -102,8 +102,9 @@ wallflux template render                     # re-render from palette.json, no i
 
 ```toml
 [wallpaper]
-transition = "slide"   # slide | fade | none
+transition = "slide"   # slide | fade | zoom | blur | wipe | circle | split | none
 duration_ms = 200
+easing = "ease-out"    # linear | ease-in | ease-out | ease-in-out
 
 [palette]
 scheme = ""            # "" | vibrant | expressive | neutral | monochrome

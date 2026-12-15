@@ -52,6 +52,12 @@ pub enum TransitionKind {
     Fade,
     #[serde(alias = "cut")]
     None,
+    Zoom,
+    Blur,
+    Wipe,
+    #[serde(alias = "circular")]
+    Circle,
+    Split,
 }
 
 impl TransitionKind {
@@ -60,6 +66,11 @@ impl TransitionKind {
             Self::Slide => "slide",
             Self::Fade => "fade",
             Self::None => "none",
+            Self::Zoom => "zoom",
+            Self::Blur => "blur",
+            Self::Wipe => "wipe",
+            Self::Circle => "circle",
+            Self::Split => "split",
         }
     }
 
@@ -68,6 +79,43 @@ impl TransitionKind {
             "slide" => Some(Self::Slide),
             "fade" => Some(Self::Fade),
             "none" | "cut" => Some(Self::None),
+            "zoom" => Some(Self::Zoom),
+            "blur" => Some(Self::Blur),
+            "wipe" => Some(Self::Wipe),
+            "circle" | "circular" => Some(Self::Circle),
+            "split" => Some(Self::Split),
+            _ => None,
+        }
+    }
+}
+
+/// Progress curve used by the wallpaper transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EasingKind {
+    Linear,
+    EaseIn,
+    #[default]
+    EaseOut,
+    EaseInOut,
+}
+
+impl EasingKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::EaseIn => "ease-in",
+            Self::EaseOut => "ease-out",
+            Self::EaseInOut => "ease-in-out",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "linear" => Some(Self::Linear),
+            "ease-in" | "ease_in" | "easein" => Some(Self::EaseIn),
+            "ease-out" | "ease_out" | "easeout" => Some(Self::EaseOut),
+            "ease-in-out" | "ease_in_out" | "easeinout" => Some(Self::EaseInOut),
             _ => None,
         }
     }
@@ -116,6 +164,8 @@ pub struct WallpaperSection {
     pub transition: TransitionKind,
     /// Animation length in milliseconds (clamped to 50..2000).
     pub duration_ms: u64,
+    /// Progress curve applied to the transition.
+    pub easing: EasingKind,
 }
 
 impl Default for WallpaperSection {
@@ -128,6 +178,7 @@ impl Default for WallpaperSection {
             // 50 ms, so a config file without the key would animate at the
             // floor instead of the documented default.
             duration_ms: 200,
+            easing: EasingKind::default(),
         }
     }
 }
@@ -384,10 +435,10 @@ impl Config {
 
     /// Apply `$WALLFLUX_*` overrides on top of the file.
     ///
-    /// Supported: `WALLFLUX_TRANSITION`, `WALLFLUX_VARIANT_MODE`,
-    /// `WALLFLUX_WALLPAPER_DIR` (`WALLFLUX_CONFIG` picks the file itself,
-    /// `WALLFLUX_TEMPLATES_DIR` the user template directory). A bad value is
-    /// reported, not silently ignored.
+    /// Supported: `WALLFLUX_TRANSITION`, `WALLFLUX_EASING`,
+    /// `WALLFLUX_VARIANT_MODE`, `WALLFLUX_WALLPAPER_DIR` (`WALLFLUX_CONFIG`
+    /// picks the file itself, `WALLFLUX_TEMPLATES_DIR` the user template
+    /// directory). A bad value is reported, not silently ignored.
     pub fn apply_env(&mut self) {
         let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
         if let Some(v) = env("WALLFLUX_TRANSITION") {
@@ -399,7 +450,18 @@ impl Config {
                         .insert("wallpaper.transition".into());
                 }
                 None => eprintln!(
-                    "wallflux: ignoring WALLFLUX_TRANSITION={v:?} (expected slide|fade|none)"
+                    "wallflux: ignoring WALLFLUX_TRANSITION={v:?} (expected slide|fade|zoom|blur|wipe|circle|split|none)"
+                ),
+            }
+        }
+        if let Some(v) = env("WALLFLUX_EASING") {
+            match EasingKind::parse(&v) {
+                Some(easing) => {
+                    self.wallpaper.easing = easing;
+                    self.provenance.env_keys.insert("wallpaper.easing".into());
+                }
+                None => eprintln!(
+                    "wallflux: ignoring WALLFLUX_EASING={v:?} (expected linear|ease-in|ease-out|ease-in-out)"
                 ),
             }
         }
@@ -449,6 +511,10 @@ impl Config {
         put(
             "wallpaper.transition",
             self.wallpaper.transition.as_str().to_string(),
+        );
+        put(
+            "wallpaper.easing",
+            self.wallpaper.easing.as_str().to_string(),
         );
         put(
             "palette.scheme",
@@ -513,6 +579,7 @@ mod tests {
         assert!(cfg.palette.cache);
         assert_eq!(cfg.wallpaper.transition, TransitionKind::Slide);
         assert_eq!(cfg.wallpaper.duration_ms, 200);
+        assert_eq!(cfg.wallpaper.easing, EasingKind::EaseOut);
         assert_eq!(cfg.theme.variant_mode, VariantMode::Auto);
     }
 
@@ -543,8 +610,42 @@ mod tests {
         let cfg: Config = toml::from_str("[wallpaper]\ntransition = \"fade\"\n").unwrap();
         assert_eq!(cfg.wallpaper.transition, TransitionKind::Fade);
         assert_eq!(cfg.wallpaper.duration_ms, 200);
+        assert_eq!(cfg.wallpaper.easing, EasingKind::EaseOut);
         assert!(cfg.palette.cache);
         assert_eq!(cfg.palette.contrast, 0.0);
+    }
+
+    #[test]
+    fn transitions_and_easing_parse() {
+        for (text, kind) in [
+            ("slide", TransitionKind::Slide),
+            ("fade", TransitionKind::Fade),
+            ("none", TransitionKind::None),
+            ("cut", TransitionKind::None),
+            ("zoom", TransitionKind::Zoom),
+            ("blur", TransitionKind::Blur),
+            ("wipe", TransitionKind::Wipe),
+            ("circle", TransitionKind::Circle),
+            ("circular", TransitionKind::Circle),
+            ("split", TransitionKind::Split),
+        ] {
+            assert_eq!(TransitionKind::parse(text), Some(kind), "{text}");
+            let cfg: Config = toml::from_str(&format!("[wallpaper]\ntransition = \"{text}\"\n"))
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(cfg.wallpaper.transition, kind);
+        }
+        for (text, kind) in [
+            ("linear", EasingKind::Linear),
+            ("ease-in", EasingKind::EaseIn),
+            ("ease-out", EasingKind::EaseOut),
+            ("ease-in-out", EasingKind::EaseInOut),
+        ] {
+            assert_eq!(EasingKind::parse(text), Some(kind), "{text}");
+            let cfg: Config = toml::from_str(&format!("[wallpaper]\neasing = \"{text}\"\n"))
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(cfg.wallpaper.easing, kind);
+        }
+        assert!(toml::from_str::<Config>("[wallpaper]\neasing = \"bounce\"\n").is_err());
     }
 
     #[test]
@@ -636,11 +737,14 @@ mod tests {
         let (dir, path) = temp_config("env");
         std::fs::write(&path, "[wallpaper]\ntransition = \"fade\"\n").unwrap();
         std::env::set_var("WALLFLUX_TRANSITION", "cut");
+        std::env::set_var("WALLFLUX_EASING", "linear");
         std::env::set_var("WALLFLUX_VARIANT_MODE", "light");
         let cfg = Config::load(&path).unwrap();
         std::env::remove_var("WALLFLUX_TRANSITION");
+        std::env::remove_var("WALLFLUX_EASING");
         std::env::remove_var("WALLFLUX_VARIANT_MODE");
         assert_eq!(cfg.wallpaper.transition, TransitionKind::None);
+        assert_eq!(cfg.wallpaper.easing, EasingKind::Linear);
         assert_eq!(cfg.theme.variant_mode, VariantMode::Light);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -655,14 +759,18 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("WALLFLUX_TRANSITION", "cut");
+        std::env::set_var("WALLFLUX_EASING", "ease-in-out");
         let cfg = Config::load(&path).unwrap();
         std::env::remove_var("WALLFLUX_TRANSITION");
+        std::env::remove_var("WALLFLUX_EASING");
         let view = cfg.effective_view(&path);
         let file_origin = format!("file:{}", path.display());
         assert_eq!(view["palette.scheme"].1, file_origin);
         assert_eq!(view["palette.scheme"].0, "vibrant");
         assert_eq!(view["wallpaper.transition"].1, "env");
         assert_eq!(view["wallpaper.transition"].0, "none", "cut alias");
+        assert_eq!(view["wallpaper.easing"].1, "env");
+        assert_eq!(view["wallpaper.easing"].0, "ease-in-out");
         assert_eq!(view["wallpaper.duration_ms"].1, "default");
         assert_eq!(view["templates.waybar.output_path"].1, file_origin);
         assert_eq!(
@@ -681,6 +789,7 @@ mod tests {
         for key in [
             "wallpaper.dir",
             "wallpaper.transition",
+            "wallpaper.easing",
             "wallpaper.duration_ms",
             "palette.scheme",
             "palette.contrast",

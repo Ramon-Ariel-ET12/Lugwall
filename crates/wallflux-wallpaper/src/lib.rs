@@ -224,9 +224,7 @@ pub struct Engine {
     poster_dir: PathBuf,
     player: Arc<dyn Player>,
     backend: Arc<dyn SurfaceBackend>,
-    effect: std::sync::Mutex<transition::Effect>,
-    /// Switch animation length in milliseconds.
-    duration_ms: std::sync::Mutex<u64>,
+    transition: std::sync::Mutex<TransitionSettings>,
     /// Known output sizes (pixels). Refreshed from the compositor;
     /// presentation falls back to image size when unknown.
     sizes: std::sync::Mutex<HashMap<String, (u32, u32)>>,
@@ -248,13 +246,43 @@ pub struct Engine {
     /// The frame on screen is a partial blend, so the next repaint for the same
     /// target must not be skipped as "already shown".
     incomplete: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Bumped by every paint request and every paint start. A running animation
-    /// notices it has been superseded and stops, so a fast second workspace
-    /// switch does not queue behind the first animation.
-    paint_gen: std::sync::atomic::AtomicU64,
+    /// Paint generations: a newer request for a monitor supersedes that
+    /// monitor's running animation, while an unrelated monitor's paint must not
+    /// cancel it. `global` is bumped by a paint request that names no output
+    /// (daemon reload, an unattributed compositor event) and supersedes all.
+    paint_gen: std::sync::Mutex<PaintGenerations>,
     /// What each monitor is currently showing, so a repaint that catches a
     /// transient/unmapped workspace keeps the current image instead of guessing.
     shown: std::sync::Mutex<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TransitionSettings {
+    effect: transition::Effect,
+    duration_ms: u64,
+    easing: transition::Easing,
+}
+
+impl Default for TransitionSettings {
+    fn default() -> Self {
+        Self {
+            effect: transition::Effect::Slide,
+            duration_ms: transition::DEFAULT_DURATION_MS,
+            easing: transition::Easing::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PaintGenerations {
+    global: u64,
+    monitors: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaintToken {
+    global: u64,
+    monitor: u64,
 }
 
 impl Engine {
@@ -271,15 +299,14 @@ impl Engine {
             poster_dir,
             player,
             backend,
-            effect: std::sync::Mutex::new(transition::Effect::Slide),
-            duration_ms: std::sync::Mutex::new(transition::DEFAULT_DURATION_MS),
+            transition: std::sync::Mutex::new(TransitionSettings::default()),
             sizes: std::sync::Mutex::new(HashMap::new()),
             frame_cache: std::sync::Mutex::new(Bounded::new(FRAME_CACHE_CAP)),
             last_frame: std::sync::Mutex::new(HashMap::new()),
             shown_ws: std::sync::Mutex::new(HashMap::new()),
             incomplete: std::sync::Mutex::new(std::collections::HashSet::new()),
             playing: std::sync::Mutex::new(HashMap::new()),
-            paint_gen: std::sync::atomic::AtomicU64::new(0),
+            paint_gen: std::sync::Mutex::new(PaintGenerations::default()),
             shown: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -454,11 +481,15 @@ impl Engine {
     }
 
     pub fn set_transition_ms(&self, ms: u64) {
-        *locks::lock(&self.duration_ms) = ms.clamp(50, 2000);
+        locks::lock(&self.transition).duration_ms = ms.clamp(50, 2000);
     }
 
-    fn transition_ms(&self) -> u64 {
-        *locks::lock(&self.duration_ms)
+    pub fn set_easing(&self, easing: transition::Easing) {
+        locks::lock(&self.transition).easing = easing;
+    }
+
+    pub fn easing(&self) -> transition::Easing {
+        locks::lock(&self.transition).easing
     }
 
     /// True when `monitor` is already painting (or has painted) the assignment
@@ -477,20 +508,42 @@ impl Engine {
         shown.as_deref() == Some(path.as_str()) && shown_ws == Some(workspace)
     }
 
-    /// Tell a running animation that a newer paint is wanted. The switch is
-    /// observed within one frame; the caller then presents the new target and
-    /// the animation starts again from the frame that is on screen.
+    /// Supersede every running animation (a paint request that names no
+    /// output, or a reload).
     pub fn request_repaint(&self) {
-        self.paint_gen
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        locks::lock(&self.paint_gen).global += 1;
+    }
+
+    /// Supersede only `monitor`'s running animation: a switch on one output
+    /// must not abort a transition on another.
+    pub fn request_repaint_for(&self, monitor: &str) {
+        let mut generations = locks::lock(&self.paint_gen);
+        *generations.monitors.entry(monitor.to_string()).or_default() += 1;
+    }
+
+    fn begin_paint(&self, monitor: &str) -> PaintToken {
+        let mut generations = locks::lock(&self.paint_gen);
+        let global = generations.global;
+        let monitor_gen = generations.monitors.entry(monitor.to_string()).or_default();
+        *monitor_gen += 1;
+        PaintToken {
+            global,
+            monitor: *monitor_gen,
+        }
+    }
+
+    fn paint_is_current(&self, monitor: &str, token: PaintToken) -> bool {
+        let generations = locks::lock(&self.paint_gen);
+        generations.global == token.global
+            && generations.monitors.get(monitor).copied().unwrap_or(0) == token.monitor
     }
 
     pub fn set_effect(&self, effect: transition::Effect) {
-        *locks::lock(&self.effect) = effect;
+        locks::lock(&self.transition).effect = effect;
     }
 
     pub fn effect(&self) -> transition::Effect {
-        *locks::lock(&self.effect)
+        locks::lock(&self.transition).effect
     }
 
     /// Decode every assigned still wallpaper into memory. Returns decoded count.
@@ -615,11 +668,8 @@ impl Engine {
         effect: transition::Effect,
         dir: transition::Direction,
     ) -> Result<SetOutcome, EngineError> {
-        // Supersede any animation still running for another target.
-        let gen = self
-            .paint_gen
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+        // Supersede any animation still running for this monitor.
+        let token = self.begin_paint(monitor);
         let animated = is_animated(path);
         if animated {
             if !self.player.available() {
@@ -634,7 +684,7 @@ impl Engine {
             // it is what hid the video on a workspace switch back.
             if !already_live {
                 if let Some(poster) = self.poster(Path::new(path)) {
-                    self.show_still(monitor, path, &poster, effect, dir, gen);
+                    self.show_still(monitor, path, &poster, effect, dir, token);
                 }
                 // `play` stops any running player itself; stopping twice used to
                 // scan all of /proc and fork `kill` a second time per video switch.
@@ -676,7 +726,7 @@ impl Engine {
             if let Some(workspace) = workspace.and_then(|ws| ws.parse::<i32>().ok()) {
                 locks::lock(&self.shown_ws).insert(monitor.to_string(), workspace);
             }
-            let complete = self.show_still(monitor, path, &img, effect, dir, gen);
+            let complete = self.show_still(monitor, path, &img, effect, dir, token);
             let mut incomplete = locks::lock(&self.incomplete);
             if complete {
                 incomplete.remove(monitor);
@@ -702,18 +752,19 @@ impl Engine {
         img: &Arc<Decoded>,
         effect: transition::Effect,
         dir: transition::Direction,
-        gen: u64,
+        token: PaintToken,
     ) -> bool {
         // Cover-fit to the known output size; fall back to image size when the
         // compositor is unreachable (degraded/headless).
         let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
+        let settings = *locks::lock(&self.transition);
         debug_log(&format!(
-            "show_still: {monitor} {w}x{h} effect={:?} dir={:?}",
-            effect, dir
+            "show_still: {monitor} {w}x{h} effect={:?} dir={:?} easing={:?} duration={}ms",
+            effect, dir, settings.easing, settings.duration_ms
         ));
         let new_frame = self.frame_for(monitor, key_path, img, w, h);
         // Cut (or first paint) needs a single frame.
-        if matches!(effect, transition::Effect::Cut) || !self.backend.available() {
+        if effect.is_instant() || !self.backend.available() {
             // Degraded (no compositor): a multi-frame blend would be pure CPU
             // and allocation churn for a screen that will never see it.
             self.backend.show(monitor, &new_frame, w, h);
@@ -731,15 +782,24 @@ impl Engine {
                 &blank
             }
         };
-        let n = transition::frame_count(self.transition_ms());
+        let n = transition::frame_count(settings.duration_ms);
         let mut out = vec![0u8; new_frame.len()];
+        let mut renderer = transition::Transition::new(
+            old_frame,
+            new_frame.as_slice(),
+            w,
+            h,
+            effect,
+            dir,
+            settings.easing,
+        );
         // Wall-clock pacing on the caller thread: frame i is due at
         // `start + i * period`, and a slow frame is skipped over rather than
         // stretching the animation past its configured duration.
         let period = transition::frame_period();
         let start = std::time::Instant::now();
         for i in 1..=n {
-            if i > 1 && self.paint_gen.load(std::sync::atomic::Ordering::Relaxed) != gen {
+            if i > 1 && !self.paint_is_current(monitor, token) {
                 // A newer paint request is waiting: stop here and leave the
                 // frame that is on screen as the next transition's source. The
                 // caller records the monitor as incomplete, so a repeat of this
@@ -749,7 +809,7 @@ impl Engine {
                 return false;
             }
             let p = i as f64 / n as f64;
-            transition::render_into(old_frame, &new_frame, &mut out, w, h, effect, dir, p);
+            renderer.render(&mut out, p);
             self.backend.show(monitor, &out, w, h);
             if i < n {
                 let due = start + period * i as u32;
@@ -762,7 +822,7 @@ impl Engine {
         debug_log(&format!(
             "animation: {n} frames in {} ms (target {} ms)",
             start.elapsed().as_millis(),
-            self.transition_ms()
+            settings.duration_ms
         ));
         self.remember_frame(monitor, new_frame);
         true
@@ -1394,6 +1454,158 @@ mod tests {
 
         // Unknown monitor is a no-op, never a panic.
         eng.apply_current_known(&[("HDMI-9".into(), 1)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_paint_on_one_monitor_does_not_cancel_another() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct PerMonitor {
+            frames: Mutex<HashMap<String, usize>>,
+            started: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+        }
+        impl SurfaceBackend for PerMonitor {
+            fn name(&self) -> &'static str {
+                "per-monitor"
+            }
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&self, monitor: &str, _frame: &[u8], _w: u32, _h: u32) {
+                let first = {
+                    let mut frames = locks::lock(&self.frames);
+                    let count = frames.entry(monitor.to_string()).or_default();
+                    *count += 1;
+                    *count == 1
+                };
+                if first {
+                    if let Some(tx) = locks::lock(&self.started).take() {
+                        let _ = tx.send(monitor.to_string());
+                    }
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("wf-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(PerMonitor::default());
+        let eng = Arc::new(
+            Engine::open(
+                &dir,
+                dir.join("posters"),
+                Arc::new(NullPlayer::default()),
+                backend.clone(),
+            )
+            .unwrap(),
+        );
+        eng.set_effect(transition::Effect::Slide);
+        eng.set_transition_ms(400);
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        png(&a, [200, 40, 40]);
+        png(&b, [40, 40, 200]);
+        let full = transition::frame_count(400);
+
+        // A repaint request for another output must not supersede DP-1.
+        let (tx, rx) = std::sync::mpsc::channel();
+        *locks::lock(&backend.started) = Some(tx);
+        let worker = {
+            let eng = Arc::clone(&eng);
+            let path = a.to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                eng.set_wallpaper("DP-1", "1", &path).unwrap();
+            })
+        };
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            "DP-1"
+        );
+        eng.request_repaint_for("DP-2");
+        worker.join().unwrap();
+        assert_eq!(
+            locks::lock(&backend.frames).get("DP-1").copied(),
+            Some(full),
+            "a request for DP-2 cut DP-1's transition short"
+        );
+
+        // Starting a real paint on DP-2 must also leave DP-1 alone.
+        locks::lock(&backend.frames).clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *locks::lock(&backend.started) = Some(tx);
+        let worker = {
+            let eng = Arc::clone(&eng);
+            let path = a.to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                eng.set_wallpaper("DP-1", "2", &path).unwrap();
+            })
+        };
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            "DP-1"
+        );
+        eng.present("DP-2", None, &b.to_string_lossy()).unwrap();
+        worker.join().unwrap();
+        let frames = locks::lock(&backend.frames);
+        assert_eq!(frames.get("DP-1").copied(), Some(full));
+        assert_eq!(frames.get("DP-2").copied(), Some(full));
+        drop(frames);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_effect_finishes_on_the_incoming_frame() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct LastFrame(Mutex<Option<(u32, u32, Vec<u8>)>>);
+        impl SurfaceBackend for LastFrame {
+            fn name(&self) -> &'static str {
+                "last-frame"
+            }
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&self, _monitor: &str, frame: &[u8], w: u32, h: u32) {
+                *locks::lock(&self.0) = Some((w, h, frame.to_vec()));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("wf-effects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(LastFrame::default());
+        let eng = Engine::open(
+            &dir,
+            dir.join("posters"),
+            Arc::new(NullPlayer::default()),
+            backend.clone(),
+        )
+        .unwrap();
+        eng.set_transition_ms(50);
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        png(&a, [200, 40, 40]);
+        png(&b, [40, 40, 200]);
+        for effect in [
+            transition::Effect::Slide,
+            transition::Effect::Fade,
+            transition::Effect::Zoom,
+            transition::Effect::Blur,
+            transition::Effect::Wipe,
+            transition::Effect::Circle,
+            transition::Effect::Split,
+        ] {
+            eng.set_effect(effect);
+            eng.present("DP-1", None, &a.to_string_lossy()).unwrap();
+            eng.present("DP-1", None, &b.to_string_lossy()).unwrap();
+            let (_, _, frame) = locks::lock(&backend.0).clone().expect("frame shown");
+            assert_eq!(
+                &frame[0..4],
+                &[200, 40, 40, 255],
+                "{effect:?} did not finish on the incoming frame"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
