@@ -93,15 +93,22 @@ The effects are:
 `easing` defaults to the cubic `ease-out` used by earlier releases; `ease-in`,
 `ease-in-out` and `linear` are also available.
 
-A transition lasts `duration_ms` of wall-clock time. Progress follows the actual
-elapsed time, so if a frame takes longer than the 60 Hz interval, missed
-intermediate frames are skipped instead of extending the animation; the last
-frame is always the exact incoming wallpaper. Effect preparation (the blur
-buffer and lookup tables) runs before the animation clock starts.
+`duration_ms` controls the animation timeline, not a hard end-to-end deadline:
+
+- **Preparation:** effect setup (the blur buffer and lookup tables) runs before
+  the animation clock starts and adds to total latency.
+- **Animation:** progress follows elapsed wall-clock time against nominal 60 Hz
+  sample deadlines. If rendering falls behind, overdue intermediate samples are
+  skipped rather than stretching the timeline. The exact incoming frame is
+  rendered at progress 1.0 at the final timeline point.
+- **Completion:** the total time until the final backend call returns also
+  includes synchronous rendering, backend submission and OS scheduling delays.
+  A completed backend call is not proof of compositor presentation or vblank.
 
 :::note
-The compositor already animates a workspace switch. Wallflux paints exactly once
-for that switch, so the transition is the only additional animation you see.
+The compositor already animates a workspace switch. Wallflux animates that
+switch once; the daemon's post-switch re-asserts use a cut and are skipped when
+the monitor already shows the target.
 :::
 
 ## Workspace switching

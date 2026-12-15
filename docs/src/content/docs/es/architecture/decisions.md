@@ -94,11 +94,12 @@ señales; nunca pintan directamente.
 reproductores externos, así que ningún reproductor queda huérfano. Un pintado
 bloqueado en un hook se omite tras el breve tiempo de parada.
 
-## Un pintado por cambio de espacio de trabajo
+## Una animación por cambio de espacio de trabajo
 
-**Decisión.** Un cambio pinta una vez, con la `[wallpaper] transition` configurada.
-Las reafirmaciones posteriores del demonio usan un corte y solo se ejecutan cuando
-el monitor no muestra ya el destino.
+**Decisión.** Un cambio anima una vez, con la `[wallpaper] transition`
+configurada. Las reafirmaciones posteriores del demonio usan un corte (hasta dos,
+espaciadas por `settle / 2`) y solo se ejecutan cuando el monitor no muestra ya el
+destino.
 
 **Por qué.** El compositor ya anima el cambio. Un segundo pintado completo repite
 la transición después de que el espacio cambió, y se percibe como un deslizamiento
@@ -129,10 +130,19 @@ motor.
 **Consecuencia.** El módulo privado `pacing::FrameScheduler` es una función pura
 del tiempo transcurrido: plazos nominales de 60 Hz, progreso a partir de
 `elapsed / duration_ms`, muestras atrasadas omitidas en lugar de renderizarse
-obsoletas, y un fotograma final exacto en `duration_ms`. La cancelación de
-pintados se sigue por monitor, más una época global para peticiones que no
-nombran salida; un pintado en un monitor ya no corta la transición en curso de
-otro monitor.
+obsoletas, y un fotograma final exacto programado en `duration_ms`. Los tiempos
+se dividen en etapas: `Transition::prepare` se ejecuta antes del reloj de la
+animación, y el renderizado síncrono de cada fotograma y su llamada a
+`SurfaceBackend::show` retrasan ese fotograma y la finalización total. Por tanto,
+`duration_ms` es un objetivo de la línea temporal, no una garantía de principio a
+fin ni de presentación física; una llamada al backend completada no demuestra que
+el compositor la haya presentado. La cancelación se comprueba antes de la
+preparación, después de la preparación y antes de cada fotograma; un pintado
+sustituido nunca envía un primer fotograma obsoleto, mantiene `last_frame` en el
+fotograma enviado anteriormente y deja el monitor marcado como incompleto. La
+cancelación de pintados se sigue por monitor, más una época global para
+peticiones que no nombran salida; un pintado en un monitor ya no corta la
+transición en curso de otro monitor.
 
 ## La publicación está serializada
 

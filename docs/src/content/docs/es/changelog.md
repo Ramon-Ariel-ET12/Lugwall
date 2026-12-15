@@ -25,9 +25,18 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   mantiene el `ease-out` cúbico anterior.
 - Un ejemplo `hypr_lua.lua` para configuraciones de Hyprland 0.5x que usan el
   archivo Lua.
+- Un ejemplo `transition_bench` en modo release que mide la preparación y el
+  renderizado estable de cada efecto animado a 1080p, 1440p y 4K con fotogramas
+  sintéticos. Ejecútalo con
+  `cargo run --release -p wallflux-wallpaper --example transition_bench`.
 
 ### Cambiado
 
+- Los resúmenes de animación con `WALLFLUX_DEBUG=1` ahora informan fotogramas
+  renderizados, llamadas completadas al backend, ranuras omitidas, lateness al
+  iniciar el renderizado y tiempos separados de preparación, renderizado,
+  llamada al backend y reloj de animación. Las llamadas al backend son envíos,
+  no prueba de presentación en el compositor.
 - `[wallpaper] transition` vuelve a ser la animación de cada pintado: un `set`
   explícito, una previsualización y un cambio de espacio de trabajo. La clave
   `switch_transition` añadida en 0.2.2 se ha eliminado; `transition: "none"`
@@ -41,10 +50,16 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 ### Corregido
 
 - Las transiciones ahora derivan el progreso del tiempo real transcurrido,
-  omiten fotogramas atrasados cuando el renderizado se retrasa y siempre
-  terminan en el fotograma nuevo exacto en `duration_ms` en lugar de alargar la
-  línea temporal. La preparación cara de cada efecto (el búfer de desenfoque y
-  las tablas) se ejecuta antes de arrancar el reloj de la animación.
+  omiten fotogramas atrasados cuando el renderizado se retrasa y programan el
+  fotograma nuevo exacto al final de la línea temporal de `duration_ms` en
+  lugar de alargar el progreso con fotogramas perdidos. `duration_ms` se
+  refiere a la línea temporal de la animación, no a la finalización total ni a
+  la presentación física: la preparación, el renderizado síncrono, el envío al
+  backend y la planificación del sistema operativo añaden latencia.
+- Un pintado sustituido durante la preparación de la transición se aborta antes
+  de arrancar el reloj de la animación: ningún primer fotograma obsoleto llega
+  al backend, `last_frame` conserva el fotograma mostrado anteriormente y el
+  monitor queda marcado como incompleto para el siguiente repintado.
 - Un pintado en una salida ya no cancela una transición en curso en otra
   salida; la cancelación de pintados se sigue por monitor.
 - Un cambio de espacio de trabajo ya no desliza el fondo por segunda vez cuando

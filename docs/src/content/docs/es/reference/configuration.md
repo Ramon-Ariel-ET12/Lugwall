@@ -72,7 +72,7 @@ Un `wallflux theme set dark|light` explícito (servido por el demonio) sobrescri
 | `WALLFLUX_WALLPAPER_DIR` | Directorio de fondos. |
 | `WALLFLUX_TEMPLATES_DIR` | Directorio de plantillas del usuario. |
 | `WALLFLUX_SYSTEM_TEMPLATES_DIR` | Lista separada por dos puntos que reemplaza los directorios de plantillas del sistema (para instalaciones sin paquete). |
-| `WALLFLUX_DEBUG` | Traza las decisiones de los motores en stderr. |
+| `WALLFLUX_DEBUG` | Traza las decisiones de los motores y las métricas de animación en stderr. |
 
 `transition` es la animación de cada pintado: un `wallflux set` explícito, una
 previsualización y un cambio de espacio de trabajo. Un cambio es un pintado: un
@@ -83,6 +83,11 @@ animación después de que el espacio cambió, así que la paleta debe regenerar
 `easing` se aplica al progreso normalizado antes de que cualquier efecto renderice
 un fotograma. `ease-out` (por defecto) es la curva cúbica de salida que usaban las
 versiones anteriores; `ease-in-out` es simétrica y `linear` desactiva la curva.
+
+`duration_ms` controla solo la línea temporal de la animación; la preparación
+del efecto y el envío síncrono al backend añaden latencia de finalización.
+Consulta [Transiciones](../../guides/wallpapers/#transiciones) para el modelo de
+tiempos.
 
 :::caution
 `pre_hook` y `post_hook` se ejecutan con `sh -c`, agotan su tiempo a los 10

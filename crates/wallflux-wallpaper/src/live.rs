@@ -9,7 +9,7 @@
 //! Frame pacing is the caller's job (wall-clock deadlines); this module only
 //! guarantees it never overwrites a buffer the compositor is still sampling:
 //! each `wl_buffer.release` marks its slot reusable, and `draw` picks a free
-//! slot, waiting at most one frame period before reusing the oldest.
+//! slot, waiting up to `SLOT_WAIT` (3 ms) before falling back to the next slot.
 
 use std::os::unix::io::AsFd;
 use std::sync::Mutex;
@@ -38,10 +38,10 @@ struct Output {
     surface: Option<wl_surface::WlSurface>,
     layer: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     configured: bool,
-    /// Persistent double-buffered SHM backing store. Creating a pool and buffer
-    /// per animation frame is both slow (~2.5 s for a 21-frame slide) and
-    /// incorrect: a buffer destroyed right after commit may be dropped by the
-    /// compositor, so its frame callback never arrives.
+    /// Persistent triple-buffered SHM backing store (`SLOTS = 3`). Creating a
+    /// pool and buffer per animation frame is both slow (~2.5 s for a 21-frame
+    /// slide) and incorrect: a buffer destroyed right after commit may be
+    /// dropped by the compositor, so its frame callback never arrives.
     shm: Option<ShmSlots>,
     closed: bool,
 }
@@ -49,9 +49,10 @@ struct Output {
 /// Frame slots inside one shared-memory pool, reused across every animation.
 const SLOTS: usize = 3;
 
-/// How long `draw` waits for the compositor to release a slot before it
-/// reuses the oldest one anyway. Short on purpose: the caller paces frames, and
-/// blocking here stretches the animation past its configured duration.
+/// How long `acquire_slot` waits for the compositor to release a slot before
+/// falling back to `shm.next` anyway. Short on purpose: the caller paces frames
+/// by deadline, and a slot wait delays this backend call (and thus animation
+/// completion) without stretching the animation timeline.
 const SLOT_WAIT: Duration = Duration::from_millis(3);
 
 struct ShmSlots {
@@ -320,8 +321,9 @@ impl Live {
     }
 
     /// Pick a slot the compositor has released, preferring `next`. Waits at
-    /// most [`SLOT_WAIT`] for a release event, then reuses the oldest slot —
-    /// stalling longer would turn a short animation into visible latency.
+    /// most [`SLOT_WAIT`] for a release event, then falls back to `shm.next` —
+    /// stalling longer would add latency to this call without making a buffer
+    /// available sooner.
     fn acquire_slot(&mut self, idx: usize) -> Result<usize, String> {
         let deadline = Instant::now() + SLOT_WAIT;
         loop {
@@ -343,7 +345,7 @@ impl Live {
         }
     }
 
-    /// Create (or recreate after a resize) the double-buffered pool.
+    /// Create (or recreate after a resize) the triple-buffered pool.
     fn ensure_shm(&mut self, idx: usize, width: u32, height: u32) -> Result<(), String> {
         if let Some(shm) = &self.state.outputs[idx].shm {
             if shm.width == width && shm.height == height {

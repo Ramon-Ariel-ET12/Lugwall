@@ -19,9 +19,17 @@ Version 0.2.3 is in the tree but not tagged yet.
   keeps the previous cubic ease-out.
 - A `hypr_lua.lua` example for Hyprland 0.5x configurations that use the Lua
   config.
+- A release-mode `transition_bench` example that measures transition
+  preparation and steady-state rendering for every animated effect at
+  1080p, 1440p and 4K using synthetic frames. Run it with
+  `cargo run --release -p wallflux-wallpaper --example transition_bench`.
 
 ### Changed
 
+- `WALLFLUX_DEBUG=1` animation summaries now report rendered frames, completed
+  backend calls, skipped slots, rendering-start lateness, and separate
+  preparation, render, backend-call and animation-clock timings. Backend calls
+  are submissions, not proof of compositor presentation.
 - `[wallpaper] transition` is the animation of every paint again: an explicit
   `set`, a preview and a workspace switch. The `switch_transition` key added in
   0.2.2 has been removed; `transition: "none"` still snaps.
@@ -34,10 +42,15 @@ Version 0.2.3 is in the tree but not tagged yet.
 ### Fixed
 
 - Transitions now derive progress from elapsed wall-clock time, skip overdue
-  frames when rendering falls behind, and always finish on the exact incoming
-  frame at `duration_ms` instead of stretching the timeline. Expensive effect
-  setup (the blur buffer and lookup tables) runs before the animation clock
-  starts.
+  frames when rendering falls behind, and schedule the exact incoming frame at
+  the end of the configured `duration_ms` timeline instead of stretching
+  progress with missed frames. `duration_ms` targets the animation timeline,
+  not end-to-end completion or physical display: preparation, synchronous
+  rendering/backend submission and OS scheduling add latency.
+- A paint superseded during transition preparation aborts before the animation
+  clock starts: no stale first frame reaches the backend, `last_frame` keeps the
+  previously displayed frame, and the monitor stays marked incomplete for the
+  next repaint.
 - A paint on one output no longer cancels a running transition on another
   output; paint cancellation is now tracked per monitor.
 - A workspace switch no longer slides the wallpaper a second time when the

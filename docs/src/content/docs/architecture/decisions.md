@@ -91,11 +91,12 @@ never paint directly.
 no player is orphaned. A paint blocked in a hook is skipped after the short stop
 timeout.
 
-## One paint per workspace switch
+## One animation per workspace switch
 
-**Decision.** A switch paints once, with the configured
-`[wallpaper] transition`. The daemon's post-switch re-asserts use a cut and only
-run when the monitor is not already showing the target.
+**Decision.** A switch animates once, with the configured
+`[wallpaper] transition`. The daemon's post-switch re-asserts use a cut (up to
+two, spaced by `settle / 2`) and only run when the monitor is not already
+showing the target.
 
 **Why.** The compositor already animates the switch. A second full paint replays
 the transition after the workspace has changed, which reads as an extra slide.
@@ -122,9 +123,17 @@ keeps effect-specific work out of engine state.
 
 **Consequence.** The private `pacing::FrameScheduler` is a pure function of
 elapsed time: nominal 60 Hz deadlines, progress from `elapsed / duration_ms`,
-overdue samples skipped instead of rendered stale, and an exact final frame at
-`duration_ms`. Paint cancellation is tracked per monitor, plus a global epoch
-for requests that name no output; a paint on one monitor no longer cuts another
+overdue samples skipped instead of rendered stale, and an exact final frame
+scheduled at `duration_ms`. Timing is staged: `Transition::prepare` runs before
+the animation clock, and each rendered frame's synchronous render and
+`SurfaceBackend::show` call delay that frame and the final completion. Thus
+`duration_ms` is a timeline target, not an end-to-end or physical-display
+guarantee; a completed backend call is not proof of compositor presentation.
+Cancellation is checked before preparation, after preparation and before every
+frame; a superseded paint never submits a stale first frame, keeps
+`last_frame` on the previously submitted frame and leaves the monitor marked
+incomplete. Paint cancellation is tracked per monitor, plus a global epoch for
+requests that name no output; a paint on one monitor no longer cuts another
 monitor's running transition short.
 
 ## Publishing is serialised

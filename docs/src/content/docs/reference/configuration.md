@@ -72,7 +72,7 @@ An explicit `wallflux theme set dark|light` (served by the daemon) overrides
 | `WALLFLUX_WALLPAPER_DIR` | Wallpapers directory. |
 | `WALLFLUX_TEMPLATES_DIR` | User template directory. |
 | `WALLFLUX_SYSTEM_TEMPLATES_DIR` | Colon-separated list that replaces the system template directories (for unpackaged installs). |
-| `WALLFLUX_DEBUG` | Trace engine decisions on stderr. |
+| `WALLFLUX_DEBUG` | Trace engine decisions and animation metrics on stderr. |
 
 `transition` is the animation of every paint: an explicit `wallflux set`, a
 preview, and a workspace switch. One switch is one paint — a client that
@@ -84,6 +84,10 @@ painting.
 `easing` is applied to the normalized progress before any effect renders a
 frame. `ease-out` (the default) is the cubic ease-out used by earlier releases;
 `ease-in-out` is symmetric, and `linear` disables the curve.
+
+`duration_ms` controls the animation timeline only; effect preparation and
+synchronous backend submission add to completion latency. See
+[Transitions](../../guides/wallpapers/#transitions) for the timing model.
 
 :::caution
 `pre_hook` and `post_hook` run with `sh -c`, time out after 10 seconds, and take

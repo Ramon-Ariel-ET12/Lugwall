@@ -141,11 +141,11 @@ pub fn direction_for(from: Option<i32>, to: i32) -> Direction {
 /// should feel immediate, and the compositor already animates workspace
 /// changes. Override with `[wallpaper] duration_ms`.
 pub const DEFAULT_DURATION_MS: u64 = 200;
-/// Nominal sampling cadence. The scheduler targets deadlines at `k / FPS`
-/// seconds; if rendering takes longer, overdue samples are skipped rather than
-/// stretching the timeline. The live backend also blocks up to one frame period
-/// when all SHM slots are busy (measured: 120 fps stretched a 200 ms slide to
-/// ~370 ms because every frame blocked ~8 ms for a free slot).
+/// Nominal sampling cadence. The scheduler schedules samples at `k / FPS`
+/// deadlines and derives progress from elapsed time; if rendering takes
+/// longer, overdue samples are skipped rather than stretching the timeline.
+/// The live backend can still wait up to 3 ms for a free SHM slot, which
+/// delays that backend call without changing the animation deadline.
 pub const FPS: u64 = 60;
 /// How much the outgoing image grows during `zoom` at full progress.
 const ZOOM_AMOUNT: f64 = 0.12;
@@ -156,9 +156,10 @@ const ZOOM_AMOUNT: f64 = 0.12;
 const BLUR_DOWNSCALE: usize = 4;
 const BLUR_RADIUS: usize = 2;
 
-/// Nominal 60 Hz sample count for `duration_ms` (at least two). The scheduler
-/// always adds the exact final frame at `duration_ms`, so a duration that is not
-/// a whole number of periods can present one more sample.
+/// Nominal 60 Hz sample floor for `duration_ms` (at least two). This is a
+/// diagnostic nominal count, not the exact number of frames rendered: the
+/// scheduler always adds the final frame at `duration_ms`, so a duration that is
+/// not a whole number of periods can have one more sample.
 pub fn frame_count(duration_ms: u64) -> usize {
     ((duration_ms.clamp(50, 2000) * FPS) / 1000).max(2) as usize
 }

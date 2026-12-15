@@ -26,6 +26,7 @@ pub mod watch;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -255,6 +256,10 @@ pub struct Engine {
     /// What each monitor is currently showing, so a repaint that catches a
     /// transient/unmapped workspace keeps the current image instead of guessing.
     shown: std::sync::Mutex<HashMap<String, String>>,
+    #[cfg(test)]
+    prepare_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    last_metrics: std::sync::Mutex<Option<AnimationMetrics>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +291,73 @@ struct PaintToken {
     monitor: u64,
 }
 
+/// Threshold above which a rendered frame counts as a late start.
+const LATE_START_TOLERANCE: Duration = Duration::from_millis(1);
+
+/// Metrics observed by the engine for one paint.
+///
+/// Scheduler decisions are not counted here: `rendered_frames` is incremented
+/// only after `Transition::render` returns and `backend_calls` only after
+/// `SurfaceBackend::show` returns. A successful `show` is a completed backend
+/// call, not proof that the compositor or display presented the frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AnimationMetrics {
+    rendered_frames: u32,
+    backend_calls: u32,
+    skipped_slots: u32,
+    late_frame_starts: u32,
+    max_start_lateness: Duration,
+    render_time: Duration,
+    backend_call_time: Duration,
+    preparation_time: Duration,
+    animation_elapsed: Duration,
+    cancelled: bool,
+}
+
+impl AnimationMetrics {
+    /// Record the lateness observed when actual rendering starts.
+    fn note_render_start(&mut self, elapsed: Duration, deadline: Duration) -> Duration {
+        let lateness = elapsed.saturating_sub(deadline);
+        if lateness > LATE_START_TOLERANCE {
+            self.late_frame_starts += 1;
+        }
+        self.max_start_lateness = self.max_start_lateness.max(lateness);
+        lateness
+    }
+
+    fn add_render(&mut self, duration: Duration) {
+        self.rendered_frames += 1;
+        self.render_time += duration;
+    }
+
+    fn add_backend_call(&mut self, duration: Duration) {
+        self.backend_calls += 1;
+        self.backend_call_time += duration;
+    }
+
+    fn total_preparation_and_animation(&self) -> Duration {
+        self.preparation_time + self.animation_elapsed
+    }
+
+    fn log(&self, target_ms: u64) {
+        debug_log(&format!(
+            "animation: rendered_frames={} backend_calls={} skipped_slots={} late_frame_starts={} max_start_lateness={:.1}ms render_time={:.1}ms backend_call_time={:.1}ms preparation_time={:.1}ms animation_elapsed={:.1}ms total_prep_animation={:.1}ms target={}ms cancelled={}",
+            self.rendered_frames,
+            self.backend_calls,
+            self.skipped_slots,
+            self.late_frame_starts,
+            self.max_start_lateness.as_secs_f64() * 1000.0,
+            self.render_time.as_secs_f64() * 1000.0,
+            self.backend_call_time.as_secs_f64() * 1000.0,
+            self.preparation_time.as_secs_f64() * 1000.0,
+            self.animation_elapsed.as_secs_f64() * 1000.0,
+            self.total_preparation_and_animation().as_secs_f64() * 1000.0,
+            target_ms,
+            self.cancelled
+        ));
+    }
+}
+
 impl Engine {
     pub fn open(
         dir: &Path,
@@ -309,6 +381,10 @@ impl Engine {
             playing: std::sync::Mutex::new(HashMap::new()),
             paint_gen: std::sync::Mutex::new(PaintGenerations::default()),
             shown: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            prepare_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            last_metrics: std::sync::Mutex::new(None),
         })
     }
 
@@ -539,6 +615,25 @@ impl Engine {
             && generations.monitors.get(monitor).copied().unwrap_or(0) == token.monitor
     }
 
+    fn finish_metrics(&self, mut metrics: AnimationMetrics, target_ms: u64, cancelled: bool) {
+        metrics.cancelled = cancelled;
+        metrics.log(target_ms);
+        #[cfg(test)]
+        {
+            *locks::lock(&self.last_metrics) = Some(metrics);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_prepare_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *locks::lock(&self.prepare_hook) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn last_animation_metrics(&self) -> Option<AnimationMetrics> {
+        *locks::lock(&self.last_metrics)
+    }
+
     pub fn set_effect(&self, effect: transition::Effect) {
         locks::lock(&self.transition).effect = effect;
     }
@@ -763,12 +858,32 @@ impl Engine {
             "show_still: {monitor} {w}x{h} effect={:?} dir={:?} easing={:?} duration={}ms",
             effect, dir, settings.easing, settings.duration_ms
         ));
+        let mut metrics = AnimationMetrics::default();
+        if !self.paint_is_current(monitor, token) {
+            debug_log(&format!(
+                "show_still: {monitor} superseded before preparation"
+            ));
+            self.finish_metrics(metrics, settings.duration_ms, true);
+            return false;
+        }
         let new_frame = self.frame_for(monitor, key_path, img, w, h);
         // Cut (or first paint) needs a single frame.
         if effect.is_instant() || !self.backend.available() {
+            if !self.paint_is_current(monitor, token) {
+                debug_log(&format!(
+                    "show_still: {monitor} superseded before instant submission"
+                ));
+                self.finish_metrics(metrics, settings.duration_ms, true);
+                return false;
+            }
             // Degraded (no compositor): a multi-frame blend would be pure CPU
             // and allocation churn for a screen that will never see it.
+            let clock_start = Instant::now();
+            let call_start = Instant::now();
             self.backend.show(monitor, &new_frame, w, h);
+            metrics.add_backend_call(call_start.elapsed());
+            metrics.animation_elapsed = clock_start.elapsed();
+            self.finish_metrics(metrics, settings.duration_ms, false);
             self.remember_frame(monitor, new_frame);
             return true;
         }
@@ -783,7 +898,6 @@ impl Engine {
                 &blank
             }
         };
-        let n = transition::frame_count(settings.duration_ms);
         let mut out = vec![0u8; new_frame.len()];
         let mut renderer = transition::Transition::new(
             old_frame,
@@ -794,14 +908,39 @@ impl Engine {
             dir,
             settings.easing,
         );
+        // Re-check before the expensive preparation: frame setup above can
+        // take time, and a newer request must not pay for stale work either.
+        if !self.paint_is_current(monitor, token) {
+            debug_log(&format!(
+                "show_still: {monitor} superseded before preparation"
+            ));
+            self.finish_metrics(metrics, settings.duration_ms, true);
+            return false;
+        }
+        #[cfg(test)]
+        {
+            let hook = locks::lock(&self.prepare_hook).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         // Build effect-specific buffers before the clock starts, so the first
         // animation frame is not delayed by blur/zoom/circle setup.
-        let prep_start = std::time::Instant::now();
+        let prep_start = Instant::now();
         renderer.prepare();
-        let prep = prep_start.elapsed();
+        metrics.preparation_time = prep_start.elapsed();
+        if !self.paint_is_current(monitor, token) {
+            // Superseded while preparing: abandon before the clock starts, do
+            // not render or submit a stale frame, and leave `last_frame` on
+            // the frame that is actually on screen.
+            debug_log(&format!(
+                "show_still: {monitor} superseded during preparation"
+            ));
+            self.finish_metrics(metrics, settings.duration_ms, true);
+            return false;
+        }
         let mut scheduler = pacing::FrameScheduler::new(settings.duration_ms);
-        let start = std::time::Instant::now();
-        let mut first_frame = true;
+        let start = Instant::now();
         loop {
             let elapsed = start.elapsed();
             match scheduler.next(elapsed) {
@@ -811,25 +950,31 @@ impl Engine {
                     }
                 }
                 pacing::SchedulerStep::Render(frame) => {
-                    if !first_frame && !self.paint_is_current(monitor, token) {
+                    metrics.skipped_slots += frame.skipped;
+                    if !self.paint_is_current(monitor, token) {
                         // A newer paint request is waiting: stop before rendering
                         // another frame and leave the frame that is on screen as
-                        // the next transition's source. The caller records the
-                        // monitor as incomplete, so a repeat of this target paints
-                        // a full frame instead of trusting `shown`.
-                        let stats = scheduler.stats();
+                        // the next transition's source. If this request never
+                        // submitted anything, keep the previous frame untouched.
+                        metrics.animation_elapsed = start.elapsed();
                         debug_log(&format!(
-                            "animation: superseded before frame {}/{} after {} ms",
-                            stats.frames,
-                            n,
-                            elapsed.as_millis()
+                            "animation: superseded before rendering frame at progress={:.3}",
+                            frame.progress
                         ));
-                        self.remember_frame(monitor, Arc::new(out));
+                        if metrics.backend_calls > 0 {
+                            self.remember_frame(monitor, Arc::new(out));
+                        }
+                        self.finish_metrics(metrics, settings.duration_ms, true);
                         return false;
                     }
-                    first_frame = false;
+                    let render_start = Instant::now();
+                    let elapsed_at_render_start = render_start.saturating_duration_since(start);
+                    metrics.note_render_start(elapsed_at_render_start, frame.deadline);
                     renderer.render(&mut out, frame.progress);
+                    metrics.add_render(render_start.elapsed());
+                    let call_start = Instant::now();
                     self.backend.show(monitor, &out, w, h);
+                    metrics.add_backend_call(call_start.elapsed());
                     if frame.final_frame {
                         break;
                     }
@@ -837,18 +982,8 @@ impl Engine {
                 pacing::SchedulerStep::Done => break,
             }
         }
-        let stats = scheduler.stats();
-        let elapsed = start.elapsed();
-        debug_log(&format!(
-            "animation: {} frames ({} skipped, {} late >1 ms, max late {:.1} ms) in {:.1} ms (target {} ms, prep {:.1} ms)",
-            stats.frames,
-            stats.skipped,
-            stats.late_frames,
-            stats.max_lateness.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1000.0,
-            settings.duration_ms,
-            prep.as_secs_f64() * 1000.0
-        ));
+        metrics.animation_elapsed = start.elapsed();
+        self.finish_metrics(metrics, settings.duration_ms, false);
         self.remember_frame(monitor, new_frame);
         true
     }
@@ -1045,6 +1180,209 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A scheduler decision is not a rendered or submitted frame; only actual
+    /// renderer and backend invocations update the engine metrics.
+    #[test]
+    fn animation_metrics_measure_lateness_at_render_start_and_separate_timings() {
+        let mut metrics = AnimationMetrics::default();
+        assert_eq!(
+            metrics.note_render_start(Duration::from_millis(20), Duration::from_millis(16)),
+            Duration::from_millis(4)
+        );
+        assert_eq!(metrics.late_frame_starts, 1);
+        assert_eq!(metrics.max_start_lateness, Duration::from_millis(4));
+        // Exactly at the deadline and within the 1 ms tolerance are not late.
+        assert_eq!(
+            metrics.note_render_start(Duration::from_millis(100), Duration::from_millis(100)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            metrics.note_render_start(Duration::from_millis(10), Duration::from_millis(9)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(metrics.late_frame_starts, 1);
+        assert_eq!(metrics.max_start_lateness, Duration::from_millis(4));
+
+        metrics.add_render(Duration::from_millis(2));
+        assert_eq!(metrics.rendered_frames, 1);
+        assert_eq!(metrics.render_time, Duration::from_millis(2));
+        assert_eq!(metrics.backend_calls, 0, "render is not a backend call");
+        metrics.add_backend_call(Duration::from_millis(5));
+        assert_eq!(metrics.rendered_frames, 1);
+        assert_eq!(metrics.backend_calls, 1);
+        assert_eq!(metrics.backend_call_time, Duration::from_millis(5));
+        assert_eq!(metrics.render_time, Duration::from_millis(2));
+
+        metrics.preparation_time = Duration::from_millis(3);
+        metrics.animation_elapsed = Duration::from_millis(10);
+        assert_eq!(
+            metrics.total_preparation_and_animation(),
+            Duration::from_millis(13)
+        );
+    }
+
+    /// A request superseded before preparation starts does no effect work and
+    /// submits no frame, preserving the previous on-screen source.
+    #[test]
+    fn a_token_invalidated_before_preparation_submits_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Counting(AtomicUsize);
+        impl SurfaceBackend for Counting {
+            fn name(&self) -> &'static str {
+                "counting"
+            }
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&self, _monitor: &str, _frame: &[u8], _w: u32, _h: u32) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("wf-stale-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(Counting::default());
+        let eng = Engine::open(
+            &dir,
+            dir.join("posters"),
+            Arc::new(NullPlayer::default()),
+            backend.clone(),
+        )
+        .unwrap();
+        let old = dir.join("old.png");
+        let new = dir.join("new.png");
+        png(&old, [10, 20, 30]);
+        png(&new, [200, 40, 40]);
+        eng.set_effect(transition::Effect::Cut);
+        eng.present("DP-1", None, &old.to_string_lossy()).unwrap();
+        let before = backend.0.load(Ordering::SeqCst);
+        let old_frame = locks::lock(&eng.last_frame).get("DP-1").cloned().unwrap();
+
+        eng.set_effect(transition::Effect::Slide);
+        let img = eng.still(&new.to_string_lossy()).expect("decoded");
+        let token = eng.begin_paint("DP-1");
+        eng.request_repaint_for("DP-1");
+        let complete = eng.show_still(
+            "DP-1",
+            &new.to_string_lossy(),
+            &img,
+            transition::Effect::Slide,
+            transition::Direction::Flat,
+            token,
+        );
+        assert!(!complete, "stale paint must report cancellation");
+        assert_eq!(
+            backend.0.load(Ordering::SeqCst),
+            before,
+            "stale paint reached the backend"
+        );
+        let after = locks::lock(&eng.last_frame).get("DP-1").cloned().unwrap();
+        assert_eq!(*after, *old_frame, "last_frame changed on stale paint");
+        let metrics = eng.last_animation_metrics().unwrap();
+        assert!(metrics.cancelled);
+        assert_eq!(metrics.rendered_frames, 0);
+        assert_eq!(metrics.backend_calls, 0);
+        assert_eq!(metrics.skipped_slots, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request superseded while preparation runs must abort before the clock
+    /// starts: no stale frame reaches the backend, `last_frame` stays on the
+    /// previously displayed frame, and incomplete/repaint state retries the
+    /// target.
+    #[test]
+    fn a_request_during_preparation_aborts_before_any_frame_is_submitted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct CaptureBackend {
+            calls: AtomicUsize,
+            frames: Mutex<Vec<Vec<u8>>>,
+        }
+        impl SurfaceBackend for CaptureBackend {
+            fn name(&self) -> &'static str {
+                "capture"
+            }
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&self, _monitor: &str, frame: &[u8], _w: u32, _h: u32) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                locks::lock(&self.frames).push(frame.to_vec());
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("wf-stale-prep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(CaptureBackend::default());
+        let eng = Arc::new(
+            Engine::open(
+                &dir,
+                dir.join("posters"),
+                Arc::new(NullPlayer::default()),
+                backend.clone(),
+            )
+            .unwrap(),
+        );
+        let old = dir.join("old.png");
+        let new = dir.join("new.png");
+        png(&old, [10, 20, 30]);
+        png(&new, [40, 40, 200]);
+
+        eng.set_effect(transition::Effect::Cut);
+        eng.set_wallpaper("DP-1", "1", &old.to_string_lossy())
+            .unwrap();
+        let old_frame = locks::lock(&eng.last_frame).get("DP-1").cloned().unwrap();
+        backend.calls.store(0, Ordering::SeqCst);
+        locks::lock(&backend.frames).clear();
+
+        eng.set_effect(transition::Effect::Blur);
+        eng.set_transition_ms(50);
+        let eng_for_hook = Arc::clone(&eng);
+        eng.set_prepare_hook(move || {
+            eng_for_hook.request_repaint_for("DP-1");
+        });
+        eng.set_wallpaper("DP-1", "2", &new.to_string_lossy())
+            .unwrap();
+
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            0,
+            "a stale first frame reached the backend"
+        );
+        let metrics = eng.last_animation_metrics().unwrap();
+        assert!(metrics.cancelled);
+        assert_eq!(metrics.rendered_frames, 0);
+        assert_eq!(metrics.backend_calls, 0);
+        assert_eq!(metrics.skipped_slots, 0);
+        let after = locks::lock(&eng.last_frame).get("DP-1").cloned().unwrap();
+        assert_eq!(
+            *after, *old_frame,
+            "last_frame was replaced by an uninitialized or obsolete frame"
+        );
+        assert!(
+            locks::lock(&eng.incomplete).contains("DP-1"),
+            "cancelled paint must be marked incomplete"
+        );
+        assert!(
+            locks::lock(&backend.frames).is_empty(),
+            "a stale frame was submitted after cancellation during preparation"
+        );
+
+        // Incomplete forces the next event-driven pass to repaint even though
+        // `shown` already names the target.
+        let painted = eng.repaint_active(&[("DP-1".into(), 2)], None);
+        assert_eq!(painted, vec![("DP-1".to_string(), 2)]);
+        assert!(!locks::lock(&eng.incomplete).contains("DP-1"));
+        assert!(backend.calls.load(Ordering::SeqCst) > 0);
+        let last = locks::lock(&backend.frames).last().cloned().unwrap();
+        assert_eq!(&last[0..4], &[200, 40, 40, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A newer paint request must cancel a running animation. Without this, two
     /// workspace switches in quick succession queue behind each other's 200 ms
     /// animation and the second one appears ~200 ms late.
@@ -1118,6 +1456,13 @@ mod tests {
             "expected the animation to be cut short, painted {painted} of {full} frames"
         );
         assert!(painted >= 1, "at least one frame must have been shown");
+        let metrics = eng.last_animation_metrics().unwrap();
+        assert!(metrics.cancelled);
+        assert_eq!(
+            metrics.rendered_frames, painted as u32,
+            "a cancelled scheduler decision was counted as rendered"
+        );
+        assert_eq!(metrics.backend_calls, painted as u32);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1696,6 +2041,26 @@ mod tests {
             &frame[0..4],
             &[200, 40, 40, 255],
             "the final frame must be the exact incoming wallpaper"
+        );
+        let metrics = eng.last_animation_metrics().unwrap();
+        assert!(!metrics.cancelled);
+        assert_eq!(metrics.rendered_frames, shown as u32);
+        assert_eq!(metrics.backend_calls, shown as u32);
+        assert_eq!(
+            metrics.skipped_slots,
+            transition::frame_count(200) as u32 - shown as u32,
+            "skipped slots must match the nominal count not rendered"
+        );
+        assert!(metrics.late_frame_starts >= 1);
+        assert!(metrics.max_start_lateness > Duration::from_millis(1));
+        assert!(metrics.render_time > Duration::ZERO);
+        assert!(
+            metrics.backend_call_time > metrics.render_time,
+            "render and backend timings must stay distinct"
+        );
+        assert_eq!(
+            metrics.total_preparation_and_animation(),
+            metrics.preparation_time + metrics.animation_elapsed
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

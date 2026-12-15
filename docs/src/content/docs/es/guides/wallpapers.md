@@ -96,17 +96,25 @@ Los efectos son:
 `easing` usa por defecto el `ease-out` cúbico de las versiones anteriores;
 también están disponibles `ease-in`, `ease-in-out` y `linear`.
 
-Una transición dura `duration_ms` de tiempo real. El progreso sigue el tiempo
-transcurrido, así que si un fotograma tarda más que el intervalo de 60 Hz, los
-fotogramas intermedios perdidos se omiten en lugar de alargar la animación; el
-último fotograma es siempre el fondo nuevo exacto. La preparación del efecto
-(el búfer de desenfoque y las tablas) se ejecuta antes de arrancar el reloj de
-la animación.
+`duration_ms` controla la línea temporal de la animación, no un plazo estricto de
+principio a fin:
+
+- **Preparación:** la preparación del efecto (el búfer de desenfoque y las
+tablas) se ejecuta antes de arrancar el reloj de la animación y suma latencia.
+- **Animación:** el progreso sigue el tiempo real transcurrido frente a plazos
+nominales de 60 Hz. Si el renderizado se retrasa, las muestras intermedias
+atrasadas se omiten en lugar de alargar la línea temporal. El fotograma nuevo
+exacto se renderiza con progreso 1.0 en el punto final de la línea temporal.
+- **Finalización:** el tiempo total hasta que vuelve la última llamada al
+backend también incluye el renderizado síncrono, el envío al backend y los
+retrasos de planificación del sistema operativo. Una llamada al backend
+completada no demuestra que el compositor la haya presentado ni que haya
+coincidido con un vblank.
 
 :::note
-El compositor ya anima un cambio de espacio de trabajo. Wallflux pinta exactamente
-una vez para ese cambio, así que la transición es la única animación adicional que
-verás.
+El compositor ya anima un cambio de espacio de trabajo. Wallflux anima ese
+cambio una vez; las reafirmaciones posteriores del demonio usan un corte y se
+omiten cuando el monitor ya muestra el destino.
 :::
 
 ## Cambio de espacio de trabajo
