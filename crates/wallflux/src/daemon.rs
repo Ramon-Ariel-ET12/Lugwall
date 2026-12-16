@@ -11,6 +11,7 @@
 //! JSON → templates. The engines never call each other; this file's
 //! [`Pipeline`] is what sequences them.
 
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -570,35 +571,75 @@ fn print_usage() {
     );
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DaemonArgs {
+    foreground: bool,
+    socket: Option<PathBuf>,
+    config: Option<PathBuf>,
+    state: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedDaemonArgs {
+    Run(DaemonArgs),
+    Help,
+}
+
+/// Parse the transport options after `wallflux __daemon`.
+///
+/// Arguments stay as `OsString` until a value is assigned to a `PathBuf`, so
+/// filesystem paths keep arbitrary non-UTF-8 bytes on Unix. Only the unknown
+/// argument error renders a lossy string for the user.
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParsedDaemonArgs, OsString> {
+    let mut args = args.into_iter();
+    let mut parsed = DaemonArgs::default();
+    while let Some(arg) = args.next() {
+        let flag = arg.as_os_str();
+        if flag == OsStr::new("--foreground") {
+            parsed.foreground = true;
+        } else if flag == OsStr::new("--socket") {
+            parsed.socket = args.next().map(PathBuf::from);
+        } else if flag == OsStr::new("--config") {
+            parsed.config = args.next().map(PathBuf::from);
+        } else if flag == OsStr::new("--state") {
+            parsed.state = args.next().map(PathBuf::from);
+        } else if flag == OsStr::new("-h") || flag == OsStr::new("--help") {
+            return Ok(ParsedDaemonArgs::Help);
+        } else {
+            return Err(arg);
+        }
+    }
+    Ok(ParsedDaemonArgs::Run(parsed))
+}
+
 /// Entry point for the hidden `wallflux __daemon ...` mode.
 ///
 /// `args` are the transport options after `__daemon`; the public CLI never
 /// routes its daemon lifecycle commands through this function.
-pub fn main(args: impl IntoIterator<Item = String>) {
-    let mut args = args.into_iter();
-    let mut foreground = false;
-    let mut socket: Option<PathBuf> = None;
-    let mut config: Option<PathBuf> = None;
-    let mut state: Option<PathBuf> = None;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--foreground" => foreground = true,
-            "--socket" => socket = args.next().map(PathBuf::from),
-            "--config" => config = args.next().map(PathBuf::from),
-            "--state" => state = args.next().map(PathBuf::from),
-            "-h" | "--help" => {
-                print_usage();
-                return;
-            }
-            other => {
-                eprintln!(
-                    "wallflux: unexpected argument '{other}' \
-                     (start it with `wallflux daemon run`)"
-                );
-                std::process::exit(2);
-            }
+pub fn main(args: impl IntoIterator<Item = OsString>) {
+    let parsed = match parse_args(args) {
+        Ok(parsed) => parsed,
+        Err(other) => {
+            eprintln!(
+                "wallflux: unexpected argument '{}' \
+                 (start it with `wallflux daemon run`)",
+                other.to_string_lossy()
+            );
+            std::process::exit(2);
         }
-    }
+    };
+    let DaemonArgs {
+        foreground,
+        socket,
+        config,
+        state,
+    } = match parsed {
+        ParsedDaemonArgs::Run(args) => args,
+        ParsedDaemonArgs::Help => {
+            print_usage();
+            return;
+        }
+    };
 
     // Background by default: re-spawn detached with --foreground and block
     // until the child reports that it actually started (socket bound, engines
@@ -864,4 +905,123 @@ fn serve(
     // not from a worker thread that could exit before the reply was flushed.
     let _ = std::fs::remove_file(&socket_path);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_foreground_and_path_flags() {
+        let parsed = parse_args(os_args(&[
+            "--foreground",
+            "--socket",
+            "/tmp/wallflux.sock",
+            "--config",
+            "/tmp/config.toml",
+            "--state",
+            "/tmp/state.json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            ParsedDaemonArgs::Run(DaemonArgs {
+                foreground: true,
+                socket: Some(PathBuf::from("/tmp/wallflux.sock")),
+                config: Some(PathBuf::from("/tmp/config.toml")),
+                state: Some(PathBuf::from("/tmp/state.json")),
+            })
+        );
+    }
+
+    #[test]
+    fn defaults_and_help_are_preserved() {
+        assert_eq!(
+            parse_args(Vec::new()).unwrap(),
+            ParsedDaemonArgs::Run(DaemonArgs::default())
+        );
+        assert_eq!(
+            parse_args(os_args(&["--foreground"])).unwrap(),
+            ParsedDaemonArgs::Run(DaemonArgs {
+                foreground: true,
+                socket: None,
+                config: None,
+                state: None,
+            })
+        );
+        assert_eq!(
+            parse_args(os_args(&["--help"])).unwrap(),
+            ParsedDaemonArgs::Help
+        );
+        assert_eq!(
+            parse_args(os_args(&["-h"])).unwrap(),
+            ParsedDaemonArgs::Help
+        );
+        // Help stops parsing when it appears after other options.
+        assert_eq!(
+            parse_args(os_args(&["--socket", "/tmp/s", "--help"])).unwrap(),
+            ParsedDaemonArgs::Help
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_arguments() {
+        assert_eq!(parse_args(os_args(&["run"])), Err(OsString::from("run")));
+        assert_eq!(
+            parse_args(os_args(&["--foreground", "--bogus"])),
+            Err(OsString::from("--bogus"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_non_utf8_paths_unchanged() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let non_utf8 = |prefix: &str| {
+            let mut bytes = prefix.as_bytes().to_vec();
+            bytes.extend_from_slice(&[0x80, 0xff, 0xfe, b'x']);
+            OsString::from_vec(bytes)
+        };
+        let socket = non_utf8("/tmp/wf-socket-");
+        let config = non_utf8("/tmp/wf-config-");
+        let state = non_utf8("/tmp/wf-state-");
+
+        // Flags after values must still parse; the non-UTF-8 value is consumed
+        // verbatim as the option's value.
+        let parsed = parse_args(vec![
+            OsString::from("--socket"),
+            socket.clone(),
+            OsString::from("--foreground"),
+            OsString::from("--config"),
+            config.clone(),
+            OsString::from("--state"),
+            state.clone(),
+        ])
+        .unwrap();
+        let ParsedDaemonArgs::Run(DaemonArgs {
+            foreground,
+            socket: parsed_socket,
+            config: parsed_config,
+            state: parsed_state,
+        }) = parsed
+        else {
+            panic!("expected a run invocation");
+        };
+        assert!(foreground);
+        let parsed_socket = parsed_socket.expect("socket path");
+        let parsed_config = parsed_config.expect("config path");
+        let parsed_state = parsed_state.expect("state path");
+        assert_eq!(parsed_socket.as_os_str().as_bytes(), socket.as_bytes());
+        assert_eq!(parsed_config.as_os_str().as_bytes(), config.as_bytes());
+        assert_eq!(parsed_state.as_os_str().as_bytes(), state.as_bytes());
+
+        // Unknown non-UTF-8 arguments are rejected without lossy rewriting.
+        let bad_flag = OsString::from_vec(vec![b'-', b'-', 0xff]);
+        assert_eq!(parse_args(vec![bad_flag.clone()]), Err(bad_flag));
+    }
 }

@@ -1181,7 +1181,9 @@ pub fn main() {
     let mut args = std::env::args_os();
     let _ = args.next();
     if args.next().as_deref() == Some(std::ffi::OsStr::new("__daemon")) {
-        crate::daemon::main(args.map(|a| a.to_string_lossy().into_owned()));
+        // Keep the remaining arguments as native OS strings: path options may
+        // contain non-UTF-8 bytes on Unix and must reach the daemon unchanged.
+        crate::daemon::main(args);
         return;
     }
     let cli = Cli::parse();
