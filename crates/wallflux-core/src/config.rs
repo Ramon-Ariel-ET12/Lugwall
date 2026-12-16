@@ -373,6 +373,7 @@ impl Config {
                 cfg.base_dir = parent.to_path_buf();
             }
         }
+        cfg.wallpaper.duration_ms = cfg.wallpaper.duration_ms.clamp(50, 2000);
         cfg.normalize_paths();
         cfg.apply_env();
         cfg.validate()?;
@@ -390,14 +391,14 @@ impl Config {
     /// between the daemon and a CLI run).
     fn normalize_paths(&mut self) {
         if let Some(dir) = &self.wallpaper.dir {
-            let text = dir.to_string_lossy().trim().to_string();
+            let base = self.base_dir();
             self.wallpaper.dir =
-                (!text.is_empty()).then(|| paths::resolve_path(&self.base_dir(), Path::new(&text)));
+                (!dir.as_os_str().is_empty()).then(|| paths::resolve_path(&base, dir));
         }
         if let Some(dir) = &self.theme.templates_dir {
-            let text = dir.to_string_lossy().trim().to_string();
+            let base = self.base_dir();
             self.theme.templates_dir =
-                (!text.is_empty()).then(|| paths::resolve_path(&self.base_dir(), Path::new(&text)));
+                (!dir.as_os_str().is_empty()).then(|| paths::resolve_path(&base, dir));
         }
         let specs: Vec<(String, Option<PathBuf>, Option<PathBuf>)> = self
             .templates
@@ -431,14 +432,16 @@ impl Config {
     /// The user template directory: `$WALLFLUX_TEMPLATES_DIR`,
     /// `[theme] templates_dir`, else `$XDG_CONFIG_HOME/wallflux/templates`.
     pub fn templates_dir(&self) -> PathBuf {
-        match std::env::var("WALLFLUX_TEMPLATES_DIR") {
-            Ok(v) if !v.trim().is_empty() => paths::expand_home(v.trim()),
-            _ => self
-                .theme
-                .templates_dir
-                .clone()
-                .unwrap_or_else(paths::user_templates_dir),
+        if let Some(v) = std::env::var_os("WALLFLUX_TEMPLATES_DIR") {
+            let path = paths::expand_home_path(&PathBuf::from(v));
+            if path.is_absolute() {
+                return path;
+            }
         }
+        self.theme
+            .templates_dir
+            .clone()
+            .unwrap_or_else(paths::user_templates_dir)
     }
 
     /// System-wide template directories (canonical default examples).
@@ -532,9 +535,11 @@ impl Config {
                 ),
             }
         }
-        if let Some(v) = env("WALLFLUX_WALLPAPER_DIR") {
-            self.wallpaper.dir = Some(paths::expand_home(v.trim()));
-            self.provenance.env_keys.insert("wallpaper.dir".into());
+        if let Some(v) = std::env::var_os("WALLFLUX_WALLPAPER_DIR") {
+            if !v.is_empty() {
+                self.wallpaper.dir = Some(paths::expand_home_path(&PathBuf::from(v)));
+                self.provenance.env_keys.insert("wallpaper.dir".into());
+            }
         }
     }
 

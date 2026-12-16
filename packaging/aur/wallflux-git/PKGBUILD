@@ -21,15 +21,16 @@ license=('MIT')
 depends=(
   'glibc'
   'libgcc'
-  'vulkan-icd-loader'
 )
 optdepends=(
   'mpvpaper: animated (GIF/video) wallpapers'
   'ffmpeg: first frame of a video wallpaper, for the palette'
   'hyprland: workspace-aware repaints'
+  'vulkan-icd-loader: Vulkan loader (optional; CPU fallback works without it)'
   'vulkan-radeon: hardware-accelerated rendering on AMD GPUs'
   'vulkan-intel: hardware-accelerated rendering on Intel GPUs'
   'vulkan-nouveau: hardware-accelerated rendering on NVIDIA GPUs (open driver)'
+  'nvidia-utils: hardware-accelerated rendering on NVIDIA GPUs (proprietary driver)'
 )
 makedepends=('cargo' 'rust' 'git')
 provides=('wallflux')

@@ -143,7 +143,8 @@ efectos.
 
 El backend se elige al arrancar el demonio. `wallflux reload` actualiza la
 configuración de fondos, paleta y plantillas pero conserva el renderizador en
-marcha; reinicia el demonio tras cambiar `graphics.backend`.
+marcha; reinicia el demonio tras cambiar `graphics.backend` o `[wallpaper] dir`
+(el directorio de asignaciones se fija al abrir el motor).
 
 ### Qué se ejecuta en la GPU
 

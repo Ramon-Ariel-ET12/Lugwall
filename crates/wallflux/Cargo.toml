@@ -27,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
 thiserror.workspace = true
+libc.workspace = true
 wallflux-core = { path = "../wallflux-core" }
 wallflux-colors = { path = "../wallflux-colors" }
 wallflux-wallpaper = { path = "../wallflux-wallpaper" }

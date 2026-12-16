@@ -105,13 +105,18 @@ synchronous backend submission add to completion latency. See
 
 Palette extraction and image decoding stay on the CPU for both backends. The
 graphics backend is chosen when the daemon starts; `wallflux reload` does not
-replace it (restart the daemon after changing `graphics.backend`). See
+replace it (restart the daemon after changing `graphics.backend` or
+`[wallpaper] dir`). See
 [Hardware acceleration](../../guides/wallpapers/#hardware-acceleration).
 
 :::caution
-`pre_hook` and `post_hook` run with `sh -c`, time out after 10 seconds, and take
-their whole process group with them. Hooks fire only when the rendered bytes
-change, but a slow hook delays the next publish.
+`pre_hook` and `post_hook` run with `sh -c` and time out after 10 seconds;
+timed-out hooks have their process group killed. `{{ image }}`/`{{ wallpaper }}`
+are passed via `$WALLFLUX_IMAGE`/`$WALLFLUX_WALLPAPER` environment expansions,
+not spliced into shell source. Hook stdout is discarded and stderr is bounded to
+64 KiB; a `shell_quote` filter is available for other untrusted values. Hooks
+fire only when the rendered bytes change, but a slow hook delays the next
+publish.
 :::
 
 `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_DIRS` and `XDG_RUNTIME_DIR` are

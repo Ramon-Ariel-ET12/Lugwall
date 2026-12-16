@@ -37,7 +37,7 @@ pub enum AssignError {
 
 /// A monitor name becomes a file name (`<monitor>.toml`), so it must not be
 /// able to escape the assignments directory.
-fn valid_monitor(monitor: &str) -> bool {
+pub(crate) fn valid_monitor(monitor: &str) -> bool {
     !monitor.is_empty() && monitor != "." && monitor != ".." && !monitor.contains(['/', '\\', '\0'])
 }
 
@@ -143,23 +143,60 @@ impl Assignments {
         if !valid_monitor(monitor) {
             return Err(AssignError::InvalidMonitor(monitor.to_string()));
         }
-        self.maps
+        let previous = self
+            .maps
             .entry(monitor.to_string())
             .or_default()
             .insert(workspace.to_string(), path.to_string());
-        self.persist(monitor)
+        if let Err(e) = self.persist(monitor) {
+            // Never leave the in-memory mapping claiming a write that failed.
+            if let Some(old) = previous {
+                self.maps
+                    .entry(monitor.to_string())
+                    .or_default()
+                    .insert(workspace.to_string(), old);
+            } else if let Some(map) = self.maps.get_mut(monitor) {
+                map.remove(workspace);
+                if map.is_empty() {
+                    self.maps.remove(monitor);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn remove(&mut self, monitor: &str, workspace: &str) -> Result<bool, AssignError> {
-        let removed = self
+        let Some(previous) = self
             .maps
-            .get_mut(monitor)
-            .map(|m| m.remove(workspace).is_some())
-            .unwrap_or(false);
-        if removed {
-            self.persist(monitor)?;
+            .get(monitor)
+            .and_then(|m| m.get(workspace))
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let empty = if let Some(map) = self.maps.get_mut(monitor) {
+            map.remove(workspace);
+            if map.is_empty() {
+                self.maps.remove(monitor);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Err(e) = self.persist(monitor) {
+            self.maps
+                .entry(monitor.to_string())
+                .or_default()
+                .insert(workspace.to_string(), previous);
+            return Err(e);
         }
-        Ok(removed)
+        if empty {
+            self.maps.remove(monitor);
+        }
+        Ok(true)
     }
 
     fn file_path(&self, monitor: &str) -> PathBuf {
@@ -179,15 +216,52 @@ impl Assignments {
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, source.to_string()),
         })?;
         let path = self.file_path(monitor);
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp, text).map_err(|source| AssignError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        std::fs::rename(&tmp, &path).map_err(|source| AssignError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (tmp, mut file) = (0..64)
+            .find_map(|_| {
+                let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut name = path.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".tmp.{}.{seq}", std::process::id()));
+                let tmp = path.with_file_name(name);
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                }
+                match opts.open(&tmp) {
+                    Ok(file) => Some(Ok((tmp, file))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "cannot allocate temp assignment file",
+                )
+            })
+            .and_then(|r| r)
+            .map_err(|source| AssignError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                file.set_permissions(meta.permissions())?;
+            }
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(source) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(AssignError::Io { path, source });
+        }
         Ok(())
     }
 }
@@ -210,6 +284,22 @@ mod tests {
         assert_eq!(a.get("DP-1", "1"), Some("/img/a.jpg"));
         let b = Assignments::load(&dir).unwrap();
         assert_eq!(b.get("DP-1", "1"), Some("/img/a.jpg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_persist_rolls_back_the_in_memory_mapping() {
+        let dir = tmpdir("rollback");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let mut a = Assignments::load(&dir).unwrap();
+        a.set("DP-1", "1", "/old.jpg").unwrap();
+        a.dir = blocker;
+        assert!(a.set("DP-1", "1", "/new.jpg").is_err());
+        assert_eq!(a.get("DP-1", "1"), Some("/old.jpg"));
+        assert!(a.set("DP-2", "2", "/new.jpg").is_err());
+        assert_eq!(a.get("DP-2", "2"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

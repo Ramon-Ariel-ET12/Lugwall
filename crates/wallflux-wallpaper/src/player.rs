@@ -28,6 +28,11 @@ pub trait Player: Send + Sync {
     fn stop(&self, monitor: &str);
     /// Start playback of `path` fullscreen on `monitor`.
     fn play(&self, monitor: &str, path: &str) -> Result<(), PlayerError>;
+    /// Whether a previously started player for `monitor` is still alive.
+    /// Test doubles keep the default; the real player probes its child.
+    fn is_running(&self, _monitor: &str) -> bool {
+        true
+    }
 }
 
 /// Production player driving `mpvpaper`, mirroring its documented CLI:
@@ -35,27 +40,76 @@ pub trait Player: Send + Sync {
 pub struct MpvpaperPlayer {
     /// Extra mpv options string.
     pub options: String,
-    children: std::sync::Mutex<std::collections::HashMap<String, std::process::Child>>,
+    children:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::process::Child>>>,
+    reaper_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reaper: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Default for MpvpaperPlayer {
     fn default() -> Self {
         Self {
             options: "no-audio --loop --fs --panscan=1.0 --hwdec=auto-safe".into(),
-            children: std::sync::Mutex::new(std::collections::HashMap::new()),
+            children: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            reaper_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reaper: std::sync::Mutex::new(None),
         }
     }
 }
 
 impl Drop for MpvpaperPlayer {
     fn drop(&mut self) {
-        // Safety net for paths that do not call `stop_all_players` (tests, a
-        // panic in main): never leave a player child behind.
+        self.reaper_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut slot) = self.reaper.lock() {
+            if let Some(handle) = slot.take() {
+                let _ = handle.join();
+            }
+        }
         if let Ok(mut kids) = self.children.lock() {
             for (_, mut child) in kids.drain() {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child(&mut child);
             }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_child(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    if pid > 1 {
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl MpvpaperPlayer {
+    fn start_reaper(&self) {
+        if let Ok(mut slot) = self.reaper.lock() {
+            if slot.is_some() {
+                return;
+            }
+            let kids = std::sync::Arc::clone(&self.children);
+            let stop = std::sync::Arc::clone(&self.reaper_stop);
+            let handle = std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(mut map) = kids.lock() {
+                        map.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            });
+            *slot = Some(handle);
         }
     }
 }
@@ -70,33 +124,31 @@ impl Player for MpvpaperPlayer {
     }
 
     fn stop(&self, monitor: &str) {
-        // First reap our own child for this monitor, if any.
+        // Only our own child (and the process group we created for it) is
+        // terminated: never kill unrelated mpvpaper instances by name.
         let mut kids = crate::locks::lock(&self.children);
         if let Some(mut child) = kids.remove(monitor) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child(&mut child);
         }
-        // Then best-effort SIGTERM of any other mpvpaper processes whose exact
-        // argv contains the monitor name (covers players we did not spawn).
-        // A direct syscall, not `/bin/kill`: the fork+exec per stale pid showed
-        // up on the paint thread of every video switch.
-        for pid in pids_named("mpvpaper", monitor) {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
+        kids.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
     }
 
     fn play(&self, monitor: &str, path: &str) -> Result<(), PlayerError> {
+        if wallflux_core::cancel::is_stopped() {
+            return Err(PlayerError::Poster("daemon is stopping".into()));
+        }
         if !self.available() {
             return Err(PlayerError::Missing);
         }
+        self.start_reaper();
         self.stop(monitor);
         let mut cmd = std::process::Command::new("mpvpaper");
         cmd.args(["-o", &self.options, monitor, path]);
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         match cmd.spawn() {
             Ok(child) => {
                 crate::locks::lock(&self.children).insert(monitor.to_string(), child);
@@ -105,35 +157,21 @@ impl Player for MpvpaperPlayer {
             Err(e) => Err(PlayerError::Poster(e.to_string())),
         }
     }
-}
 
-/// PIDs of `mpvpaper` processes whose exact argv contains `monitor`.
-#[cfg(unix)]
-fn pids_named(name: &str, monitor: &str) -> Vec<i32> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let pid: i32 = match entry.file_name().to_str().and_then(|s| s.parse().ok()) {
-            Some(p) => p,
-            None => continue,
+    fn is_running(&self, monitor: &str) -> bool {
+        let mut kids = crate::locks::lock(&self.children);
+        let Some(child) = kids.get_mut(monitor) else {
+            return false;
         };
-        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-        if comm.trim() != name {
-            continue;
-        }
-        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        if cmdline.split(|b| *b == 0).any(|a| a == monitor.as_bytes()) {
-            out.push(pid);
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                kids.remove(monitor);
+                false
+            }
+            Ok(None) => true,
+            Err(_) => false,
         }
     }
-    out
-}
-
-#[cfg(not(unix))]
-fn pids_named(_name: &str, _monitor: &str) -> Vec<i32> {
-    Vec::new()
 }
 
 /// Test double: records calls, never spawns.
@@ -208,7 +246,7 @@ pub fn poster_key(video: &Path) -> String {
         None => (0, 0, 0),
     };
     let mut h = Sha256::new();
-    h.update(video.to_string_lossy().as_bytes());
+    h.update(video.as_os_str().as_encoded_bytes());
     h.update([0]);
     h.update(size.to_le_bytes());
     h.update([0]);
@@ -221,9 +259,15 @@ pub fn poster_path(cache_dir: &Path, video: &Path) -> PathBuf {
     cache_dir.join(format!("{}.jpg", poster_key(video)))
 }
 
+const POSTER_CACHE_CAP: usize = 16;
+const POSTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Ensure a JPEG poster exists for `video`; returns its path.
 /// Uses `ffmpeg` (`-ss 1 -vframes 1`); missing ffmpeg or failure → error.
 pub fn ensure_poster(cache_dir: &Path, video: &Path) -> Result<PathBuf, PlayerError> {
+    if wallflux_core::cancel::is_stopped() {
+        return Err(PlayerError::Poster("daemon is stopping".into()));
+    }
     let out = poster_path(cache_dir, video);
     if out.is_file() {
         return Ok(out);
@@ -233,34 +277,130 @@ pub fn ensure_poster(cache_dir: &Path, video: &Path) -> Result<PathBuf, PlayerEr
     }
     std::fs::create_dir_all(cache_dir)
         .map_err(|e| PlayerError::Poster(format!("cannot create poster dir: {e}")))?;
-    let tmp = out.with_extension(format!("tmp.{}.jpg", std::process::id()));
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-ss",
-            "1",
-            "-i",
-            &video.to_string_lossy(),
-            "-vframes",
-            "1",
-            "-q:v",
-            "3",
-        ])
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (tmp, _file) = (0..64)
+        .find_map(|_| {
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut name = out.file_name().unwrap_or_default().to_os_string();
+            name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+            let tmp = cache_dir.join(name);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            match opts.open(&tmp) {
+                Ok(file) => Some(Ok((tmp, file))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .ok_or_else(|| PlayerError::Poster("cannot allocate poster temp file".into()))
+        .and_then(|r| r.map_err(|e| PlayerError::Poster(e.to_string())))?;
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-ss", "1", "-i"])
+        .arg(video)
+        .args(["-vframes", "1", "-q:v", "3"])
         .arg(&tmp)
         // A detached daemon's stdout may be a readiness pipe or /dev/null;
         // never let ffmpeg inherit (and write into) it.
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .status()
-        .map_err(|e| PlayerError::Poster(e.to_string()))?;
-    if !status.success() || !tmp.is_file() {
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(PlayerError::Poster(e.to_string()));
+        }
+    };
+    let deadline = std::time::Instant::now() + POSTER_TIMEOUT;
+    let status = loop {
+        if wallflux_core::cancel::is_stopped() {
+            kill_child(&mut child);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(PlayerError::Poster("daemon is stopping".into()));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                kill_child(&mut child);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(PlayerError::Poster("ffmpeg extraction timed out".into()));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) => {
+                kill_child(&mut child);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(PlayerError::Poster(e.to_string()));
+            }
+        }
+    };
+    let ok = status.is_some_and(|s| s.success())
+        && std::fs::metadata(&tmp)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    if !ok {
         let _ = std::fs::remove_file(&tmp);
         return Err(PlayerError::Poster("ffmpeg extraction failed".into()));
     }
-    std::fs::rename(&tmp, &out).map_err(|e| PlayerError::Poster(e.to_string()))?;
+    if let Err(e) = std::fs::rename(&tmp, &out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PlayerError::Poster(e.to_string()));
+    }
+    prune_posters(cache_dir, &out);
     Ok(out)
+}
+
+fn prune_posters(cache_dir: &Path, keep: &Path) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut posters: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".tmp.") {
+            if let Ok(meta) = entry.metadata() {
+                if meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .map(|age| age > POSTER_TIMEOUT)
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            continue;
+        }
+        if path == keep || path.extension().and_then(|e| e.to_str()) != Some("jpg") {
+            continue;
+        }
+        if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+            posters.push((modified, path));
+        }
+    }
+    if posters.len() < POSTER_CACHE_CAP {
+        return;
+    }
+    posters.sort_by_key(|(modified, _)| *modified);
+    let excess = posters.len() - POSTER_CACHE_CAP + 1;
+    for (modified, path) in posters.into_iter().take(excess) {
+        let fresh = now
+            .duration_since(modified)
+            .map(|age| age < POSTER_TIMEOUT)
+            .unwrap_or(false);
+        if !fresh {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Path the daemon should use for palette generation for any wallpaper:
@@ -307,6 +447,31 @@ mod tests {
 
     #[cfg(not(unix))]
     fn filetime_set(_f: &Path) {}
+
+    #[test]
+    fn poster_cache_prunes_old_entries() {
+        let dir = std::env::temp_dir().join(format!("wf-poster-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..(POSTER_CACHE_CAP + 5) {
+            let p = dir.join(format!("{i}.jpg"));
+            std::fs::write(&p, b"jpg").unwrap();
+            let _ = std::process::Command::new("touch")
+                .args(["-d", "@946684800", &p.to_string_lossy()])
+                .status();
+        }
+        let keep = dir.join("keep.jpg");
+        std::fs::write(&keep, b"jpg").unwrap();
+        prune_posters(&dir, &keep);
+        let count = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jpg"))
+            .count();
+        assert!(count <= POSTER_CACHE_CAP + 1, "{count} posters kept");
+        assert!(keep.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn palette_source_routing() {

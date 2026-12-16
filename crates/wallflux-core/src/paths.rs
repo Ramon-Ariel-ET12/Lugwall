@@ -6,18 +6,37 @@
 
 use std::path::{Path, PathBuf};
 
-/// `$HOME`, empty when unset.
+/// `$HOME` as native bytes; falls back to the passwd entry when unset or
+/// non-UTF-8. Never returns a relative path (which would resolve against the
+/// caller's CWD and allow a planted `.config/wallflux` to be loaded).
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+    if let Some(v) = std::env::var_os("HOME") {
+        let path = PathBuf::from(v);
+        if path.is_absolute() {
+            return path;
+        }
+    }
+    #[allow(deprecated)]
+    if let Some(path) = std::env::home_dir() {
+        if path.is_absolute() {
+            return path;
+        }
+    }
+    // Fail closed: an absolute nonexistent root makes XDG paths fail instead
+    // of touching the current working directory.
+    PathBuf::from("/nonexistent/wallflux-home")
 }
 
-/// One XDG directory: the environment variable when set and non-empty, else
-/// `$HOME/<fallback>`.
+/// One XDG directory: the environment variable when set, non-empty and
+/// absolute, else `$HOME/<fallback>`.
 pub fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
-    match std::env::var(var) {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-        _ => home().join(fallback),
+    if let Some(v) = std::env::var_os(var) {
+        let path = PathBuf::from(v);
+        if !path.as_os_str().is_empty() && path.is_absolute() {
+            return path;
+        }
     }
+    home().join(fallback)
 }
 
 /// Wallflux configuration root: `$XDG_CONFIG_HOME/wallflux`.
@@ -28,10 +47,13 @@ pub fn config_dir() -> PathBuf {
 /// The configuration file: `$WALLFLUX_CONFIG`, else
 /// `$XDG_CONFIG_HOME/wallflux/config.toml`.
 pub fn config_path() -> PathBuf {
-    match std::env::var("WALLFLUX_CONFIG") {
-        Ok(v) if !v.trim().is_empty() => expand_home(v.trim()),
-        _ => config_dir().join("config.toml"),
+    if let Some(v) = std::env::var_os("WALLFLUX_CONFIG") {
+        let path = expand_home_path(&PathBuf::from(v));
+        if path.is_absolute() {
+            return path;
+        }
     }
+    config_dir().join("config.toml")
 }
 
 /// Wallflux cache root: `$XDG_CACHE_HOME/wallflux`.
@@ -65,10 +87,13 @@ pub fn wallpapers_dir() -> PathBuf {
 /// The user's template directory: `$XDG_CONFIG_HOME/wallflux/templates`.
 /// `$WALLFLUX_TEMPLATES_DIR` overrides it.
 pub fn user_templates_dir() -> PathBuf {
-    match std::env::var("WALLFLUX_TEMPLATES_DIR") {
-        Ok(v) if !v.trim().is_empty() => expand_home(v.trim()),
-        _ => config_dir().join("templates"),
+    if let Some(v) = std::env::var_os("WALLFLUX_TEMPLATES_DIR") {
+        let path = expand_home_path(&PathBuf::from(v));
+        if path.is_absolute() {
+            return path;
+        }
     }
+    config_dir().join("templates")
 }
 
 /// System-wide template directories, in precedence order.
@@ -77,37 +102,47 @@ pub fn user_templates_dir() -> PathBuf {
 /// unpackaged installs and tests; otherwise every `$XDG_DATA_DIRS` entry
 /// (default `/usr/local/share:/usr/share`) contributes `<dir>/wallflux/templates`.
 pub fn system_template_dirs() -> Vec<PathBuf> {
-    if let Ok(v) = std::env::var("WALLFLUX_SYSTEM_TEMPLATES_DIR") {
-        if !v.trim().is_empty() {
-            return std::env::split_paths(&v).collect();
+    if let Some(v) = std::env::var_os("WALLFLUX_SYSTEM_TEMPLATES_DIR") {
+        if !v.is_empty() {
+            let paths: Vec<PathBuf> = std::env::split_paths(&v).collect();
+            if !paths.is_empty() {
+                return paths;
+            }
         }
     }
-    let data_dirs = std::env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/local/share:/usr/share"));
     std::env::split_paths(&data_dirs)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("wallflux/templates"))
         .collect()
 }
 
-/// Expand a leading `~/` (or a bare `~`) against `$HOME`.
+/// Expand a leading `~` (or `~/...`) against `$HOME`.
 pub fn expand_home(path: &str) -> PathBuf {
-    if path == "~" {
+    expand_home_path(Path::new(path))
+}
+
+/// Lossless `Path` variant of [`expand_home`]. A `~user` prefix is intentionally
+/// left untouched and later anchored to the config base, never expanded.
+pub fn expand_home_path(path: &Path) -> PathBuf {
+    if path == Path::new("~") {
         return home();
     }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return home().join(rest);
+    if let Ok(rest) = path.strip_prefix("~") {
+        if !rest.as_os_str().is_empty() {
+            return home().join(rest);
+        }
     }
-    PathBuf::from(path)
+    path.to_path_buf()
 }
 
 /// Resolve a configured path: `~` is expanded, an absolute path is kept, and a
 /// relative one is anchored at `base` (the directory holding `config.toml`).
 pub fn resolve_path(base: &Path, path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    if text.starts_with('~') {
-        return expand_home(&text);
+    if path == Path::new("~") || path.strip_prefix("~").is_ok() {
+        return expand_home_path(path);
     }
     if path.is_absolute() {
         return path.to_path_buf();
@@ -227,6 +262,11 @@ mod tests {
         assert_eq!(
             resolve_path(Path::new("/base"), Path::new("rel/a.jpg")),
             PathBuf::from("/base/rel/a.jpg")
+        );
+        // `~user` is not home expansion; it is anchored at the config base.
+        assert_eq!(
+            resolve_path(Path::new("/base"), Path::new("~other/a.jpg")),
+            PathBuf::from("/base/~other/a.jpg")
         );
     }
 }

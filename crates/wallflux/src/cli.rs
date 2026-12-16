@@ -340,10 +340,11 @@ fn request_mode(text: Option<&str>, config: &Config) -> Result<RequestedMode, i3
         // `palette generate` would flip the variant back on every workspace
         // switch while the daemon keeps the chosen one.
         None => Ok(persisted_mode().unwrap_or_else(|| app::variant_mode(config))),
-        Some(text) => match wallflux_colors::Mode::parse(text) {
-            Some(wallflux_colors::Mode::Dark) => Ok(RequestedMode::Dark),
-            Some(wallflux_colors::Mode::Light) => Ok(RequestedMode::Light),
-            None => {
+        Some(text) => match text.to_ascii_lowercase().as_str() {
+            "auto" => Ok(RequestedMode::Auto),
+            "dark" => Ok(RequestedMode::Dark),
+            "light" => Ok(RequestedMode::Light),
+            _ => {
                 eprintln!("wallflux: --mode must be auto, dark or light");
                 Err(EXIT_USAGE)
             }
@@ -390,7 +391,7 @@ fn palette_summary(palette: &Palette) -> Value {
         "from_cache": palette.from_cache,
         "colors": colors,
         "base16": base16,
-        "palette_json": paths::palette_json_path(),
+        "palette_json": paths::palette_json_path().display().to_string(),
     })
 }
 
@@ -398,11 +399,18 @@ fn applied_json(applied: &Applied) -> Value {
     json!({
         "components": applied.components.iter().map(|c|
             json!({"name": c.name, "ok": c.ok, "detail": c.detail})).collect::<Vec<_>>(),
-        "outputs": applied.outputs,
+        "outputs": applied.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "changed": applied.changed,
         // The destinations that were actually rewritten, so `wrote …` is not
         // printed for files whose content was already correct.
-        "written": applied.written,
+        "written": applied.written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+    })
+}
+
+fn ipc_path(path: &Path) -> Result<String, i32> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        eprintln!("wallflux: path is not valid UTF-8 and cannot be sent over JSON-RPC");
+        EXIT_USAGE
     })
 }
 
@@ -434,13 +442,10 @@ fn dispatch(cli: &Cli) -> Outcome {
     let sock = socket_path(cli.socket.clone());
     let config_override = cli.config.as_deref();
     match &cli.cmd {
-        Command::Set(a) => {
-            let (method, params) = (crate::ipc::methods::WALLPAPER_SET, set_params(a));
-            remote(&sock, method, params)
-        }
+        Command::Set(a) => remote(&sock, crate::ipc::methods::WALLPAPER_SET, set_params(a)?),
         Command::Wallpaper(w) => match &w.cmd {
             WallpaperSub::Set(a) => {
-                remote(&sock, crate::ipc::methods::WALLPAPER_SET, set_params(a))
+                remote(&sock, crate::ipc::methods::WALLPAPER_SET, set_params(a)?)
             }
             WallpaperSub::Get(a) => remote(
                 &sock,
@@ -456,7 +461,7 @@ fn dispatch(cli: &Cli) -> Outcome {
             WallpaperSub::Preview(a) => remote(
                 &sock,
                 crate::ipc::methods::WALLPAPER_PREVIEW,
-                json!({"monitor": a.monitor, "path": a.path}),
+                json!({"monitor": a.monitor, "path": ipc_path(&a.path)?}),
             ),
             WallpaperSub::PreviewClear(a) => remote(
                 &sock,
@@ -586,14 +591,14 @@ fn remote(socket: &Path, method: &'static str, params: Value) -> Outcome {
         })
 }
 
-fn set_params(a: &SetArgs) -> Value {
-    json!({
-        "path": a.path,
+fn set_params(a: &SetArgs) -> Result<Value, i32> {
+    Ok(json!({
+        "path": ipc_path(&a.path)?,
         "monitor": a.monitor,
         "workspace": a.workspace,
         "wallpaper_only": a.wallpaper_only,
         "only_if_missing": a.only_if_missing,
-    })
+    }))
 }
 
 fn palette_generate(config_override: Option<&Path>, args: &GenerateArgs) -> Outcome {
@@ -641,13 +646,13 @@ fn template_list(config_override: Option<&Path>, args: &ListArgs) -> Outcome {
     let entries = app::template_entries(&config);
     let infos = wallflux_colors::template::list(&entries, &catalog);
     let mut out = json!({
-        "templates_dir": catalog.user_dir(),
-        "system_dirs": catalog.system_dirs(),
+        "templates_dir": catalog.user_dir().display().to_string(),
+        "system_dirs": catalog.system_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
         "templates": infos.iter().map(|i| json!({
             "name": i.name,
-            "input": i.input,
+            "input": i.input.as_ref().map(|p| p.display().to_string()),
             "origin": i.origin.map(|o| o.as_str()),
-            "output": i.output,
+            "output": i.output.as_ref().map(|p| p.display().to_string()),
             "pre_hook": i.pre_hook,
             "post_hook": i.post_hook,
             "error": i.error,
@@ -711,9 +716,9 @@ fn template_init(config_override: Option<&Path>, args: &InitArgs) -> Outcome {
     Ok((
         "template.init",
         json!({
-            "templates_dir": catalog.user_dir(),
-            "copied": seeded.copied,
-            "skipped": seeded.skipped,
+            "templates_dir": catalog.user_dir().display().to_string(),
+            "copied": seeded.copied.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "skipped": seeded.skipped.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         }),
     ))
 }
@@ -722,7 +727,10 @@ fn template_restore(config_override: Option<&Path>, args: &RestoreArgs) -> Outco
     let (config, _path) = load_config(config_override)?;
     let catalog = app::catalog(&config);
     match catalog.restore(&args.name) {
-        Ok(path) => Ok(("template.restore", json!({"restored": path}))),
+        Ok(path) => Ok((
+            "template.restore",
+            json!({"restored": path.display().to_string()}),
+        )),
         Err(e) => {
             eprintln!("wallflux: {e}");
             Err(EXIT_ENGINE)
@@ -1238,10 +1246,40 @@ mod tests {
             workspace: None,
             wallpaper_only: false,
             only_if_missing: false,
-        });
+        })
+        .unwrap();
         assert_eq!(value["only_if_missing"], serde_json::json!(false));
         assert_eq!(value["path"], json!("/a.jpg"));
         assert_eq!(value["monitor"], json!("DP-1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_ipc_paths_return_a_usage_error_instead_of_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let args = SetArgs {
+            path: PathBuf::from(OsString::from_vec(vec![b'/', 0xff, b'.', b'p', b'n', b'g'])),
+            monitor: None,
+            workspace: None,
+            wallpaper_only: false,
+            only_if_missing: false,
+        };
+        assert_eq!(set_params(&args).unwrap_err(), EXIT_USAGE);
+    }
+
+    #[test]
+    fn palette_mode_accepts_documented_auto() {
+        let config = Config::default();
+        assert_eq!(
+            request_mode(Some("auto"), &config).unwrap(),
+            RequestedMode::Auto
+        );
+        assert_eq!(
+            request_mode(Some("dark"), &config).unwrap(),
+            RequestedMode::Dark
+        );
+        assert!(request_mode(Some("bogus"), &config).is_err());
     }
 
     #[test]

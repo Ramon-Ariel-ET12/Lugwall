@@ -94,8 +94,37 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 - El ejemplo clásico `hyprland.conf`. Hyprland 0.5x usa la configuración Lua, y
   `hypr_lua.lua` lo reemplaza.
 
+### Seguridad
+
+- Los hooks de plantilla ya no interpolan literalmente `{{ image }}`/`{{ wallpaper }}`
+  en `sh -c`: el renderizado de hooks entrecomilla para la shell la ruta según el
+  contexto de entrecomillado que la rodea, y hay un filtro `shell_quote`
+  disponible para entrecomillado explícito. La salida estándar de los hooks se
+  drena y descarta con captura acotada de errores, y los hooks que dejan
+  descendientes ya no bloquean el hilo de pintado.
+- Las conexiones IPC y los suscriptores de eventos están acotados
+  (`MAX_CONNECTIONS`, `MAX_SUBSCRIBERS`), las escrituras del servidor tienen
+  tiempo límite y los suscriptores desconectados se liberan sin esperar a un
+  evento. El socket de ejecución se crea con permisos `0600` bajo un bloqueo de
+  arranque, y se rechazan rutas obsoletas que no sean sockets o sockets de otro
+  usuario.
+- La extracción de imágenes y vídeo aplica límites de tamaño codificado,
+  píxeles decodificados y tiempo/salida de ffmpeg; las escrituras atómicas de
+  estado, caché, asignaciones y plantillas usan archivos temporales exclusivos
+  en lugar de nombres predecibles que pudieran ser enlaces simbólicos.
+
 ### Corregido
 
+- La presentación SHM de Wayland nunca reutiliza un búfer sin liberar (descarta
+  el fotograma con contrapresión); `ensure_surface` usa un tiempo límite real
+  con `poll`, las salidas se vuelven a buscar por id estable tras despachar
+  eventos y las ranuras GPU/DMA-BUF se liberan solo tras la liberación del
+  compositor.
+- Las consultas de diseño DMA-BUF de Vulkan usan el aspecto de plano de memoria
+  DRM, la pérdida del dispositivo se registra bajo el bloqueo del dispositivo,
+  las dimensiones y la memoria GPU total están acotadas, y la limpieza de
+  `VkFramebuffer`/staging y el rollback de sincronización explícita son
+  completos en errores.
 - Las transiciones ahora derivan el progreso del tiempo real transcurrido,
   omiten fotogramas atrasados cuando el renderizado se retrasa y programan el
   fotograma nuevo exacto al final de la línea temporal de `duration_ms` en
@@ -127,9 +156,10 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 - Las sumas de comprobación de `wallflux-bin` vuelven a `SKIP` para un árbol sin
   publicar, y el trabajo de recursos de publicación nombra ese error en lugar de
   fallar por una descarga ausente.
-- Los paquetes de Arch dependen de `vulkan-icd-loader` y listan `vulkan-radeon`,
-  `vulkan-intel` y `vulkan-nouveau` como dependencias opcionales para la
-  aceleración GPU; `packaging/config.toml.example` documenta `[graphics]`.
+- Los paquetes de Arch listan `vulkan-icd-loader`, `vulkan-radeon`,
+  `vulkan-intel`, `vulkan-nouveau` y `nvidia-utils` como dependencias
+  opcionales para la aceleración GPU (el respaldo CPU funciona sin ellas);
+  `packaging/config.toml.example` documenta `[graphics]`.
 - Los paquetes, recursos de publicación, CI y la unidad de usuario instalan solo
   `/usr/bin/wallflux`; el ejecutable obsoleto `/usr/bin/wallfluxd` desaparece.
 

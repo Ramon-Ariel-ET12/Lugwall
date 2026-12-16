@@ -148,13 +148,48 @@ impl AppliedState {
                 source,
             })?;
         }
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        std::fs::write(&tmp, text).map_err(|source| StateError::Write {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        if let Err(source) = std::fs::rename(&tmp, path) {
+        let (tmp, mut file) = (0..64)
+            .find_map(|_| {
+                let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut name = path.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".tmp.{}.{seq}", std::process::id()));
+                let tmp = path.with_file_name(name);
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                }
+                match opts.open(&tmp) {
+                    Ok(file) => Some(Ok((tmp, file))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "cannot allocate temp state file",
+                )
+            })
+            .and_then(|r| r)
+            .map_err(|source| StateError::Write {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+            if let Ok(meta) = std::fs::metadata(path) {
+                file.set_permissions(meta.permissions())?;
+            }
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(source) = result {
             let _ = std::fs::remove_file(&tmp);
             return Err(StateError::Write {
                 path: path.to_path_buf(),

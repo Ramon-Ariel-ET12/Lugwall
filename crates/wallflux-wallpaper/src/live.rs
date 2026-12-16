@@ -22,13 +22,13 @@
 //! in-flight buffer.
 
 use std::collections::HashMap;
-use std::os::unix::io::AsFd;
+use std::os::unix::io::{AsFd, AsRawFd};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use wayland_client::{
     protocol::{wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface},
-    Connection, Dispatch, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
@@ -62,8 +62,12 @@ struct Output {
     /// slide) and incorrect: a buffer destroyed right after commit may be
     /// dropped by the compositor, so its frame callback never arrives.
     shm: Option<ShmSlots>,
+    /// Previous-size pools kept alive until the compositor releases them.
+    retired_shm: Vec<ShmSlots>,
     #[cfg(feature = "gpu")]
     gpu_slots: Option<GpuSlots>,
+    #[cfg(feature = "gpu")]
+    retired_gpu: Vec<GpuSlots>,
     #[cfg(feature = "gpu")]
     gpu_disabled: bool,
     #[cfg(feature = "gpu")]
@@ -75,9 +79,8 @@ struct Output {
 const SLOTS: usize = 3;
 
 /// How long `acquire_slot` waits for the compositor to release a slot before
-/// falling back to `shm.next` anyway. Short on purpose: the caller paces frames
-/// by deadline, and a slot wait delays this backend call (and thus animation
-/// completion) without stretching the animation timeline.
+/// returning backpressure (the frame is dropped; an unreleased buffer is never
+/// reused).
 const SLOT_WAIT: Duration = Duration::from_millis(3);
 
 struct ShmSlots {
@@ -104,13 +107,17 @@ struct SlotTag {
     gpu: bool,
 }
 
-impl ShmSlots {
-    fn stride(&self) -> usize {
-        self.width as usize * 4
+fn destroy_shm_slots(old: ShmSlots) {
+    for buffer in old.buffers {
+        buffer.destroy();
     }
+    old.pool.destroy();
+}
 
-    fn frame_bytes(&self) -> usize {
-        self.stride() * self.height as usize
+#[cfg(feature = "gpu")]
+fn destroy_gpu_slots(mut old: GpuSlots) {
+    for slot in old.slots.drain(..) {
+        slot.buffer.destroy();
     }
 }
 
@@ -158,27 +165,59 @@ fn create_explicit_sync(
             next_point,
         })
     };
-    // Roll back on failure before the guard is assembled.
+    let mut proxies: Vec<wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1> =
+        Vec::new();
+    let mut surface_sync = None;
     let result = (|| -> Result<ExplicitSync, String> {
         let acquire = make_timeline(1)?;
-        let surface_sync = manager.get_surface(surface, qh, ());
+        proxies.push(acquire.proxy.clone());
+        let surface_obj = manager.get_surface(surface, qh, ());
+        surface_sync = Some(surface_obj.clone());
         let mut release = Vec::with_capacity(SLOTS);
         for _ in 0..SLOTS {
-            release.push(make_timeline(1)?);
+            let timeline = make_timeline(1)?;
+            proxies.push(timeline.proxy.clone());
+            release.push(timeline);
         }
         Ok(ExplicitSync {
             drm: std::sync::Arc::clone(drm),
-            surface_sync,
+            surface_sync: surface_obj,
             acquire,
             release,
         })
     })();
     if result.is_err() {
+        // Reverse-order rollback mirrors `ExplicitSync::drop`: destroy the
+        // surface sync first, then timeline proxies, then DRM handles.
+        if let Some(obj) = surface_sync.take() {
+            obj.destroy();
+        }
+        for proxy in proxies.into_iter().rev() {
+            proxy.destroy();
+        }
         for handle in handles {
             let _ = drm.destroy(handle);
         }
     }
     result
+}
+
+fn free_shm_slot(released: &[bool; SLOTS], next: usize) -> Option<usize> {
+    (0..SLOTS)
+        .map(|offset| (next + offset) % SLOTS)
+        .find(|&slot| released[slot])
+}
+
+fn checked_i32(value: usize, what: &str) -> Result<i32, String> {
+    i32::try_from(value).map_err(|_| format!("{what} {value} does not fit in a Wayland i32"))
+}
+
+fn surface_damage(surface: &wl_surface::WlSurface, x: i32, y: i32, width: i32, height: i32) {
+    if surface.version() >= 4 {
+        surface.damage_buffer(x, y, width, height);
+    } else {
+        surface.damage(x, y, width, height);
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -460,6 +499,8 @@ struct State {
     dmabuf_version: u32,
     /// Advertised DRM format modifiers per DRM fourcc.
     dmabuf_formats: HashMap<u32, Vec<u64>>,
+    /// Formats advertised by wl_shm (ARGB8888 is required for our pools).
+    shm_formats: Vec<u32>,
     #[cfg(feature = "gpu")]
     syncobj_mgr: Option<wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1>,
     /// Set by a `zwp_linux_buffer_params_v1::failed` event during slot import.
@@ -496,6 +537,7 @@ impl WaylandBackend {
             dmabuf: None,
             dmabuf_version: 0,
             dmabuf_formats: HashMap::new(),
+            shm_formats: Vec::new(),
             #[cfg(feature = "gpu")]
             syncobj_mgr: None,
             #[cfg(feature = "gpu")]
@@ -523,7 +565,9 @@ impl WaylandBackend {
         // Attach xdg-output objects so connector names arrive.
         if let Some(mgr) = state.xdg_mgr.clone() {
             for out in &mut state.outputs {
-                out.xdg = Some(mgr.get_xdg_output(&out.wl, &qh, ()));
+                if out.xdg.is_none() {
+                    out.xdg = Some(mgr.get_xdg_output(&out.wl, &qh, ()));
+                }
             }
             queue
                 .roundtrip(&mut state)
@@ -665,10 +709,16 @@ impl SurfaceBackend for WaylandBackend {
         // a newly added output stayed invisible until some unrelated frame
         // release happened to be read, and a removed one stayed in the list.
         live.pump();
-        live.show_frame(monitor, frame, width, height);
+        let _ = live.show_frame(monitor, frame, width, height);
     }
 
-    fn present_frame(&self, monitor: &str, frame: &crate::render::Frame, width: u32, height: u32) {
+    fn present_frame(
+        &self,
+        monitor: &str,
+        frame: &crate::render::Frame,
+        width: u32,
+        height: u32,
+    ) -> Result<(), crate::render::RenderError> {
         let mut live = crate::locks::lock(&self.inner);
         live.pump();
         match frame {
@@ -677,13 +727,23 @@ impl SurfaceBackend for WaylandBackend {
                 // a lifetime syncobj object never remains attached to an SHM
                 // commit (protocol error: unsupported buffer / missing points).
                 live.detach_gpu();
-                live.show_frame(monitor, bytes, width, height);
+                live.show_frame(monitor, bytes, width, height)
+                    .map_err(map_present_error)
             }
             #[cfg(feature = "gpu")]
             crate::render::Frame::Gpu(texture) => {
                 if live.gpu.is_some() && !live.output_gpu_disabled(monitor) {
                     match live.present_gpu(monitor, texture, width, height) {
-                        Ok(()) => return,
+                        Ok(()) => return Ok(()),
+                        Err(e) if is_transient_slot_error(&e) => {
+                            debug_log(&format!(
+                                "presentation backpressure on '{monitor}': {e}; dropping frame"
+                            ));
+                            return Err(crate::render::RenderError::Backpressure(e));
+                        }
+                        Err(e) if e.to_ascii_lowercase().contains("device lost") => {
+                            return Err(crate::render::RenderError::Gpu(e));
+                        }
                         Err(e) => {
                             eprintln!(
                                 "wallflux: DMA-BUF presentation failed on '{monitor}' ({e}); falling back to wl_shm readback"
@@ -693,9 +753,16 @@ impl SurfaceBackend for WaylandBackend {
                     }
                 }
                 match texture.readback() {
-                    Ok(bytes) => live.show_frame(monitor, &bytes, width, height),
+                    Ok(bytes) => live
+                        .show_frame(monitor, &bytes, width, height)
+                        .map_err(map_present_error),
                     Err(e) => {
-                        eprintln!("wallflux: GPU frame readback for presentation failed: {e}")
+                        let msg = format!("GPU frame readback for presentation failed: {e}");
+                        if msg.to_ascii_lowercase().contains("device lost") {
+                            Err(crate::render::RenderError::Gpu(msg))
+                        } else {
+                            Err(crate::render::RenderError::Present(msg))
+                        }
                     }
                 }
             }
@@ -711,7 +778,89 @@ impl SurfaceBackend for WaylandBackend {
     }
 }
 
+fn debug_log(msg: &str) {
+    if std::env::var("WALLFLUX_DEBUG")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
+        eprintln!("wallflux: {msg}");
+    }
+}
+
+fn is_transient_slot_error(error: &str) -> bool {
+    error.contains("no free GPU buffer slot")
+        || error.contains("no free SHM buffer slot")
+        || error.contains("still in use")
+}
+
+fn map_present_error(error: String) -> crate::render::RenderError {
+    if is_transient_slot_error(&error) {
+        crate::render::RenderError::Backpressure(error)
+    } else {
+        crate::render::RenderError::Present(error)
+    }
+}
+
 impl Live {
+    fn reap_retired(&mut self) {
+        for idx in 0..self.state.outputs.len() {
+            let mut keep = Vec::new();
+            let old_shm = std::mem::take(&mut self.state.outputs[idx].retired_shm);
+            for old in old_shm {
+                if old.released.iter().all(|released| *released) {
+                    destroy_shm_slots(old);
+                } else {
+                    keep.push(old);
+                }
+            }
+            self.state.outputs[idx].retired_shm = keep;
+            #[cfg(feature = "gpu")]
+            {
+                let mut keep = Vec::new();
+                let old_gpu = std::mem::take(&mut self.state.outputs[idx].retired_gpu);
+                for old in old_gpu {
+                    let free = {
+                        let sync = self.state.outputs[idx].sync.as_ref();
+                        old.slots
+                            .iter()
+                            .enumerate()
+                            .all(|(slot_idx, slot)| match sync {
+                                Some(sync) => sync
+                                    .release
+                                    .get(slot_idx)
+                                    .map(|timeline| {
+                                        slot_reusable(
+                                            slot.released,
+                                            slot.release_point,
+                                            true,
+                                            |p| {
+                                                sync.drm
+                                                    .signaled(timeline.handle, p)
+                                                    .map_err(|e| format!("drm syncobj wait: {e}"))
+                                            },
+                                        )
+                                        .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false),
+                                None => {
+                                    slot_reusable(slot.released, slot.release_point, false, |_| {
+                                        Ok(false)
+                                    })
+                                    .unwrap_or(false)
+                                }
+                            })
+                    };
+                    if free {
+                        destroy_gpu_slots(old);
+                    } else {
+                        keep.push(old);
+                    }
+                }
+                self.state.outputs[idx].retired_gpu = keep;
+            }
+        }
+    }
+
     fn find_output(&mut self, monitor: &str) -> Option<usize> {
         let find = |state: &State| {
             state
@@ -729,28 +878,36 @@ impl Live {
         }
     }
 
-    fn show_frame(&mut self, monitor: &str, frame: &[u8], width: u32, height: u32) {
-        let Some(idx) = self.find_output(monitor) else {
-            eprintln!("wallflux: no live output named '{monitor}'");
-            return;
-        };
-        if let Err(e) = self.ensure_surface(idx) {
-            eprintln!("wallflux: cannot create surface on '{monitor}': {e}");
-            return;
-        }
-        if let Err(e) = self.draw(idx, frame, width, height) {
-            eprintln!("wallflux: cannot paint '{monitor}': {e}");
-        }
+    fn index_of(&self, output_id: u64) -> Option<usize> {
+        self.state.outputs.iter().position(|o| o.id == output_id)
+    }
+
+    fn show_frame(
+        &mut self,
+        monitor: &str,
+        frame: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let idx = self
+            .find_output(monitor)
+            .ok_or_else(|| format!("no live output named '{monitor}'"))?;
+        let output_id = self.state.outputs[idx].id;
+        self.ensure_surface(output_id)?;
+        self.draw(output_id, frame, width, height)
     }
 
     #[cfg(feature = "gpu")]
     fn disable_gpu_output(&mut self, monitor: &str) {
         if let Some(idx) = self.find_output(monitor) {
-            self.state.outputs[idx].gpu_disabled = true;
-            self.state.outputs[idx].sync = None;
-            if let Some(mut old) = self.state.outputs[idx].gpu_slots.take() {
-                for slot in old.slots.drain(..) {
-                    slot.buffer.destroy();
+            let id = self.state.outputs[idx].id;
+            if let Some(idx) = self.index_of(id) {
+                self.state.outputs[idx].gpu_disabled = true;
+                self.state.outputs[idx].sync = None;
+                if let Some(old) = self.state.outputs[idx].gpu_slots.take() {
+                    // Keep in-flight buffers + backing memory alive as retired
+                    // slots; output teardown frees any that never release.
+                    self.state.outputs[idx].retired_gpu.push(old);
                 }
             }
         }
@@ -790,10 +947,8 @@ impl Live {
         self.gpu = None;
         for out in &mut self.state.outputs {
             out.sync = None;
-            if let Some(mut slots) = out.gpu_slots.take() {
-                for slot in slots.slots.drain(..) {
-                    slot.buffer.destroy();
-                }
+            if let Some(slots) = out.gpu_slots.take() {
+                out.retired_gpu.push(slots);
             }
             out.gpu_disabled = false;
         }
@@ -811,15 +966,16 @@ impl Live {
         if self.state.outputs[idx].gpu_disabled {
             return Err("GPU presentation disabled for output".into());
         }
-        self.ensure_surface(idx)?;
-        self.ensure_gpu_slots(idx, width, height)?;
-        self.draw_gpu(idx, texture, width, height)
+        let output_id = self.state.outputs[idx].id;
+        self.ensure_surface(output_id)?;
+        self.ensure_gpu_slots(output_id, width, height)?;
+        self.draw_gpu(output_id, texture, width, height)
     }
 
     #[cfg(feature = "gpu")]
     fn draw_gpu(
         &mut self,
-        idx: usize,
+        output_id: u64,
         texture: &wallflux_gpu::Texture,
         width: u32,
         height: u32,
@@ -831,7 +987,12 @@ impl Live {
                 texture.height()
             ));
         }
-        let slot = self.acquire_gpu_slot(idx)?;
+        let width_i32 = checked_i32(width as usize, "width")?;
+        let height_i32 = checked_i32(height as usize, "height")?;
+        let slot = self.acquire_gpu_slot(output_id)?;
+        let idx = self
+            .index_of(output_id)
+            .ok_or("output removed during GPU paint")?;
         let surface = self.state.outputs[idx]
             .surface
             .clone()
@@ -891,16 +1052,19 @@ impl Live {
             buffer
         };
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface_damage(&surface, 0, 0, width_i32, height_i32);
         surface.commit();
         self.flush()
     }
 
     #[cfg(feature = "gpu")]
-    fn acquire_gpu_slot(&mut self, idx: usize) -> Result<usize, String> {
+    fn acquire_gpu_slot(&mut self, output_id: u64) -> Result<usize, String> {
         let deadline = Instant::now() + SLOT_WAIT;
         loop {
             {
+                let idx = self
+                    .index_of(output_id)
+                    .ok_or("output removed while acquiring GPU slot")?;
                 let slots = self.state.outputs[idx]
                     .gpu_slots
                     .as_ref()
@@ -935,29 +1099,48 @@ impl Live {
     }
 
     #[cfg(feature = "gpu")]
-    fn ensure_gpu_slots(&mut self, idx: usize, width: u32, height: u32) -> Result<(), String> {
+    fn ensure_gpu_slots(&mut self, output_id: u64, width: u32, height: u32) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err(format!("invalid GPU frame size {width}x{height}"));
+        }
+        crate::decode::checked_frame_bytes(width, height)?;
+        let width_i32 = checked_i32(width as usize, "width")?;
+        let height_i32 = checked_i32(height as usize, "height")?;
+        let idx = self
+            .index_of(output_id)
+            .ok_or("unknown output for GPU slots")?;
         if let Some(slots) = &self.state.outputs[idx].gpu_slots {
             if slots.width == width && slots.height == height {
                 return Ok(());
             }
         }
-        let generation = self
-            .state
-            .outputs
-            .get(idx)
-            .and_then(|o| o.gpu_slots.as_ref().map(|s| s.generation + 1))
+        let idx = self
+            .index_of(output_id)
+            .ok_or("output removed while resizing GPU slots")?;
+        let generation = self.state.outputs[idx]
+            .gpu_slots
+            .as_ref()
+            .map(|s| s.generation)
+            .into_iter()
+            .chain(
+                self.state.outputs[idx]
+                    .retired_gpu
+                    .iter()
+                    .map(|s| s.generation),
+            )
+            .max()
+            .map(|g| g + 1)
             .unwrap_or(0);
-        if let Some(mut old) = self.state.outputs[idx].gpu_slots.take() {
-            for slot in old.slots.drain(..) {
-                slot.buffer.destroy();
-            }
-        }
         let (gpu, modifier) = {
             let integration = self.gpu.as_ref().ok_or("no GPU integration")?;
             (integration.gpu.clone(), integration.modifier)
         };
+        if self.state.dmabuf_version < 2 {
+            return Err(
+                "compositor zwp_linux_dmabuf_v1 is older than v2 (create_immed unavailable)".into(),
+            );
+        }
         let dmabuf_global = self.state.dmabuf.clone().ok_or("no zwp_linux_dmabuf_v1")?;
-        let output_id = self.state.outputs[idx].id;
         let qh = self.qh.clone();
         // Establish the explicit-sync surface/timelines before the first GPU commit.
         let explicit = self.gpu.as_ref().map(|g| g.explicit).unwrap_or(false);
@@ -1010,8 +1193,8 @@ impl Live {
                 modifier as u32,
             );
             let buffer = params.create_immed(
-                width as i32,
-                height as i32,
+                width_i32,
+                height_i32,
                 wallflux_gpu::DRM_FORMAT_ARGB8888,
                 zwp_linux_buffer_params_v1::Flags::empty(),
                 &qh,
@@ -1049,17 +1232,20 @@ impl Live {
                 slot.buffer.destroy();
             }
             if created_sync {
-                if let Some(output) = self.state.outputs.get_mut(idx) {
-                    output.sync = None;
+                if let Some(idx) = self.index_of(output_id) {
+                    self.state.outputs[idx].sync = None;
                 }
             }
             return Err(e);
         }
-        if idx >= self.state.outputs.len() {
+        let Some(idx) = self.index_of(output_id) else {
             for slot in slots.drain(..) {
                 slot.buffer.destroy();
             }
             return Err("output removed during DMA-BUF import".into());
+        };
+        if let Some(old) = self.state.outputs[idx].gpu_slots.take() {
+            self.state.outputs[idx].retired_gpu.push(old);
         }
         self.state.outputs[idx].gpu_slots = Some(GpuSlots {
             slots,
@@ -1068,6 +1254,7 @@ impl Live {
             height,
             generation,
         });
+        self.reap_retired();
         Ok(())
     }
 
@@ -1109,12 +1296,100 @@ impl Live {
         if self.conn.flush().is_err() {
             self.ready = false;
         }
+        self.reap_retired();
     }
 
-    fn ensure_surface(&mut self, idx: usize) -> Result<(), String> {
-        if self.state.outputs[idx].surface.is_some() {
+    fn reset_surface(&mut self, output_id: u64) {
+        let Some(idx) = self.index_of(output_id) else {
+            return;
+        };
+        #[cfg(feature = "gpu")]
+        {
+            self.state.outputs[idx].sync = None;
+            if let Some(old) = self.state.outputs[idx].gpu_slots.take() {
+                self.state.outputs[idx].retired_gpu.push(old);
+            }
+        }
+        if let Some(old) = self.state.outputs[idx].shm.take() {
+            self.state.outputs[idx].retired_shm.push(old);
+        }
+        if let Some(layer) = self.state.outputs[idx].layer.take() {
+            layer.destroy();
+        }
+        if let Some(surface) = self.state.outputs[idx].surface.take() {
+            surface.destroy();
+        }
+        self.state.outputs[idx].configured = false;
+    }
+
+    /// Dispatch with a real deadline: poll the Wayland fd after preparing the
+    /// read guard instead of `blocking_dispatch`, which ignores timeouts.
+    fn dispatch_until(&mut self, deadline: Instant) -> Result<(), String> {
+        loop {
+            match self.queue.dispatch_pending(&mut self.state) {
+                Ok(n) if n > 0 => return Ok(()),
+                Ok(_) => {}
+                Err(e) => {
+                    self.ready = false;
+                    return Err(format!("dispatch: {e}"));
+                }
+            }
+            if let Err(e) = self.conn.flush() {
+                self.ready = false;
+                return Err(format!("flush: {e}"));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("timed out waiting for layer-surface configure".into());
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if let Some(guard) = self.conn.prepare_read() {
+                let mut pfd = libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if rc < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    self.ready = false;
+                    return Err(format!("poll: {e}"));
+                }
+                if rc == 0 {
+                    continue;
+                }
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(io))
+                        if io.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        self.ready = false;
+                        return Err(format!("read: {e}"));
+                    }
+                }
+            } else {
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+        }
+    }
+
+    fn ensure_surface(&mut self, output_id: u64) -> Result<(), String> {
+        let idx = self
+            .index_of(output_id)
+            .ok_or("unknown output for surface")?;
+        if self.state.outputs[idx].surface.is_some() && self.state.outputs[idx].configured {
             return Ok(());
         }
+        if self.state.outputs[idx].surface.is_some() {
+            self.reset_surface(output_id);
+        }
+        let idx = self
+            .index_of(output_id)
+            .ok_or("output removed before surface creation")?;
         self.state.outputs[idx].closed = false;
         #[cfg(feature = "gpu")]
         {
@@ -1138,34 +1413,53 @@ impl Live {
         surface.commit();
         self.state.outputs[idx].surface = Some(surface);
         self.state.outputs[idx].layer = Some(layer);
-        // Wait for the first configure (bounded: a broken compositor must not
-        // hang the daemon thread forever).
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !self.state.outputs[idx].configured {
-            if Instant::now() > deadline {
+        loop {
+            let Some(idx) = self.index_of(output_id) else {
+                return Err("output removed while waiting for configure".into());
+            };
+            if self.state.outputs[idx].configured {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                self.reset_surface(output_id);
                 return Err("timed out waiting for layer-surface configure".into());
             }
-            self.queue
-                .blocking_dispatch(&mut self.state)
-                .map_err(|e| format!("dispatch: {e}"))?;
+            if let Err(e) = self.dispatch_until(deadline) {
+                self.reset_surface(output_id);
+                return Err(e);
+            }
         }
-        Ok(())
     }
 
-    fn draw(&mut self, idx: usize, frame: &[u8], width: u32, height: u32) -> Result<(), String> {
-        let expect = (width as usize) * (height as usize) * 4;
-        if frame.len() != expect || width == 0 || height == 0 {
+    fn draw(
+        &mut self,
+        output_id: u64,
+        frame: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let expect = crate::decode::checked_frame_bytes(width, height)?;
+        if frame.len() != expect {
             return Err(format!(
                 "bad frame: {} bytes for {width}x{height}",
                 frame.len()
             ));
         }
-        self.ensure_shm(idx, width, height)?;
-        let slot = self.acquire_slot(idx)?;
+        let width_i32 = checked_i32(width as usize, "width")?;
+        let height_i32 = checked_i32(height as usize, "height")?;
+        self.ensure_shm(output_id, width, height)?;
+        let slot = self.acquire_slot(output_id)?;
+        let idx = self
+            .index_of(output_id)
+            .ok_or("output removed before SHM write")?;
         let buffer = {
             let shm = self.state.outputs[idx].shm.as_mut().ok_or("no shm")?;
+            let frame_bytes = crate::decode::checked_frame_bytes(shm.width, shm.height)?;
+            let offset = slot
+                .checked_mul(frame_bytes)
+                .ok_or("SHM slot offset overflow")?;
             shm.released[slot] = false;
-            let offset = slot * shm.frame_bytes();
             use std::os::unix::fs::FileExt;
             // The engine stores frames in ARGB8888 byte order already (see
             // `decode::Decoded`), so this is the only copy into the pool.
@@ -1186,7 +1480,7 @@ impl Live {
             self.state.outputs[idx].sync = None;
         }
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface_damage(&surface, 0, 0, width_i32, height_i32);
         surface.commit();
         if let Some(shm) = self.state.outputs[idx].shm.as_mut() {
             shm.next = (slot + 1) % SLOTS;
@@ -1196,24 +1490,20 @@ impl Live {
     }
 
     /// Pick a slot the compositor has released, preferring `next`. Waits at
-    /// most [`SLOT_WAIT`] for a release event, then falls back to `shm.next` —
-    /// stalling longer would add latency to this call without making a buffer
-    /// available sooner.
-    fn acquire_slot(&mut self, idx: usize) -> Result<usize, String> {
+    /// most [`SLOT_WAIT`] for a release event, then returns a backpressure
+    /// error: an unreleased buffer is never overwritten.
+    fn acquire_slot(&mut self, output_id: u64) -> Result<usize, String> {
         let deadline = Instant::now() + SLOT_WAIT;
         loop {
-            {
-                let shm = self.state.outputs[idx].shm.as_ref().ok_or("no shm")?;
-                for k in 0..SLOTS {
-                    let s = (shm.next + k) % SLOTS;
-                    if shm.released[s] {
-                        return Ok(s);
-                    }
-                }
+            let idx = self
+                .index_of(output_id)
+                .ok_or("output removed while acquiring SHM slot")?;
+            let shm = self.state.outputs[idx].shm.as_ref().ok_or("no shm")?;
+            if let Some(slot) = free_shm_slot(&shm.released, shm.next) {
+                return Ok(slot);
             }
             if Instant::now() >= deadline {
-                let shm = self.state.outputs[idx].shm.as_ref().ok_or("no shm")?;
-                return Ok(shm.next % SLOTS);
+                return Err("no free SHM buffer slot".into());
             }
             self.pump();
             std::thread::sleep(Duration::from_millis(1));
@@ -1221,42 +1511,67 @@ impl Live {
     }
 
     /// Create (or recreate after a resize) the triple-buffered pool.
-    fn ensure_shm(&mut self, idx: usize, width: u32, height: u32) -> Result<(), String> {
+    fn ensure_shm(&mut self, output_id: u64, width: u32, height: u32) -> Result<(), String> {
+        let idx = self
+            .index_of(output_id)
+            .ok_or("unknown output for SHM pool")?;
         if let Some(shm) = &self.state.outputs[idx].shm {
             if shm.width == width && shm.height == height {
                 return Ok(());
             }
         }
-        // Read the generation of the pool being replaced *before* taking it:
-        // probing after the `take()` always saw `None`, so every pool was
-        // generation 0 and a late `wl_buffer.release` for an old buffer could
-        // mark a slot of the newly created pool as free.
-        let generation = self
-            .state
-            .outputs
-            .get(idx)
-            .and_then(|o| o.shm.as_ref().map(|s| s.generation + 1))
-            .unwrap_or(0);
-        if let Some(old) = self.state.outputs[idx].shm.take() {
-            for b in old.buffers {
-                b.destroy();
-            }
-            old.pool.destroy();
+        let argb8888: u32 = wl_shm::Format::Argb8888.into();
+        if !self.state.shm_formats.is_empty() && !self.state.shm_formats.contains(&argb8888) {
+            return Err("compositor wl_shm does not advertise ARGB8888".into());
         }
+        let bytes = crate::decode::checked_frame_bytes(width, height)?;
+        let total = bytes.checked_mul(SLOTS).ok_or("SHM pool size overflow")?;
+        if total > 512 * 1024 * 1024 {
+            return Err(format!(
+                "SHM pool of {total} bytes exceeds the 512 MiB limit"
+            ));
+        }
+        let total_i32 = checked_i32(total, "SHM pool size")?;
+        let width_i32 = checked_i32(width as usize, "width")?;
+        let height_i32 = checked_i32(height as usize, "height")?;
+        let stride_i32 = checked_i32(
+            (width as usize)
+                .checked_mul(4)
+                .ok_or("SHM stride overflow")?,
+            "SHM stride",
+        )?;
+        let idx = self
+            .index_of(output_id)
+            .ok_or("output removed while resizing SHM pool")?;
+        let generation = self.state.outputs[idx]
+            .shm
+            .as_ref()
+            .map(|s| s.generation)
+            .into_iter()
+            .chain(
+                self.state.outputs[idx]
+                    .retired_shm
+                    .iter()
+                    .map(|s| s.generation),
+            )
+            .max()
+            .map(|g| g + 1)
+            .unwrap_or(0);
         let shm_global = self.state.shm.clone().ok_or("no wl_shm")?;
-        let bytes = width as usize * height as usize * 4;
         let file = tempfile::tempfile().map_err(|e| format!("shm file: {e}"))?;
-        let total = bytes * SLOTS;
         file.set_len(total as u64)
             .map_err(|e| format!("shm size: {e}"))?;
-        let pool = shm_global.create_pool(file.as_fd(), total as i32, &self.qh, ());
-        let output_id = self.state.outputs[idx].id;
-        let make = |slot: usize| {
-            pool.create_buffer(
-                (slot * bytes) as i32,
-                width as i32,
-                height as i32,
-                (width * 4) as i32,
+        let pool = shm_global.create_pool(file.as_fd(), total_i32, &self.qh, ());
+        let make = |slot: usize| -> Result<wl_buffer::WlBuffer, String> {
+            let offset = slot
+                .checked_mul(bytes)
+                .ok_or("SHM buffer offset overflow")?;
+            let offset_i32 = checked_i32(offset, "SHM buffer offset")?;
+            Ok(pool.create_buffer(
+                offset_i32,
+                width_i32,
+                height_i32,
+                stride_i32,
                 wl_shm::Format::Argb8888,
                 &self.qh,
                 SlotTag {
@@ -1265,9 +1580,34 @@ impl Live {
                     generation,
                     gpu: false,
                 },
-            )
+            ))
         };
-        let buffers = [make(0), make(1), make(2)];
+        let mut created = Vec::with_capacity(SLOTS);
+        for slot in 0..SLOTS {
+            match make(slot) {
+                Ok(buffer) => created.push(buffer),
+                Err(e) => {
+                    for buffer in created {
+                        buffer.destroy();
+                    }
+                    pool.destroy();
+                    return Err(e);
+                }
+            }
+        }
+        let buffers: [wl_buffer::WlBuffer; SLOTS] = match created.try_into() {
+            Ok(buffers) => buffers,
+            Err(_) => {
+                pool.destroy();
+                return Err("SHM buffer array size mismatch".into());
+            }
+        };
+        let idx = self
+            .index_of(output_id)
+            .ok_or("output removed during SHM pool creation")?;
+        if let Some(old) = self.state.outputs[idx].shm.take() {
+            self.state.outputs[idx].retired_shm.push(old);
+        }
         self.state.outputs[idx].shm = Some(ShmSlots {
             file,
             pool,
@@ -1278,6 +1618,7 @@ impl Live {
             height,
             generation,
         });
+        self.reap_retired();
         Ok(())
     }
 }
@@ -1325,11 +1666,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
                     let id = state.next_output_id;
                     state.next_output_id += 1;
+                    let xdg = state
+                        .xdg_mgr
+                        .as_ref()
+                        .map(|mgr| mgr.get_xdg_output(&wl, qh, ()));
                     state.outputs.push(Output {
                         id,
                         global_name: name,
                         wl,
-                        xdg: None,
+                        xdg,
                         name: None,
                         width: 0,
                         height: 0,
@@ -1337,8 +1682,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         layer: None,
                         configured: false,
                         shm: None,
+                        retired_shm: Vec::new(),
                         #[cfg(feature = "gpu")]
                         gpu_slots: None,
+                        #[cfg(feature = "gpu")]
+                        retired_gpu: Vec::new(),
                         #[cfg(feature = "gpu")]
                         gpu_disabled: false,
                         #[cfg(feature = "gpu")]
@@ -1357,14 +1705,23 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     );
                 }
                 "zxdg_output_manager_v1" => {
-                    state.xdg_mgr = Some(
-                        registry.bind::<zxdg_output_manager_v1::ZxdgOutputManagerV1, _, _>(
-                            name,
-                            version.min(3),
-                            qh,
-                            (),
-                        ),
+                    let mgr = registry.bind::<zxdg_output_manager_v1::ZxdgOutputManagerV1, _, _>(
+                        name,
+                        version.min(3),
+                        qh,
+                        (),
                     );
+                    let pending: Vec<(usize, zxdg_output_v1::ZxdgOutputV1)> = state
+                        .outputs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| o.xdg.is_none())
+                        .map(|(i, o)| (i, mgr.get_xdg_output(&o.wl, qh, ())))
+                        .collect();
+                    for (idx, xdg) in pending {
+                        state.outputs[idx].xdg = Some(xdg);
+                    }
+                    state.xdg_mgr = Some(mgr);
                 }
                 #[cfg(feature = "gpu")]
                 "wp_linux_drm_syncobj_manager_v1" => {
@@ -1405,16 +1762,18 @@ fn drop_output(state: &mut State, position: usize) {
     #[cfg(feature = "gpu")]
     let _ = out.sync.take();
     #[cfg(feature = "gpu")]
-    if let Some(mut old) = out.gpu_slots.take() {
-        for slot in old.slots.drain(..) {
-            slot.buffer.destroy();
-        }
+    if let Some(old) = out.gpu_slots.take() {
+        destroy_gpu_slots(old);
+    }
+    #[cfg(feature = "gpu")]
+    for old in out.retired_gpu.drain(..) {
+        destroy_gpu_slots(old);
     }
     if let Some(old) = out.shm.take() {
-        for buffer in old.buffers {
-            buffer.destroy();
-        }
-        old.pool.destroy();
+        destroy_shm_slots(old);
+    }
+    for old in out.retired_shm.drain(..) {
+        destroy_shm_slots(old);
     }
     if let Some(layer) = out.layer.take() {
         layer.destroy();
@@ -1425,8 +1784,10 @@ fn drop_output(state: &mut State, position: usize) {
     if let Some(xdg) = out.xdg.take() {
         xdg.destroy();
     }
-    // Bound at v4; release frees the server-side wl_output object immediately.
-    out.wl.release();
+    // `wl_output.release` is since v3; older proxies are simply dropped.
+    if out.wl.version() >= 3 {
+        out.wl.release();
+    }
 }
 
 impl Dispatch<wl_compositor::WlCompositor, ()> for State {
@@ -1529,13 +1890,16 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, SlotTag> for S
 
 impl Dispatch<wl_shm::WlShm, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_shm::WlShm,
-        _: wl_shm::Event,
+        event: wl_shm::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_shm::Event::Format { format } = event {
+            state.shm_formats.push(format.into());
+        }
     }
 }
 
@@ -1570,11 +1934,22 @@ impl Dispatch<wl_buffer::WlBuffer, SlotTag> for State {
                                 slots.slots[tag.slot].released = true;
                             }
                         }
+                        for old in &mut output.retired_gpu {
+                            if old.generation == tag.generation && tag.slot < old.slots.len() {
+                                old.slots[tag.slot].released = true;
+                            }
+                        }
                     }
-                } else if let Some(shm) = output.shm.as_mut() {
-                    // Ignore releases for a slot retired by a resize.
-                    if shm.generation == tag.generation && tag.slot < SLOTS {
-                        shm.released[tag.slot] = true;
+                } else {
+                    if let Some(shm) = output.shm.as_mut() {
+                        if shm.generation == tag.generation && tag.slot < SLOTS {
+                            shm.released[tag.slot] = true;
+                        }
+                    }
+                    for old in &mut output.retired_shm {
+                        if old.generation == tag.generation && tag.slot < SLOTS {
+                            old.released[tag.slot] = true;
+                        }
                     }
                 }
             }
@@ -1702,17 +2077,18 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
                     {
                         out.sync = None;
                         out.gpu_disabled = false;
-                        if let Some(mut old) = out.gpu_slots.take() {
-                            for slot in old.slots.drain(..) {
-                                slot.buffer.destroy();
-                            }
+                        if let Some(old) = out.gpu_slots.take() {
+                            destroy_gpu_slots(old);
+                        }
+                        for old in out.retired_gpu.drain(..) {
+                            destroy_gpu_slots(old);
                         }
                     }
                     if let Some(old) = out.shm.take() {
-                        for b in old.buffers {
-                            b.destroy();
-                        }
-                        old.pool.destroy();
+                        destroy_shm_slots(old);
+                    }
+                    for old in out.retired_shm.drain(..) {
+                        destroy_shm_slots(old);
                     }
                     if let Some(layer) = out.layer.take() {
                         layer.destroy();
@@ -1730,6 +2106,24 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A compositor that withholds `wl_buffer.release` must never cause the
+    /// next frame to reuse one of the three in-flight slots.
+    #[test]
+    fn shm_slots_are_never_reused_without_release() {
+        let mut released = [true; SLOTS];
+        assert_eq!(free_shm_slot(&released, 0), Some(0));
+        released[0] = false;
+        assert_eq!(free_shm_slot(&released, 1), Some(1));
+        released[1] = false;
+        assert_eq!(free_shm_slot(&released, 2), Some(2));
+        released[2] = false;
+        for _ in 0..10 {
+            assert_eq!(free_shm_slot(&released, 0), None);
+        }
+        released[1] = true;
+        assert_eq!(free_shm_slot(&released, 0), Some(1));
+    }
 
     #[test]
     fn implicit_slots_reuse_on_wl_buffer_release() {

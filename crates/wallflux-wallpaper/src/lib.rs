@@ -74,15 +74,27 @@ pub trait SurfaceBackend: Send + Sync {
     /// CPU bytes (a readback for GPU frames) and calls [`Self::show`]; a live
     /// backend that shares the GPU context overrides this to attach a DMA-BUF
     /// buffer directly without a round trip through CPU memory.
-    fn present_frame(&self, monitor: &str, frame: &Frame, width: u32, height: u32) {
+    fn present_frame(
+        &self,
+        monitor: &str,
+        frame: &Frame,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
         match frame {
-            Frame::Cpu(bytes) => self.show(monitor, bytes, width, height),
+            Frame::Cpu(bytes) => {
+                self.show(monitor, bytes, width, height);
+                Ok(())
+            }
             #[cfg(feature = "gpu")]
             Frame::Gpu(texture) => match texture.readback() {
-                Ok(bytes) => self.show(monitor, &bytes, width, height),
-                Err(e) => {
-                    eprintln!("wallflux: GPU frame readback for presentation failed: {e}")
+                Ok(bytes) => {
+                    self.show(monitor, &bytes, width, height);
+                    Ok(())
                 }
+                Err(e) => Err(RenderError::Present(format!(
+                    "GPU frame readback for presentation failed: {e}"
+                ))),
             },
         }
     }
@@ -289,6 +301,10 @@ pub struct Engine {
     /// What each monitor is currently showing, so a repaint that catches a
     /// transient/unmapped workspace keeps the current image instead of guessing.
     shown: std::sync::Mutex<HashMap<String, String>>,
+    /// Daemon shutdown requested: never start a new external player/paint.
+    stop_requested: std::sync::atomic::AtomicBool,
+    /// The last paint ended because presentation backpressure dropped a frame.
+    last_backpressure: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     prepare_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -392,6 +408,19 @@ impl AnimationMetrics {
 }
 
 impl Engine {
+    /// Tell the engine the daemon is shutting down so no paint or player can
+    /// start after the shutdown sweep.
+    pub fn request_stop(&self) {
+        self.stop_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.request_repaint();
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stop_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn open(
         dir: &Path,
         poster_dir: PathBuf,
@@ -446,6 +475,8 @@ impl Engine {
             playing: std::sync::Mutex::new(HashMap::new()),
             paint_gen: std::sync::Mutex::new(PaintGenerations::default()),
             shown: std::sync::Mutex::new(HashMap::new()),
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+            last_backpressure: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             prepare_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -828,6 +859,11 @@ impl Engine {
         workspace: &str,
         path: &str,
     ) -> Result<SetOutcome, EngineError> {
+        if !crate::assign::valid_monitor(monitor) {
+            return Err(EngineError::Assign(
+                crate::assign::AssignError::InvalidMonitor(monitor.to_string()),
+            ));
+        }
         let outcome = self.present(monitor, Some(workspace), path)?;
         locks::lock(&self.assignments).set(monitor, workspace, path)?;
         Ok(outcome)
@@ -865,28 +901,50 @@ impl Engine {
     ) -> Result<SetOutcome, EngineError> {
         // Supersede any animation still running for this monitor.
         let token = self.begin_paint(monitor);
+        if self.is_stopping() {
+            return Err(EngineError::Player(player::PlayerError::Poster(
+                "daemon is stopping".into(),
+            )));
+        }
         let animated = is_animated(path);
         if animated {
             if !self.player.available() {
                 return Err(EngineError::Player(player::PlayerError::Missing));
             }
-            let already_live = locks::lock(&self.playing)
-                .get(monitor)
-                .map(|p| p == path)
-                .unwrap_or(false);
+            let already_live = self.player.is_running(monitor)
+                && locks::lock(&self.playing)
+                    .get(monitor)
+                    .map(|p| p == path)
+                    .unwrap_or(false);
             // Bridge via the poster frame so the switch animates, then hand off.
             // Skipped when this video is already playing: painting a still over
             // it is what hid the video on a workspace switch back.
             if !already_live {
                 if let Some(poster) = self.poster(Path::new(path)) {
+                    if self.is_stopping() {
+                        return Err(EngineError::Player(player::PlayerError::Poster(
+                            "daemon is stopping".into(),
+                        )));
+                    }
                     self.show_still(monitor, path, &poster, effect, dir, token);
                 }
                 // `play` stops any running player itself; stopping twice used to
                 // scan all of /proc and fork `kill` a second time per video switch.
-                self.player.play(monitor, path)?;
+                if self.is_stopping() {
+                    return Err(EngineError::Player(player::PlayerError::Poster(
+                        "daemon is stopping".into(),
+                    )));
+                }
+                if let Err(e) = self.player.play(monitor, path) {
+                    locks::lock(&self.playing).remove(monitor);
+                    return Err(e.into());
+                }
                 locks::lock(&self.playing).insert(monitor.to_string(), path.to_string());
             }
             locks::lock(&self.shown).insert(monitor.to_string(), path.to_string());
+            if let Some(workspace) = workspace.and_then(|ws| ws.parse::<i32>().ok()) {
+                locks::lock(&self.shown_ws).insert(monitor.to_string(), workspace);
+            }
             // The external player owns the screen for this monitor.
             locks::lock(&self.incomplete).remove(monitor);
             let palette_path = player::ensure_poster(&self.poster_dir, Path::new(path))
@@ -922,11 +980,22 @@ impl Engine {
                 locks::lock(&self.shown_ws).insert(monitor.to_string(), workspace);
             }
             let complete = self.show_still(monitor, path, &img, effect, dir, token);
+            let backpressure = self
+                .last_backpressure
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
             let mut incomplete = locks::lock(&self.incomplete);
             if complete {
                 incomplete.remove(monitor);
             } else {
                 incomplete.insert(monitor.to_string());
+            }
+            if !complete && !self.is_stopping() && self.paint_is_current(monitor, token) {
+                let detail = if backpressure {
+                    "presentation backpressure: frame was not presented".to_string()
+                } else {
+                    "presentation failed: frame was not presented".to_string()
+                };
+                return Err(EngineError::Player(player::PlayerError::Poster(detail)));
             }
             Ok(SetOutcome {
                 monitor: monitor.to_string(),
@@ -953,7 +1022,8 @@ impl Engine {
         match self.show_still_inner(&renderer, monitor, key_path, img, effect, dir, token) {
             Ok(complete) => complete,
             Err(e) => {
-                if renderer.kind() == RendererKind::Gpu {
+                let render_failure = matches!(e, RenderError::Gpu(_) | RenderError::Backend(_));
+                if renderer.kind() == RendererKind::Gpu && render_failure {
                     eprintln!(
                         "wallflux: GPU rendering failed ({e}); falling back to CPU rendering"
                     );
@@ -1015,12 +1085,27 @@ impl Engine {
             // and allocation churn for a screen that will never see it.
             let clock_start = Instant::now();
             let call_start = Instant::now();
-            self.backend.present_frame(monitor, &new_frame, w, h);
-            metrics.add_backend_call(call_start.elapsed());
-            metrics.animation_elapsed = clock_start.elapsed();
-            self.finish_metrics(metrics, settings.duration_ms, false);
-            self.remember_frame(monitor, new_frame);
-            return Ok(true);
+            match self.backend.present_frame(monitor, &new_frame, w, h) {
+                Ok(()) => {
+                    metrics.add_backend_call(call_start.elapsed());
+                    metrics.animation_elapsed = clock_start.elapsed();
+                    self.finish_metrics(metrics, settings.duration_ms, false);
+                    self.remember_frame(monitor, new_frame);
+                    return Ok(true);
+                }
+                Err(RenderError::Backpressure(msg)) => {
+                    metrics.add_backend_call(call_start.elapsed());
+                    metrics.animation_elapsed = clock_start.elapsed();
+                    debug_log(&format!(
+                        "show_still: {monitor} presentation backpressure: {msg}"
+                    ));
+                    self.last_backpressure
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.finish_metrics(metrics, settings.duration_ms, true);
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
         }
         // Animate from what the monitor already shows, so a slide reveals the
         // new wallpaper over the old one instead of over black.
@@ -1065,6 +1150,7 @@ impl Engine {
         }
         let mut scheduler = pacing::FrameScheduler::new(settings.duration_ms);
         let start = Instant::now();
+        let mut final_presented = false;
         loop {
             let elapsed = start.elapsed();
             match scheduler.next(elapsed) {
@@ -1097,7 +1183,29 @@ impl Engine {
                     animation.render(&mut out, frame.progress)?;
                     metrics.add_render(render_start.elapsed());
                     let call_start = Instant::now();
-                    self.backend.present_frame(monitor, &out, w, h);
+                    match self.backend.present_frame(monitor, &out, w, h) {
+                        Ok(()) => {
+                            if frame.final_frame {
+                                final_presented = true;
+                            }
+                        }
+                        Err(RenderError::Backpressure(msg)) => {
+                            debug_log(&format!(
+                                "animation: {monitor} dropped frame at progress={:.3}: {msg}",
+                                frame.progress
+                            ));
+                            if frame.final_frame {
+                                self.last_backpressure
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                                metrics.add_backend_call(call_start.elapsed());
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            metrics.add_backend_call(call_start.elapsed());
+                            return Err(e);
+                        }
+                    }
                     metrics.add_backend_call(call_start.elapsed());
                     if frame.final_frame {
                         break;
@@ -1107,6 +1215,10 @@ impl Engine {
             }
         }
         metrics.animation_elapsed = start.elapsed();
+        if !final_presented {
+            self.finish_metrics(metrics, settings.duration_ms, true);
+            return Ok(false);
+        }
         self.finish_metrics(metrics, settings.duration_ms, false);
         self.remember_frame(monitor, new_frame);
         Ok(true)
@@ -1614,6 +1726,10 @@ mod tests {
 
         let vpath = video.to_string_lossy().into_owned();
         eng.set_wallpaper("DP-1", "10", &vpath).unwrap();
+        assert!(
+            eng.shows("DP-1", 10),
+            "video target workspace must be recorded as shown"
+        );
         let plays_after_set = player
             .calls
             .lock()

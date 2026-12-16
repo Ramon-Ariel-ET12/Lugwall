@@ -108,12 +108,16 @@ tiempos.
 La extracción de paleta y la decodificación de imágenes se quedan en la CPU
 para ambos backends. El backend gráfico se elige al arrancar el demonio;
 `wallflux reload` no lo sustituye (reinicia el demonio tras cambiar
-`graphics.backend`). Consulta
+`graphics.backend` o `[wallpaper] dir`). Consulta
 [Aceleración por hardware](../../guides/wallpapers/#aceleración-por-hardware).
 
 :::caution
-`pre_hook` y `post_hook` se ejecutan con `sh -c`, agotan su tiempo a los 10
-segundos y se llevan todo su grupo de procesos. Los hooks solo se ejecutan cuando
+`pre_hook` y `post_hook` se ejecutan con `sh -c` y agotan su tiempo a los 10
+segundos; los hooks que agotan el tiempo tienen su grupo de procesos matado.
+`{{ image }}`/`{{ wallpaper }}` se pasan mediante expansiones de entorno
+`$WALLFLUX_IMAGE`/`$WALLFLUX_WALLPAPER`, no insertados en el código de shell. La
+salida estándar se descarta y los errores se limitan a 64 KiB; hay un filtro
+`shell_quote` para otros valores no confiables. Los hooks solo se ejecutan cuando
 cambian los bytes renderizados, pero un hook lento retrasa la siguiente
 publicación.
 :::

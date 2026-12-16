@@ -911,6 +911,7 @@ version = "0.2.3"
 dependencies = [
  "clap",
  "image",
+ "libc",
  "serde",
  "serde_json",
  "signal-hook",

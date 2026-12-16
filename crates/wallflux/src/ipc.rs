@@ -10,9 +10,13 @@
 //! here only frames them.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc, Mutex,
+};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -120,20 +124,29 @@ impl Response {
 }
 
 pub fn socket_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("wallflux/wallflux.sock");
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(dir);
+        if !path.as_os_str().is_empty() && path.is_absolute() {
+            return path.join("wallflux/wallflux.sock");
         }
     }
     // A pid-suffixed fallback could never be reached by a client (nor by the
-    // readiness probe): every process computes a different path. Use a stable
-    // per-user location instead.
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".cache/wallflux/wallflux.sock");
+    // readiness probe): use a stable per-user, non-world-writable location.
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home);
+        if path.is_absolute() {
+            return path.join(".cache/wallflux/wallflux.sock");
         }
     }
-    std::env::temp_dir().join("wallflux.sock")
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/run/user/{uid}/wallflux/wallflux.sock"))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from("/tmp/wallflux/wallflux.sock")
+    }
 }
 
 /// True when a live daemon answers `ping` on the socket.
@@ -146,13 +159,21 @@ const EVENT_QUEUE: usize = 256;
 /// Idle request connections are closed after this long, so a buggy client
 /// cannot pin one thread per connection indefinitely.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum concurrent connection threads and event subscribers.
+pub const MAX_CONNECTIONS: usize = 64;
+pub const MAX_SUBSCRIBERS: usize = 32;
+/// Maximum response/event line read by the client (16 MiB).
+const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
+/// Liveness probes must fail fast against a hung non-wallflux listener.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Client-side reply timeout. Must exceed the daemon's longest stage (a chain
 /// includes palette generation and a template render pass), otherwise a slow
 /// but successful chain would be reported as a transport error.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn is_live(path: &Path) -> bool {
-    let mut client = match Client::connect(path) {
+    let mut client = match Client::connect_with_timeout(path, PROBE_TIMEOUT) {
         Ok(c) => c,
         Err(_) => return false,
     };
@@ -174,9 +195,13 @@ pub struct Client {
 
 impl Client {
     pub fn connect(path: &Path) -> Result<Self, IpcError> {
+        Self::connect_with_timeout(path, REPLY_TIMEOUT)
+    }
+
+    pub fn connect_with_timeout(path: &Path, reply_timeout: Duration) -> Result<Self, IpcError> {
         let stream =
             UnixStream::connect(path).map_err(|_| IpcError::Unreachable(path.to_path_buf()))?;
-        stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+        stream.set_read_timeout(Some(reply_timeout))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let writer = stream.try_clone()?;
         Ok(Self {
@@ -202,7 +227,13 @@ impl Client {
         self.writer.flush()?;
 
         let mut out = String::new();
-        self.reader.read_line(&mut out)?;
+        self.reader
+            .by_ref()
+            .take(MAX_REPLY_BYTES + 1)
+            .read_line(&mut out)?;
+        if out.len() as u64 > MAX_REPLY_BYTES {
+            return Err(IpcError::Protocol("reply line too long".into()));
+        }
         if out.trim().is_empty() {
             return Err(IpcError::Protocol("empty reply".into()));
         }
@@ -222,13 +253,39 @@ impl Client {
 // Server
 // ---------------------------------------------------------------------------
 
+struct Subscriber {
+    id: u64,
+    tx: mpsc::SyncSender<String>,
+    filter: Vec<String>,
+}
+
+#[derive(Default)]
+struct HubInner {
+    next_id: u64,
+    subscribers: Vec<Subscriber>,
+}
+
 /// In-process fan-out for event subscribers.
 ///
 /// Each subscriber may carry a filter: `events --event wallpaper.changed` used
 /// to be accepted and ignored, so the client received everything.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct EventHub {
-    subscribers: Mutex<Vec<(mpsc::SyncSender<String>, Vec<String>)>>,
+    inner: Mutex<HubInner>,
+}
+
+/// Removes a subscriber from the hub when its connection ends (including EOF
+/// while no events are being published).
+pub struct Subscription {
+    hub: Arc<EventHub>,
+    id: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut inner = self.hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.subscribers.retain(|s| s.id != self.id);
+    }
 }
 
 /// Event names requested by an `events.subscribe` call (empty = all).
@@ -247,9 +304,7 @@ fn event_filter(params: &Value) -> Vec<String> {
 
 impl EventHub {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            subscribers: Mutex::new(Vec::new()),
-        })
+        Arc::new(Self::default())
     }
 
     pub fn publish(self: &Arc<Self>, event: &str, params: Value) {
@@ -259,24 +314,45 @@ impl EventHub {
             "params": params,
         }))
         .expect("event serializable");
-        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|(tx, filter)| {
-            if !filter.is_empty() && !filter.iter().any(|f| f == event) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.subscribers.retain(|sub| {
+            if !sub.filter.is_empty() && !sub.filter.iter().any(|f| f == event) {
                 return true; // subscribed to other events
             }
             // A subscriber that cannot keep up is dropped instead of growing the
             // queue without bound; its connection then ends and it can resubscribe.
-            tx.try_send(line.clone()).is_ok()
+            sub.tx.try_send(line.clone()).is_ok()
         });
     }
 
-    fn subscribe(&self, filter: Vec<String>) -> mpsc::Receiver<String> {
+    fn subscribe(
+        self: &Arc<Self>,
+        filter: Vec<String>,
+    ) -> Option<(Subscription, mpsc::Receiver<String>)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.subscribers.len() >= MAX_SUBSCRIBERS {
+            return None;
+        }
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1);
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
-        self.subscribers
+        inner.subscribers.push(Subscriber { id, tx, filter });
+        Some((
+            Subscription {
+                hub: Arc::clone(self),
+                id,
+            },
+            rx,
+        ))
+    }
+
+    #[cfg(test)]
+    fn subscriber_count(&self) -> usize {
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((tx, filter));
-        rx
+            .subscribers
+            .len()
     }
 }
 
@@ -295,31 +371,117 @@ pub trait Handler: Send + Sync + 'static {
     /// (players), publish the final event and wake the accept loop. Must be
     /// idempotent.
     fn on_shutdown(&self) {}
+
+    /// Block until shutdown side effects (`on_shutdown`) have completed so the
+    /// accept loop cannot exit the process while players/hooks are stopping.
+    fn wait_for_shutdown(&self) {}
 }
 
-/// Blocking multi-threaded server. Each connection gets a thread; each request on
-/// that connection is answered in order. `events.subscribe` parks the connection
-/// as a subscriber until it disconnects.
+struct ConnectionGuard(Arc<AtomicUsize>);
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Blocking multi-threaded server. Each connection gets a bounded thread; each
+/// request on that connection is answered in order. `events.subscribe` parks the
+/// connection as a subscriber until it disconnects.
 pub struct Server {
     listener: UnixListener,
+    active: Arc<AtomicUsize>,
+    socket_path: PathBuf,
+    /// Held until after `listener` is dropped (stable lock inode; never unlinked
+    /// to avoid the flock-unlink race).
+    _lock: std::fs::File,
 }
 
 impl Server {
     pub fn bind(path: &Path) -> Result<Self, IpcError> {
-        if path.exists() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if !parent.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                }
+                #[cfg(not(unix))]
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut lock_name = path.file_name().unwrap_or_default().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = path.with_file_name(lock_name);
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            lock_opts
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let lock = lock_opts.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return Err(IpcError::Protocol(format!(
+                    "another daemon is starting or running for {}",
+                    path.display()
+                )));
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            #[cfg(unix)]
+            let is_socket = {
+                use std::os::unix::fs::FileTypeExt;
+                meta.file_type().is_socket()
+            };
+            #[cfg(not(unix))]
+            let is_socket = false;
+            if !is_socket {
+                return Err(IpcError::Protocol(format!(
+                    "refusing to replace non-socket path {}",
+                    path.display()
+                )));
+            }
             if is_live(path) {
                 return Err(IpcError::Protocol(format!(
                     "another daemon owns {}",
                     path.display()
                 )));
             }
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(IpcError::Protocol(format!(
+                        "refusing to remove socket owned by another user: {}",
+                        path.display()
+                    )));
+                }
+            }
+            std::fs::remove_file(path)?;
         }
         let listener = UnixListener::bind(path)?;
-        Ok(Self { listener })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                let _ = std::fs::remove_file(path);
+                return Err(IpcError::Io(e));
+            }
+        }
+        Ok(Self {
+            listener,
+            active: Arc::new(AtomicUsize::new(0)),
+            socket_path: path.to_path_buf(),
+            _lock: lock,
+        })
     }
 
     pub fn run<H: Handler>(self, handler: Arc<H>, hub: Arc<EventHub>) -> Result<(), IpcError> {
@@ -342,15 +504,68 @@ impl Server {
             if handler.stopping() {
                 break;
             }
+            if self.active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                drop(stream);
+                continue;
+            }
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let guard = ConnectionGuard(Arc::clone(&self.active));
             let handler = Arc::clone(&handler);
             let hub = Arc::clone(&hub);
-            std::thread::spawn(move || serve_conn(stream, &*handler, &hub));
+            std::thread::spawn(move || {
+                let _guard = guard;
+                serve_conn(stream, &*handler, &hub);
+            });
         }
+        // `daemon.quit` may have stopped the accept loop before its connection
+        // thread finished `on_shutdown`; wait for players/hooks to be reaped.
+        handler.wait_for_shutdown();
+        // Unlink the socket while the startup lock is still held so a new
+        // daemon cannot bind a replacement that we then remove.
+        let _ = std::fs::remove_file(&self.socket_path);
         Ok(())
     }
 }
 
+fn peer_closed(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR)) != 0
+}
+
+#[cfg(unix)]
+fn peer_allowed(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    rc == 0 && cred.uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn peer_allowed(_stream: &UnixStream) -> bool {
+    true
+}
+
 fn serve_conn<H: Handler>(stream: UnixStream, handler: &H, hub: &Arc<EventHub>) {
+    if !peer_allowed(&stream) {
+        return;
+    }
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
         Err(e) => {
@@ -361,6 +576,9 @@ fn serve_conn<H: Handler>(stream: UnixStream, handler: &H, hub: &Arc<EventHub>) 
     let mut writer = stream;
     if let Err(e) = reader.get_ref().set_read_timeout(Some(CONNECTION_TIMEOUT)) {
         eprintln!("wallflux: cannot set connection timeout: {e}");
+    }
+    if let Err(e) = writer.set_write_timeout(Some(CONNECTION_WRITE_TIMEOUT)) {
+        eprintln!("wallflux: cannot set write timeout: {e}");
     }
     loop {
         let mut line = String::new();
@@ -390,16 +608,35 @@ fn serve_conn<H: Handler>(stream: UnixStream, handler: &H, hub: &Arc<EventHub>) 
         if req.method == methods::EVENTS_SUBSCRIBE {
             // Register before acknowledging: a client that acts on the ack
             // must not miss an event published between ack and registration.
-            let rx = hub.subscribe(event_filter(&req.params));
+            let Some((subscription, rx)) = hub.subscribe(event_filter(&req.params)) else {
+                let resp = Response::err(
+                    req.id,
+                    Response::ENGINE_FAILED,
+                    "too many event subscribers",
+                );
+                let _ = write_line(&mut writer, &resp);
+                continue;
+            };
             let resp = Response::ok(req.id, serde_json::json!({"subscribed": true}));
             if write_line(&mut writer, &resp).is_err() {
                 break;
             }
-            for msg in rx {
-                if writeln!(writer, "{msg}").is_err() || writer.flush().is_err() {
-                    break;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(msg) => {
+                        if writeln!(writer, "{msg}").is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if peer_closed(&writer) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
+            drop(subscription);
             break;
         }
 
@@ -412,13 +649,14 @@ fn serve_conn<H: Handler>(stream: UnixStream, handler: &H, hub: &Arc<EventHub>) 
                 error: Some(err),
             },
         };
-        if write_line(&mut writer, &resp).is_err() {
+        let wrote = write_line(&mut writer, &resp).is_ok();
+        if handler.stopping() {
+            // The reply is on the wire (or the client already went away); now
+            // stop players, publish the final event and wake the accept loop.
+            handler.on_shutdown();
             break;
         }
-        if handler.stopping() {
-            // The reply is on the wire; now stop players, publish the final
-            // event and wake the accept loop. No `process::exit` from a worker.
-            handler.on_shutdown();
+        if !wrote {
             break;
         }
     }
@@ -449,6 +687,7 @@ pub fn req_str(params: &Value, key: &str) -> Result<String, RpcError> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     struct Echo;
     impl Handler for Echo {
@@ -467,6 +706,30 @@ mod tests {
 
     fn test_sock(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("wf-ipc-test-{}-{}.sock", name, std::process::id()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_refuses_symlink_and_non_socket_paths() {
+        let dir = std::env::temp_dir().join(format!("wf-ipc-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = dir.join("sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = match Server::bind(&link) {
+            Ok(_) => panic!("symlink socket path was accepted"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, IpcError::Protocol(_)), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+        let regular = dir.join("regular");
+        std::fs::write(&regular, b"data").unwrap();
+        assert!(matches!(Server::bind(&regular), Err(IpcError::Protocol(_))));
+        assert!(regular.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -544,7 +807,7 @@ mod tests {
     #[test]
     fn slow_subscriber_is_dropped() {
         let hub = EventHub::new();
-        let rx = hub.subscribe(Vec::new());
+        let (_sub, rx) = hub.subscribe(Vec::new()).expect("subscription");
         for i in 0..(EVENT_QUEUE + 3) {
             hub.publish(events::WALLPAPER_CHANGED, serde_json::json!({"i": i}));
         }
@@ -552,6 +815,64 @@ mod tests {
         assert!(rx.try_iter().count() <= EVENT_QUEUE);
         // A later publish has nobody left to talk to and must not panic.
         hub.publish(events::WALLPAPER_CHANGED, serde_json::json!({"i": 99}));
+    }
+
+    #[test]
+    fn subscriber_limit_and_drop_cleanup() {
+        let hub = EventHub::new();
+        let mut guards = Vec::new();
+        for _ in 0..MAX_SUBSCRIBERS {
+            let (sub, _rx) = hub.subscribe(Vec::new()).expect("within limit");
+            guards.push(sub);
+        }
+        assert!(hub.subscribe(Vec::new()).is_none());
+        guards.pop();
+        assert_eq!(hub.subscriber_count(), MAX_SUBSCRIBERS - 1);
+        let (_sub, _rx) = hub.subscribe(Vec::new()).expect("slot freed");
+        assert_eq!(hub.subscriber_count(), MAX_SUBSCRIBERS);
+        drop(guards);
+        // The last subscriber is still held by `_sub`; dropping it frees its slot.
+        drop(_sub);
+        assert_eq!(hub.subscriber_count(), 0);
+    }
+
+    /// A subscriber that disconnects while no event is published must be
+    /// reaped instead of retaining a connection thread and two file descriptors.
+    #[test]
+    fn disconnected_subscriber_is_reaped_without_events() {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("wf-ipc-reap-{n}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let server = Server::bind(&path).unwrap();
+        let hub = EventHub::new();
+        let hub_check = Arc::clone(&hub);
+        std::thread::spawn(move || server.run(Arc::new(Echo), hub).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        let mut raw = UnixStream::connect(&path).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        raw.write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n",
+        )
+        .unwrap();
+        let mut reader = BufReader::new(raw.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("subscribed"));
+        assert_eq!(hub_check.subscriber_count(), 1);
+        drop(reader);
+        drop(raw);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && hub_check.subscriber_count() != 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            hub_check.subscriber_count(),
+            0,
+            "disconnected subscriber leaked"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

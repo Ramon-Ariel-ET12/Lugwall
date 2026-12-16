@@ -100,9 +100,9 @@ plan; es la frontera actual.
   de la CLI es el punto en el que informa un error de transporte aunque el demonio
   siga trabajando.
 - **El apagado detiene primero el hilo de pintado.** Un `daemon.quit`/SIGTERM
-  activa una señal de parada, espera hasta 1,5 s a un pintado en curso y después
-  detiene los reproductores externos; un pintado bloqueado en un hook se omite, así
-  que no queda ningún reproductor huérfano. El socket se enlaza antes del primer
+  activa una señal de parada, cancela los hooks y ffmpeg activos, espera hasta
+  3 s a un pintado en curso y después detiene los reproductores externos; un
+  pintado bloqueado se omite, así que no queda ningún reproductor huérfano. El socket se enlaza antes del primer
   pintado, pero `wallflux daemon run` publica la disponibilidad solo después de que
   terminen la paleta y el pintado iniciales (con un límite de 10 s); una cadena más
   lenta continúa en segundo plano.

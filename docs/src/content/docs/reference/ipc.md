@@ -7,15 +7,21 @@ Only the commands that need the running daemon are served over IPC. Palette
 generation, JSON export, template rendering and configuration reads are local
 CLI work and have no RPC method.
 
-Socket path: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, mode `0600`. Without
-`XDG_RUNTIME_DIR` it falls back to `$HOME/.cache/wallflux/wallflux.sock`, then
-to `$TMPDIR/wallflux.sock`. A stale socket file is replaced only when no live
-daemon answers `ping`.
+Socket path: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, mode `0600`. Without an
+absolute `XDG_RUNTIME_DIR` it falls back to `$HOME/.cache/wallflux/wallflux.sock`,
+then to `/run/user/<uid>/wallflux/wallflux.sock` (never a world-writable `/tmp`
+path). A stale socket file is replaced only when it is owned by the current
+user and no live daemon answers `ping`; non-socket paths and symlinks are
+refused. Connections from another UID are rejected with `SO_PEERCRED`.
 
 :::note
-Access is controlled by the socket's `0600` mode; there is no separate
-authentication layer. Transport is UTF-8, **one JSON object per line**, in both
-directions. A client must frame every request on its own line.
+Access is controlled by the socket's `0600` mode and a same-UID peer check.
+Transport is UTF-8, **one JSON object per line**, in both directions, with a
+1 MiB request-line limit and a 16 MiB reply limit. The daemon caps concurrent
+connections (`64`), event subscribers (`32`), and subscriber queues (`256`
+events); writes time out, so a client that stops reading cannot pin a thread
+indefinitely, and disconnected subscribers are reaped without waiting for an
+announcement.
 :::
 
 - Request: `{"jsonrpc":"2.0","id":1,"method":"status","params":{}}`

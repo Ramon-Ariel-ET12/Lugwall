@@ -148,6 +148,14 @@ palette table that `hyprland.lua` requires.
 Hooks may use the template context too:
 `post_hook = "hyprctl keyword general:col.active_border 'rgba({{ colors.primary.hex_stripped }}ee)'"`.
 
+`{{ image }}` and `{{ wallpaper }}` are substituted as expansions of the
+environment variables `WALLFLUX_IMAGE` / `WALLFLUX_WALLPAPER`, never spliced into
+shell source, so a filename containing quotes, `$()`, backticks, semicolons,
+spaces or newlines cannot execute commands (including in a heredoc body). The
+raw paths are also available directly as `$WALLFLUX_IMAGE`/`$WALLFLUX_WALLPAPER`
+in hooks. For other untrusted values use the `shell_quote` filter, e.g.
+`{{ value | shell_quote }}`.
+
 :::note
 Hooks run only when the rendered bytes changed, so a reload hook is free on an
 unchanged wallpaper. A failing hook is reported (`hooks` component) but never
@@ -155,8 +163,11 @@ fails the render.
 :::
 
 :::caution
-Hooks time out after 10 seconds and take their whole process group with them. A
-slow hook delays the next chain, because publishing is serialised.
+Hooks time out after 10 seconds and a timed-out hook's process group is killed.
+Hook stdout is drained and discarded, stderr is capped at 64 KiB, and the daemon
+cancels active hooks on shutdown. A background process left by a hook does not
+keep the hook waiting (its pipes are closed), though it is not killed on normal
+exit. A slow hook delays the next chain, because publishing is serialised.
 :::
 
 An entry with no `output_path` is an **include-only partial**: it is compiled and

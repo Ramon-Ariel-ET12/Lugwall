@@ -239,6 +239,7 @@ pub fn install_filters(env: &mut Environment<'_>) {
     env.add_filter("darken", darken);
     env.add_filter("mix", mix);
     env.add_filter("text_on", text_on);
+    env.add_filter("shell_quote", |value: String| render::shell_quote(&value));
 }
 
 /// Render one template string against the palette context.
@@ -270,6 +271,7 @@ struct Job<'a> {
 fn run_hook(
     env: &Environment<'_>,
     ctx: &minijinja::Value,
+    hook_env: &[(&str, &str)],
     name: &str,
     when: &str,
     command: &str,
@@ -279,7 +281,7 @@ fn run_hook(
         Ok(expanded) => expanded,
         Err(e) => return Some(format!("{name} {when}_hook: {e}")),
     };
-    match hooks::run(&expanded, cwd) {
+    match hooks::run_env(&expanded, cwd, hook_env) {
         Ok(()) => None,
         Err(detail) => Some(format!("{name} {when}_hook: {detail}: {expanded}")),
     }
@@ -303,6 +305,11 @@ pub fn apply_in(
     cwd: Option<&Path>,
 ) -> Applied {
     let ctx = context_value(palette);
+    let origin_label = palette.origin.label();
+    let hook_env = [
+        ("WALLFLUX_IMAGE", origin_label.as_str()),
+        ("WALLFLUX_WALLPAPER", origin_label.as_str()),
+    ];
     let mut env = render::environment();
     let mut jobs: Vec<Job<'_>> = Vec::new();
     for entry in ordered(entries) {
@@ -362,7 +369,7 @@ pub fn apply_in(
         }
         // `pre_hook` runs before the file is replaced; `post_hook` after.
         if let Some(command) = &job.entry.pre_hook {
-            if let Some(failure) = run_hook(&env, &ctx, name, "pre", command, cwd) {
+            if let Some(failure) = run_hook(&env, &ctx, &hook_env, name, "pre", command, cwd) {
                 hook_failures.push(failure);
             }
         }
@@ -377,7 +384,7 @@ pub fn apply_in(
             }
         }
         if let Some(command) = &job.entry.post_hook {
-            if let Some(failure) = run_hook(&env, &ctx, name, "post", command, cwd) {
+            if let Some(failure) = run_hook(&env, &ctx, &hook_env, name, "post", command, cwd) {
                 hook_failures.push(failure);
             }
         }
@@ -663,6 +670,68 @@ mod tests {
         assert!(hooks.detail.contains("post_hook"), "{}", hooks.detail);
         assert!(dir.join("out/x.css").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_context_values_cannot_inject_shell_commands() {
+        let dir = temp_dir("hookquote");
+        let evil = format!("{}/wall'$(touch pwned);\"`id`\\n.jpg", dir.display());
+        let mut p = palette();
+        p.origin = crate::palette::Origin::Image(PathBuf::from(&evil));
+        for (tag, command) in [
+            ("plain", "printf '%s' {{ image }} > captured".to_string()),
+            (
+                "double",
+                "printf '%s' \"{{ image }}\" > captured".to_string(),
+            ),
+            ("single", "printf '%s' '{{ image }}' > captured".to_string()),
+            (
+                "heredoc",
+                "cat <<EOF > captured\n{{ image }}\nEOF".to_string(),
+            ),
+        ] {
+            let out = dir.join(format!("out-{tag}.txt"));
+            let _ = std::fs::remove_file(&out);
+            let _ = std::fs::remove_file(dir.join("captured"));
+            let input = dir.join(format!("in-{tag}.txt"));
+            std::fs::write(&input, "x").unwrap();
+            let entry = TemplateEntry {
+                name: format!("h-{tag}"),
+                input: Some(input),
+                output: Some(out),
+                post_hook: Some(command),
+                ..Default::default()
+            };
+            let applied = apply_in(
+                &[entry],
+                &Catalog::new(dir.clone(), Vec::new()),
+                &p,
+                Some(&dir),
+            );
+            assert!(applied.all_ok(), "{:?}", applied.components);
+            assert!(
+                !dir.join("pwned").exists(),
+                "hook interpolation executed a command for {tag}"
+            );
+            let captured = std::fs::read_to_string(dir.join("captured")).unwrap_or_default();
+            if tag == "heredoc" {
+                assert!(
+                    captured.contains(&evil),
+                    "{tag} hook lost the path: {captured}"
+                );
+            } else {
+                assert_eq!(captured, evil, "{tag} hook received a rewritten path");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_quote_filter_quotes_posix_words() {
+        let mut p = palette();
+        p.origin = crate::palette::Origin::Image(PathBuf::from("/tmp/a b'c$d"));
+        let out = render_string(&p, "{{ image | shell_quote }}").unwrap();
+        assert_eq!(out, "'/tmp/a b'\\''c$d'");
     }
 
     /// An empty template list is a no-op, not a failure.

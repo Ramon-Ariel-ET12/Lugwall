@@ -56,7 +56,10 @@ fn main() {
     let new_dec = make(2);
     let old = runtime.renderer.cover_fit(&old_dec, w, h).expect("frame 1");
     let new = runtime.renderer.cover_fit(&new_dec, w, h).expect("frame 2");
-    runtime.backend.present_frame(&monitor, &old, w, h);
+    runtime
+        .backend
+        .present_frame(&monitor, &old, w, h)
+        .expect("present first frame");
     std::thread::sleep(std::time::Duration::from_millis(200));
     for effect in [
         Effect::Slide,
@@ -83,13 +86,19 @@ fn main() {
         let mut out = runtime.renderer.create_target(w, h).expect("target");
         for step in 1..=6 {
             tr.render(&mut out, step as f64 / 6.0).expect("render");
-            runtime.backend.present_frame(&monitor, &out, w, h);
+            runtime
+                .backend
+                .present_frame(&monitor, &out, w, h)
+                .expect("present transition frame");
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         let _ = &mut out;
         println!("presented {effect:?}");
     }
-    runtime.backend.present_frame(&monitor, &new, w, h);
+    runtime
+        .backend
+        .present_frame(&monitor, &new, w, h)
+        .expect("present final frame");
     std::thread::sleep(std::time::Duration::from_millis(100));
     println!("live GPU smoke complete");
 }

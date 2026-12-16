@@ -16,9 +16,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -68,10 +68,15 @@ pub struct Daemon {
     pipeline: Pipeline,
     hub: Arc<EventHub>,
     start_ms: u64,
-    seq: AtomicU64,
+    seq: Arc<AtomicU64>,
     /// A shutdown was requested (quit RPC or a termination signal). The accept
     /// loop and connection threads observe this and leave cleanly.
     stopping: AtomicBool,
+    /// Guards the shutdown latch/condition variable below.
+    shutdown_lock: Mutex<()>,
+    shutdown_cv: Condvar,
+    /// Ensures the shutdown side effects run exactly once.
+    shutdown_started: AtomicBool,
     /// The shutdown side effects (players, final event, accept wake-up) ran.
     shutdown_done: AtomicBool,
 }
@@ -86,11 +91,15 @@ impl Daemon {
         // 1 would make events go backwards for a client that orders by `seq`.
         let state = AppliedState::load(&state_path).map_err(|e| e.to_string())?;
         let hub = EventHub::new();
+        let seq = Arc::new(AtomicU64::new(
+            state.last_pipeline.seq.saturating_add(1).max(1),
+        ));
         let pipeline = Pipeline::new(
             &config,
             state_path.clone(),
             Arc::clone(&hub),
             state.variant_override.clone(),
+            Arc::clone(&seq),
         )?;
         Ok(Arc::new(Self {
             config_path,
@@ -99,8 +108,11 @@ impl Daemon {
             pipeline,
             hub,
             start_ms: now_ms(),
-            seq: AtomicU64::new(state.last_pipeline.seq.saturating_add(1).max(1)),
+            seq,
             stopping: AtomicBool::new(false),
+            shutdown_lock: Mutex::new(()),
+            shutdown_cv: Condvar::new(),
+            shutdown_started: AtomicBool::new(false),
             shutdown_done: AtomicBool::new(false),
         }))
     }
@@ -121,20 +133,33 @@ impl Daemon {
             message: e.to_string(),
             data: None,
         })?;
-        self.pipeline.reconfigure(&config);
+        let old = self.pipeline.config();
+        if old.wallpapers_dir() != config.wallpapers_dir() {
+            return Err(RpcError {
+                code: Response::ENGINE_FAILED,
+                message: "changing [wallpaper] dir requires a daemon restart".into(),
+                data: None,
+            });
+        }
+        let published = self.pipeline.reload_config(&config).map_err(|e| RpcError {
+            code: Response::ENGINE_FAILED,
+            message: format!("reload failed: {e}"),
+            data: None,
+        })?;
         self.pipeline.apply_current();
-        // A template edit in the reloaded config must take effect now, not on
-        // the next wallpaper change (the repaint above is queued and may find
-        // nothing to do when the active mapping is already painted).
-        match self.pipeline.republish() {
-            Some(applied) if !applied.all_ok() => {
-                eprintln!(
-                    "wallflux: reload rendered with failures: {}",
-                    applied.failure_summary()
+        if let Some(applied) = &published {
+            if !applied.all_ok() {
+                let detail = applied.failure_summary();
+                self.hub.publish(
+                    crate::ipc::events::PIPELINE_FAILED,
+                    json!({"stage": "theme", "detail": detail}),
                 );
+                return Err(RpcError {
+                    code: Response::ENGINE_FAILED,
+                    message: format!("reload rendered with failures: {detail}"),
+                    data: None,
+                });
             }
-            Some(_) => {}
-            None => {}
         }
         self.pipeline.note_backend_change();
         self.hub.publish(
@@ -162,7 +187,7 @@ impl Daemon {
     /// Stop external work, publish the final state and wake the accept loop.
     /// Idempotent; safe to call from a connection thread or the signal thread.
     fn perform_shutdown(&self) {
-        if self.shutdown_done.swap(true, Ordering::SeqCst) {
+        if self.shutdown_started.swap(true, Ordering::SeqCst) {
             return;
         }
         self.hub.publish(
@@ -176,6 +201,10 @@ impl Daemon {
         if let Some(path) = wallflux_wallpaper::locks::lock(&self.socket_path).clone() {
             let _ = std::os::unix::net::UnixStream::connect(path);
         }
+        let guard = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.shutdown_done.store(true, Ordering::SeqCst);
+        self.shutdown_cv.notify_all();
+        drop(guard);
     }
 
     fn next_seq(&self) -> u64 {
@@ -190,6 +219,24 @@ impl Handler for Daemon {
 
     fn on_shutdown(&self) {
         self.perform_shutdown();
+    }
+
+    fn wait_for_shutdown(&self) {
+        if !self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut guard = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.shutdown_done.load(Ordering::SeqCst) {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, _) = self
+                .shutdown_cv
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
     }
 
     fn handle(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
@@ -352,7 +399,15 @@ impl Daemon {
                     json!({"monitor": report.monitor, "workspace": report.workspace,
                            "path": report.path, "seq": seq}),
                 );
-                if !report.palette_ran {
+                if report.failed_stage == "color" {
+                    // Wallpaper succeeded but palette extraction failed: report
+                    // the failed stage instead of silently dropping it.
+                    self.hub.publish(
+                        crate::ipc::events::PIPELINE_FAILED,
+                        json!({"stage": "color", "seq": seq,
+                               "detail": report.failed_detail}),
+                    );
+                } else if !report.palette_ran {
                     // Nothing was generated, so nothing may be announced (a bogus
                     // `palette.changed` made bars re-read a palette that had not
                     // been written).
@@ -901,9 +956,6 @@ fn serve(
 
     let hub = Arc::clone(&daemon.hub);
     let result = server.run(daemon, hub).map_err(|e| format!("ipc: {e}"));
-    // The accept loop returns after a shutdown request; remove the socket here,
-    // not from a worker thread that could exit before the reply was flushed.
-    let _ = std::fs::remove_file(&socket_path);
     result
 }
 

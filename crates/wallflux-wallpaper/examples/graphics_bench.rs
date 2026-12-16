@@ -1240,7 +1240,7 @@ mod bench {
             tr.render(&mut out, (s + 1) as f64 / config.samples as f64)
                 .unwrap();
             let start = Instant::now();
-            runtime.backend.present_frame(monitor, &out, w, h);
+            let _ = runtime.backend.present_frame(monitor, &out, w, h);
             present_times.push(start.elapsed().as_secs_f64() * 1000.0);
         }
         present_times.sort_by(|a, b| a.partial_cmp(b).unwrap());

@@ -148,6 +148,14 @@ de paleta que `hyprland.lua` requiere.
 Los hooks también pueden usar el contexto de la plantilla:
 `post_hook = "hyprctl keyword general:col.active_border 'rgba({{ colors.primary.hex_stripped }}ee)'"`.
 
+`{{ image }}` y `{{ wallpaper }}` se sustituyen como expansiones de las
+variables de entorno `WALLFLUX_IMAGE` / `WALLFLUX_WALLPAPER`, nunca insertadas en
+el código de shell, así que un nombre con comillas, `$()`, acentos graves, puntos
+y coma, espacios o saltos de línea no puede ejecutar comandos (tampoco dentro de
+un heredoc). Las rutas también están disponibles como
+`$WALLFLUX_IMAGE`/`$WALLFLUX_WALLPAPER` en los hooks. Para otros valores no
+confiables usa el filtro `shell_quote`, por ejemplo `{{ value | shell_quote }}`.
+
 :::note
 Los hooks se ejecutan solo cuando cambian los bytes renderizados, así que un hook
 de recarga no cuesta nada si el fondo no cambia. Un hook que falla se informa
@@ -155,9 +163,12 @@ de recarga no cuesta nada si el fondo no cambia. Un hook que falla se informa
 :::
 
 :::caution
-Los hooks agotan su tiempo a los 10 segundos y se llevan todo su grupo de procesos
-con ellos. Un hook lento retrasa la siguiente cadena, porque la publicación está
-serializada.
+Los hooks agotan su tiempo a los 10 segundos y al agotarse se mata su grupo de
+procesos. La salida estándar se drena y descarta, los errores se limitan a
+64 KiB y el demonio cancela los hooks activos al apagarse. Un proceso en segundo
+plano que deje un hook no mantiene esperando al hook (se cierran sus pipes),
+aunque no se mata al salir normalmente. Un hook lento retrasa la siguiente
+cadena, porque la publicación está serializada.
 :::
 
 Una entrada sin `output_path` es una **parcial solo para inclusión**: se compila y

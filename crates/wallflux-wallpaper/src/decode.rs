@@ -3,6 +3,7 @@
 //! Original implementation built on the `image` crate. Decoded pixels are RGBA
 //! bytes (`Decoded`); the compositor backend converts to its native format.
 
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -43,13 +44,68 @@ pub struct Decoded {
 
 /// Max decoded pixels (prevents accidental multi-hundred-megapixel decodes).
 pub const MAX_PIXELS: u64 = 64_000_000;
+/// Max encoded image bytes read into memory.
+pub const MAX_ENCODED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Checked frame byte count for any backend. Rejects zero and absurd sizes.
+pub(crate) fn checked_frame_bytes(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid frame size {width}x{height}"));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "frame dimensions overflow".to_string())?;
+    if pixels > MAX_PIXELS {
+        return Err(format!(
+            "frame {width}x{height} exceeds the {MAX_PIXELS}-pixel limit"
+        ));
+    }
+    usize::try_from(
+        pixels
+            .checked_mul(4)
+            .ok_or_else(|| "frame bytes overflow".to_string())?,
+    )
+    .map_err(|_| "frame bytes do not fit in memory".to_string())
+}
 
 /// Decode a still image file into RGBA.
 pub fn load(path: &str) -> Result<Arc<Decoded>, DecodeError> {
-    let bytes = std::fs::read(path).map_err(|source| DecodeError::Read {
+    let file = std::fs::File::open(path).map_err(|source| DecodeError::Read {
         path: path.to_string(),
         source,
     })?;
+    let meta = file.metadata().map_err(|source| DecodeError::Read {
+        path: path.to_string(),
+        source,
+    })?;
+    if meta.len() > MAX_ENCODED_BYTES {
+        return Err(DecodeError::Read {
+            path: path.to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "encoded image is {} bytes (limit {MAX_ENCODED_BYTES})",
+                    meta.len()
+                ),
+            ),
+        });
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_ENCODED_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| DecodeError::Read {
+            path: path.to_string(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_ENCODED_BYTES {
+        return Err(DecodeError::Read {
+            path: path.to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("encoded image exceeds {MAX_ENCODED_BYTES} bytes"),
+            ),
+        });
+    }
     decode_bytes(&bytes, path)
 }
 
@@ -58,6 +114,11 @@ fn decode_bytes(bytes: &[u8], path: &str) -> Result<Arc<Decoded>, DecodeError> {
         path: path.to_string(),
         detail: e.to_string(),
     };
+    if bytes.len() as u64 > MAX_ENCODED_BYTES {
+        return Err(fail(&format!(
+            "encoded image exceeds {MAX_ENCODED_BYTES} bytes"
+        )));
+    }
     let reader = || {
         image::ImageReader::new(std::io::Cursor::new(bytes))
             .with_guessed_format()
@@ -67,11 +128,28 @@ fn decode_bytes(bytes: &[u8], path: &str) -> Result<Arc<Decoded>, DecodeError> {
     // `load_from_memory` only rejected an image once its full RGBA buffer
     // (potentially gigabytes) had already been allocated.
     let (width, height) = reader()?.into_dimensions().map_err(|e| fail(&e))?;
-    check_pixels(width as u64 * height as u64, path)?;
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| DecodeError::Decode {
+            path: path.to_string(),
+            detail: "image dimensions overflow".into(),
+        })?;
+    check_pixels(pixels, path)?;
+    checked_frame_bytes(width, height).map_err(|detail| DecodeError::Decode {
+        path: path.to_string(),
+        detail,
+    })?;
     let img = reader()?.decode().map_err(|e| fail(&e))?;
     let rgba = img.to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
     let mut bytes = rgba.into_raw();
+    let expected = checked_frame_bytes(width, height).map_err(|detail| DecodeError::Decode {
+        path: path.to_string(),
+        detail,
+    })?;
+    if bytes.len() != expected {
+        return Err(fail(&"decoded buffer size does not match dimensions"));
+    }
     to_backend_order(&mut bytes);
     Ok(Arc::new(Decoded {
         width,
@@ -120,8 +198,23 @@ fn cover_fit_with(
     dst_h: u32,
     filter: image::imageops::FilterType,
 ) -> Vec<u8> {
-    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
-        return vec![0; (dst_w as usize) * (dst_h as usize) * 4];
+    if dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    let Ok(out_bytes) = checked_frame_bytes(dst_w, dst_h) else {
+        return Vec::new();
+    };
+    if src.width == 0 || src.height == 0 {
+        return vec![0; out_bytes];
+    }
+    let Some(src_bytes) = checked_frame_bytes(src.width, src.height).ok() else {
+        return Vec::new();
+    };
+    if src.width != dst_w || src.height != dst_h {
+        // Validate the decoded buffer before `RgbaImage::from_raw` can panic.
+        if src.rgba.len() != src_bytes {
+            return Vec::new();
+        }
     }
     // Native resolution (the common case for a 1080p wallpaper on a 1080p
     // output): copy the pixels. Resampling an identity transform through
@@ -130,8 +223,11 @@ fn cover_fit_with(
     if src.width == dst_w && src.height == dst_h {
         return src.rgba.clone();
     }
-    let img: image::RgbaImage = image::RgbaImage::from_raw(src.width, src.height, src.rgba.clone())
-        .expect("decoded buffer matches dimensions");
+    let img: image::RgbaImage =
+        match image::RgbaImage::from_raw(src.width, src.height, src.rgba.clone()) {
+            Some(img) => img,
+            None => return Vec::new(),
+        };
     // Crop the source to the target aspect ratio first, then resize that view
     // straight to the target: one resize instead of resize-then-crop (which
     // produced a full intermediate image and a second full-frame copy).

@@ -5,6 +5,7 @@
 //! engines ([`wallflux_wallpaper`] and [`wallflux_colors`]) depend on this crate;
 //! it depends on neither of them.
 
+pub mod cancel;
 pub mod config;
 pub mod media;
 pub mod paths;

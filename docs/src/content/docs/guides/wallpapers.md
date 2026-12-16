@@ -134,7 +134,8 @@ GPU backend; a CPU-only build still renders every effect.
 
 The backend is selected at daemon startup. `wallflux reload` updates wallpaper,
 palette and template settings but keeps the running renderer; restart the daemon
-after changing `graphics.backend`.
+after changing `graphics.backend` or `[wallpaper] dir` (the assignments
+directory is fixed when the engine opens).
 
 ### What runs on the GPU
 

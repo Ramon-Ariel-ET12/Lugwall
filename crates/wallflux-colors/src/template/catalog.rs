@@ -130,21 +130,29 @@ impl Catalog {
             }
             tried.push(input.display().to_string());
         }
-        if let Some(path) = Self::find_in(&self.user, &entry.name) {
-            return Ok(Resolved {
-                path,
-                origin: Origin::User,
-            });
-        }
-        tried.push(format!("{}/{}", self.user.display(), entry.name));
-        for dir in &self.system {
-            if let Some(path) = Self::find_in(dir, &entry.name) {
+        // A path-like entry name must never be used for catalog lookup: that
+        // allowed `../` or an absolute path to read an arbitrary template.
+        let safe_name = !entry.name.is_empty()
+            && entry.name != "."
+            && entry.name != ".."
+            && !entry.name.contains(['/', '\\', '\0']);
+        if safe_name {
+            if let Some(path) = Self::find_in(&self.user, &entry.name) {
                 return Ok(Resolved {
                     path,
-                    origin: Origin::System,
+                    origin: Origin::User,
                 });
             }
-            tried.push(format!("{}/{}", dir.display(), entry.name));
+            tried.push(format!("{}/{}", self.user.display(), entry.name));
+            for dir in &self.system {
+                if let Some(path) = Self::find_in(dir, &entry.name) {
+                    return Ok(Resolved {
+                        path,
+                        origin: Origin::System,
+                    });
+                }
+                tried.push(format!("{}/{}", dir.display(), entry.name));
+            }
         }
         Err(TemplateError::NotFound {
             name: entry.name.clone(),
@@ -334,6 +342,21 @@ mod tests {
         let resolved = catalog.resolve(&e).unwrap();
         assert_eq!(resolved.origin, Origin::System);
         assert_eq!(resolved.path, system.join("gtk3.css"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_like_names_never_fall_back_outside_the_template_dir() {
+        let root = temp_dir("traversal");
+        let user = root.join("user");
+        let system = root.join("system");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&system).unwrap();
+        std::fs::write(root.join("secret"), "secret").unwrap();
+        let catalog = Catalog::new(user, vec![system]);
+        let mut e = entry("../secret");
+        e.input = Some(root.join("missing-input"));
+        assert!(catalog.resolve(&e).is_err(), "traversal name resolved");
         let _ = std::fs::remove_dir_all(&root);
     }
 

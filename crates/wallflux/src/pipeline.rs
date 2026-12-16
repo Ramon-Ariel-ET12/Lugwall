@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -55,6 +55,7 @@ pub struct ChainReport {
 }
 
 /// Work for the paint thread.
+#[derive(Clone)]
 enum Job {
     /// Apply a wallpaper and run the palette/template chain. With
     /// `wallpaper_only`, the color stages are skipped: seeding assigns many
@@ -88,9 +89,12 @@ enum Job {
     Stop,
 }
 
+const JOB_QUEUE_CAP: usize = 64;
+const DRAIN_BATCH_MAX: usize = 64;
+
 pub struct Pipeline {
     inner: Arc<Inner>,
-    queue: mpsc::Sender<Job>,
+    queue: mpsc::SyncSender<Job>,
 }
 
 struct Inner {
@@ -121,6 +125,8 @@ struct Inner {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Shutdown was requested: the worker must not start another paint.
     stopping: AtomicBool,
+    /// Shared event/state sequence counter (owned by the daemon).
+    seq: Arc<AtomicU64>,
 }
 
 /// One queued preview: the newest per monitor wins.
@@ -136,6 +142,7 @@ impl Pipeline {
         state_path: PathBuf,
         hub: Arc<EventHub>,
         variant_override: Option<String>,
+        seq: Arc<AtomicU64>,
     ) -> Result<Self, String> {
         app::wallpapers_dir(config).map_err(|e| e.to_string())?;
         let poster_dir = wallflux_core::paths::cache_dir().join("posters");
@@ -176,9 +183,10 @@ impl Pipeline {
             )),
             worker: Mutex::new(None),
             stopping: AtomicBool::new(false),
+            seq,
         });
 
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::sync_channel::<Job>(JOB_QUEUE_CAP);
         let worker = Arc::clone(&inner);
         let handle = std::thread::spawn(move || worker_loop(worker, rx));
         *wallflux_wallpaper::locks::lock(&inner.worker) = Some(handle);
@@ -222,21 +230,31 @@ impl Pipeline {
     /// going away; waiters get a channel error).
     pub fn stop_players(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
+        wallflux_core::cancel::request_stop();
+        self.inner.engine.request_stop();
+        // Kill any configured hook still running so the paint worker can leave
+        // promptly instead of holding shutdown behind a 10 s timeout.
+        wallflux_colors::template::hooks::kill_active();
         let handle = wallflux_wallpaper::locks::lock(&self.inner.worker).take();
-        let _ = self.queue.send(Job::Stop);
-        // Give a paint that is already running the chance to finish, but never
-        // block shutdown behind a hook (which can take its 10 s timeout). A
+        let _ = self.queue.try_send(Job::Stop);
+        // Give a paint that is already running the chance to finish (up to one
+        // maximum transition length plus margin), then stop every player. A
         // paint that starts after the flag is set is skipped, so the final
         // sweep below cannot miss a player.
-        if let Some(handle) = &handle {
-            let deadline = Instant::now() + Duration::from_millis(1500);
+        if let Some(handle) = handle {
+            let deadline = Instant::now() + Duration::from_millis(3000);
             while !handle.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            wallflux_colors::template::hooks::kill_active();
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
         self.inner.engine.stop_all_players();
-        // The worker exits on its own; its final sweep reaps anything it
-        // managed to start in the window above.
+        // A worker that could not be joined within the deadline is stopped by
+        // the cooperative cancellation checks in hooks/ffmpeg/paint and its
+        // final sweep still runs before the process exits.
     }
 
     /// Publish a wallpaper-engine transition when compositor availability
@@ -415,10 +433,32 @@ impl Pipeline {
         let last = self
             .last_palette()
             .ok_or_else(|| "no palette yet; set a wallpaper first".to_string())?;
-        let mode = forced.unwrap_or_else(|| app::variant_mode(&config));
-        let palette = app::generate(&config, last.origin.source(), mode, Some(true))
-            .map_err(|e| e.to_string())?;
+        let palette = if let Some(mode) = forced {
+            // Switching between the already-computed dark/light schemes does
+            // not need to re-read the source image.
+            let mut p = last.clone();
+            p.active_mode = match mode {
+                RequestedMode::Light => wallflux_colors::Mode::Light,
+                _ => wallflux_colors::Mode::Dark,
+            };
+            p.from_cache = true;
+            p
+        } else {
+            app::generate(
+                &config,
+                last.origin.source(),
+                app::variant_mode(&config),
+                Some(true),
+            )
+            .map_err(|e| e.to_string())?
+        };
         let published = app::publish(&config, &palette);
+        if !published.all_ok() {
+            return Err(format!(
+                "cannot publish the new variant: {}",
+                published.failure_summary()
+            ));
+        }
         let resolved = palette.active_mode.as_str().to_string();
         if let Err(e) = AppliedState::update(&self.inner.state_path, |state| {
             state.variant_override = forced.map(|_| variant.to_string());
@@ -429,7 +469,7 @@ impl Pipeline {
         *wallflux_wallpaper::locks::lock(&self.inner.variant_override) =
             forced.map(|_| variant.to_string());
         *wallflux_wallpaper::locks::lock(&self.inner.last_palette) = Some(palette);
-        Ok(published.all_ok())
+        Ok(true)
     }
 
     /// The live configuration (a snapshot for the caller).
@@ -445,6 +485,40 @@ impl Pipeline {
         let palette = self.last_palette()?;
         let config = self.inner.config_snapshot();
         Some(app::render(&config, &palette))
+    }
+
+    /// Apply a reloaded configuration, regenerating the palette when palette
+    /// or variant settings changed, then republish JSON and templates.
+    pub fn reload_config(&self, config: &Config) -> Result<Option<app::Published>, String> {
+        let old = self.inner.config_snapshot();
+        self.reconfigure(config);
+        let _publish = wallflux_wallpaper::locks::lock(&self.inner.publish_lock);
+        let Some(last) = self.last_palette() else {
+            return Ok(None);
+        };
+        let palette_changed = old.palette.scheme != config.palette.scheme
+            || old.palette.contrast != config.palette.contrast
+            || old.theme.variant_mode != config.theme.variant_mode;
+        let palette = if palette_changed {
+            match app::generate(
+                config,
+                last.origin.source(),
+                self.inner.requested_mode(config),
+                Some(true),
+            ) {
+                Ok(palette) => palette,
+                Err(e) => {
+                    drop(_publish);
+                    self.reconfigure(&old);
+                    return Err(e.to_string());
+                }
+            }
+        } else {
+            last
+        };
+        let published = app::publish(config, &palette);
+        *wallflux_wallpaper::locks::lock(&self.inner.last_palette) = Some(palette);
+        Ok(Some(published))
     }
 
     pub fn palette_cache_stats(&self) -> (usize, u64) {
@@ -580,10 +654,26 @@ fn clear_dir(dir: &Path) -> usize {
 // ---------------------------------------------------------------------------
 
 /// What a batch of queued jobs asks for.
-struct Drain {
-    /// Newest `Set` (every other one is answered with its result).
-    set_job: Option<Job>,
+struct SetPlan {
+    job: Job,
+    /// Older requests for the same target, answered with the same report.
     superseded: Vec<mpsc::Sender<ChainReport>>,
+}
+
+enum PlanOp {
+    Set(SetPlan),
+    Preview(PreviewJob),
+    Repaint { switches: Vec<Switch>, force: bool },
+}
+
+#[allow(dead_code)]
+struct Drain {
+    /// Newest `Set` for compatibility with the coalescing tests.
+    set_job: Option<Job>,
+    superseded: Vec<()>,
+    /// Ordered operations; preserves arrival order between Sets, previews
+    /// and repaints while still coalescing repeated targets.
+    ops: Vec<PlanOp>,
     /// At least one repaint was queued.
     want_current: bool,
     /// Paint even when the engine believes the monitor already shows the
@@ -595,12 +685,13 @@ struct Drain {
     switches: Vec<Switch>,
     /// A monitor was added or removed: re-discover instead of trusting caches.
     monitors_changed: bool,
-    /// Newest preview per monitor.
+    /// Newest preview per monitor (summary; execution uses `ops`).
     previews: Vec<PreviewJob>,
     /// Startup waiters signalled after the batch's palette priming and paint.
     startup_done: Vec<mpsc::Sender<()>>,
 }
 
+#[allow(dead_code)]
 impl Drain {
     /// True when the batch cannot be attributed from the events alone: a
     /// hotplug, or any switch that does not name both monitor and workspace.
@@ -624,10 +715,20 @@ impl Drain {
 /// Split out of the worker loop so the rule that matters is testable: a `Set`
 /// is a promise to paint and answer, so it is never dropped in favour of a
 /// repaint.
+fn target(job: &Job) -> Option<(String, String)> {
+    match job {
+        Job::Set {
+            monitor, workspace, ..
+        } => Some((monitor.clone(), workspace.clone())),
+        _ => None,
+    }
+}
+
 fn drain(queued: Vec<Job>) -> Drain {
     let mut out = Drain {
         set_job: None,
         superseded: Vec::new(),
+        ops: Vec::new(),
         want_current: false,
         force_current: false,
         switches: Vec::new(),
@@ -638,22 +739,49 @@ fn drain(queued: Vec<Job>) -> Drain {
     for job in queued {
         match job {
             Job::Set { .. } => {
-                if let Some(Job::Set { reply, .. }) = out.set_job.replace(job) {
-                    out.superseded.push(reply);
+                let key = target(&job).expect("set job has a target");
+                let mut superseded = Vec::new();
+                if let Some(pos) = out.ops.iter().position(
+                    |op| matches!(op, PlanOp::Set(plan) if target(&plan.job) == Some(key.clone())),
+                ) {
+                    if let PlanOp::Set(plan) = out.ops.remove(pos) {
+                        superseded = plan.superseded;
+                        if let Job::Set { reply, .. } = plan.job {
+                            superseded.push(reply);
+                        }
+                        out.superseded.push(());
+                    }
                 }
+                out.set_job = Some(job.clone());
+                out.ops.push(PlanOp::Set(SetPlan { job, superseded }));
             }
             Job::ApplyCurrent { switch } => {
                 out.want_current = true;
                 out.monitors_changed |= switch.monitors_changed;
-                out.switches.push(switch);
+                out.switches.push(switch.clone());
+                if let Some(PlanOp::Repaint { switches, .. }) = out.ops.last_mut() {
+                    switches.push(switch);
+                } else {
+                    out.ops.push(PlanOp::Repaint {
+                        switches: vec![switch],
+                        force: false,
+                    });
+                }
             }
             Job::StartupPaint { done } => {
-                // A default switch forces discovery (it names no monitor), and
-                // `force_current` makes the repaint unconditional.
                 out.want_current = true;
                 out.force_current = true;
                 out.switches.push(Switch::default());
                 out.startup_done.push(done);
+                if let Some(PlanOp::Repaint { switches, force }) = out.ops.last_mut() {
+                    switches.push(Switch::default());
+                    *force = true;
+                } else {
+                    out.ops.push(PlanOp::Repaint {
+                        switches: vec![Switch::default()],
+                        force: true,
+                    });
+                }
             }
             Job::Stop => {}
             Job::Preview {
@@ -661,19 +789,151 @@ fn drain(queued: Vec<Job>) -> Drain {
                 path,
                 reply,
             } => {
+                if let Some(pos) = out
+                    .ops
+                    .iter()
+                    .position(|op| matches!(op, PlanOp::Preview(p) if p.monitor == monitor))
+                {
+                    if let PlanOp::Preview(old) = out.ops.remove(pos) {
+                        let _ = old
+                            .reply
+                            .send(Err("preview superseded by a newer request".into()));
+                    }
+                }
                 if let Some(pos) = out.previews.iter().position(|p| p.monitor == monitor) {
-                    let old = out.previews.remove(pos);
-                    let _ = old.reply.send(Ok(()));
+                    out.previews.remove(pos);
                 }
                 out.previews.push(PreviewJob {
+                    monitor: monitor.clone(),
+                    path: path.clone(),
+                    reply: reply.clone(),
+                });
+                out.ops.push(PlanOp::Preview(PreviewJob {
                     monitor,
                     path,
                     reply,
-                });
+                }));
             }
         }
     }
+    // A Set in the same batch already paints the target; never let a forced
+    // startup repaint override it with an older mapping.
+    let has_set = out.ops.iter().any(|op| matches!(op, PlanOp::Set(_)));
+    if has_set {
+        for op in &mut out.ops {
+            if let PlanOp::Repaint { force, .. } = op {
+                *force = false;
+            }
+        }
+        out.force_current = false;
+    }
     out
+}
+
+fn switches_need_discovery(switches: &[Switch], monitors_changed: bool) -> bool {
+    monitors_changed
+        || switches
+            .iter()
+            .any(|s| s.monitor.is_none() && (s.workspace.is_some() || !s.workspace_list_changed))
+}
+
+fn run_preview(inner: &Inner, monitor: &str, path: Option<String>) -> Result<(), String> {
+    if inner.stopping.load(Ordering::SeqCst) {
+        return Err("daemon is stopping".to_string());
+    }
+    match path {
+        Some(path) => {
+            debug_log(&format!("preview: {monitor} -> {path}"));
+            inner
+                .engine
+                .present(monitor, None, &path)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        None => {
+            let stored = inner
+                .engine
+                .get(monitor, "1")
+                .or_else(|| inner.engine.workspaces_for(monitor).into_values().next());
+            match stored {
+                Some(path) => {
+                    debug_log(&format!("preview-clear: {monitor} -> {path}"));
+                    inner
+                        .engine
+                        .present(monitor, None, &path)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+fn apply_repaint_plan(
+    inner: &Inner,
+    active: &mut Vec<(String, i32)>,
+    switches: &[Switch],
+    force: bool,
+) -> bool {
+    if inner.stopping.load(Ordering::SeqCst) {
+        return false;
+    }
+    let monitors_changed = switches.iter().any(|s| s.monitors_changed);
+    let needs_discovery = switches_need_discovery(switches, monitors_changed);
+    let soft_discovery = switches.iter().any(|s| s.workspace_list_changed);
+    if needs_discovery || (soft_discovery && active.len() > 1) {
+        match wallflux_wallpaper::monitor::discover() {
+            Ok(mons) => {
+                *active = mons.into_iter().map(|m| (m.name, m.workspace)).collect();
+                if monitors_changed {
+                    let present: Vec<String> = active.iter().map(|(m, _)| m.clone()).collect();
+                    inner.engine.retain_monitors(&present);
+                    inner.engine.refresh_sizes();
+                }
+                inner
+                    .set_known_monitors(&active.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>());
+                let painted = inner
+                    .engine
+                    .repaint_active(active, force.then_some(Effect::Cut));
+                sync_colors_to_active(inner, &painted);
+            }
+            Err(e) => {
+                debug_log(&format!(
+                    "discovery failed ({e}); keeping the previous active mapping"
+                ));
+            }
+        }
+    } else {
+        let mut named: Vec<(String, i32)> = Vec::new();
+        for switch in switches {
+            let (Some(monitor), Some(workspace)) = (&switch.monitor, switch.workspace) else {
+                continue;
+            };
+            named.retain(|(m, _)| m != monitor);
+            named.push((monitor.clone(), workspace));
+        }
+        let mut painted: Vec<(String, i32)> = Vec::new();
+        let stopping = inner.stopping.load(Ordering::SeqCst);
+        for (monitor, workspace) in &named {
+            if stopping {
+                break;
+            }
+            if let Some(entry) = active.iter_mut().find(|(m, _)| m == monitor) {
+                entry.1 = *workspace;
+            } else {
+                active.push((monitor.clone(), *workspace));
+            }
+            painted.extend(inner.engine.repaint_active(
+                &[(monitor.clone(), *workspace)],
+                force.then_some(Effect::Cut),
+            ));
+        }
+        sync_colors_to_active(inner, &painted);
+    }
+    inner.note_backend_change();
+    debug_log(&format!("switch -> {active:?}"));
+    true
 }
 
 fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
@@ -714,173 +974,68 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
         };
 
         let mut queued = vec![first];
-        while let Ok(job) = rx.try_recv() {
-            queued.push(job);
+        while queued.len() < DRAIN_BATCH_MAX {
+            match rx.try_recv() {
+                Ok(job) => queued.push(job),
+                Err(_) => break,
+            }
         }
-        let plan = drain(queued);
-        let needs_discovery = plan.needs_discovery();
-        let soft_discovery = plan.has_workspace_list_change();
-        let Drain {
-            set_job,
-            superseded,
-            want_current,
-            force_current,
-            switches,
-            monitors_changed,
-            previews,
-            startup_done,
-        } = plan;
-        let ran_set = set_job.is_some();
-
+        let mut plan = drain(queued);
+        let has_set = plan.ops.iter().any(|op| matches!(op, PlanOp::Set(_)));
         // Priming belongs to the startup batch so the wait for readiness covers
         // palette generation too. A `set` in the same batch already runs the
         // full chain, so priming first would only be overwritten.
-        if !startup_done.is_empty() && !ran_set {
+        if !plan.startup_done.is_empty() && !has_set {
             inner.prime_palette();
         }
-
-        if let Some(Job::Set {
-            monitor,
-            workspace,
-            path,
-            ..
-        }) = &set_job
-        {
-            debug_log(&format!("set: {monitor} ws {workspace} -> {path}"));
-        }
-        if let Some(job) = set_job {
-            let report = run_chain(&inner, &job);
-            if let Job::Set { reply, .. } = &job {
-                let _ = reply.send(report.clone());
+        let mut ran_set = false;
+        let mut ran_repaint = false;
+        for op in std::mem::take(&mut plan.ops) {
+            match op {
+                PlanOp::Set(SetPlan { job, superseded }) => {
+                    if let Job::Set {
+                        monitor,
+                        workspace,
+                        path,
+                        ..
+                    } = &job
+                    {
+                        debug_log(&format!("set: {monitor} ws {workspace} -> {path}"));
+                    }
+                    let report = run_chain(&inner, &job);
+                    if let Job::Set { reply, .. } = &job {
+                        let _ = reply.send(report.clone());
+                    }
+                    for w in superseded {
+                        let _ = w.send(report.clone());
+                    }
+                    ran_set = true;
+                }
+                PlanOp::Preview(PreviewJob {
+                    monitor,
+                    path,
+                    reply,
+                }) => {
+                    let result = run_preview(&inner, &monitor, path);
+                    let _ = reply.send(result);
+                }
+                PlanOp::Repaint { switches, force } => {
+                    if apply_repaint_plan(&inner, &mut active, &switches, force) {
+                        ran_repaint = true;
+                    }
+                }
             }
-            for w in superseded {
-                let _ = w.send(report.clone());
-            }
         }
-
-        for PreviewJob {
-            monitor,
-            path,
-            reply,
-        } in previews
-        {
-            let result = if inner.stopping.load(Ordering::SeqCst) {
-                Err("daemon is stopping".to_string())
-            } else {
-                match path {
-                    Some(path) => {
-                        debug_log(&format!("preview: {monitor} -> {path}"));
-                        inner
-                            .engine
-                            .present(&monitor, None, &path)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    }
-                    // Preview clear: re-present the stored assignment (workspace "1"
-                    // preferred), or leave the screen alone when there is none.
-                    None => {
-                        let stored = inner
-                            .engine
-                            .get(&monitor, "1")
-                            .or_else(|| inner.engine.workspaces_for(&monitor).into_values().next());
-                        match stored {
-                            Some(path) => {
-                                debug_log(&format!("preview-clear: {monitor} -> {path}"));
-                                inner
-                                    .engine
-                                    .present(&monitor, None, &path)
-                                    .map(|_| ())
-                                    .map_err(|e| e.to_string())
-                            }
-                            None => Ok(()),
-                        }
-                    }
-                }
-            };
-            let _ = reply.send(result);
-        }
-
-        if want_current {
-            // Only events that *name* their monitor can be attributed without
-            // asking the compositor. A bare `workspace>>N` is emitted for every
-            // monitor, and using the last focused monitor for it repainted the
-            // wrong output (live-confirmed with two outputs). A hotplug changes
-            // the monitor set, so it always re-discovers; a workspace
-            // create/destroy only matters when there is another output whose
-            // active workspace can change without its own event.
-            if needs_discovery || (soft_discovery && active.len() > 1) {
-                let discovered_now = wallflux_wallpaper::monitor::discover();
-                match discovered_now {
-                    Ok(mons) => {
-                        active = mons.into_iter().map(|m| (m.name, m.workspace)).collect();
-                        if monitors_changed {
-                            // Drop sizes/caches for outputs that are gone, then
-                            // re-read the sizes of the ones that remain.
-                            let present: Vec<String> =
-                                active.iter().map(|(m, _)| m.clone()).collect();
-                            inner.engine.retain_monitors(&present);
-                            inner.engine.refresh_sizes();
-                        }
-                        inner.set_known_monitors(
-                            &active.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>(),
-                        );
-                        let painted = inner
-                            .engine
-                            .repaint_active(&active, force_current.then_some(Effect::Cut));
-                        sync_colors_to_active(&inner, &painted);
-                    }
-                    Err(e) => {
-                        // A transient `hyprctl` failure must not replace the
-                        // active mapping with an empty list (that would forget
-                        // every monitor's state on the next hotplug event).
-                        debug_log(&format!(
-                            "discovery failed ({e}); keeping the previous active mapping"
-                        ));
-                    }
-                }
-            } else {
-                // Several outputs can change in one batch; apply every named
-                // switch, newest per monitor last.
-                let mut named: Vec<(String, i32)> = Vec::new();
-                for switch in &switches {
-                    let (Some(monitor), Some(workspace)) = (&switch.monitor, switch.workspace)
-                    else {
-                        continue;
-                    };
-                    named.retain(|(m, _)| m != monitor);
-                    named.push((monitor.clone(), workspace));
-                }
-                let mut painted: Vec<(String, i32)> = Vec::new();
-                let force = force_current && !ran_set;
-                let stopping = inner.stopping.load(Ordering::SeqCst);
-                for (monitor, workspace) in &named {
-                    if stopping {
-                        break;
-                    }
-                    if let Some(entry) = active.iter_mut().find(|(m, _)| m == monitor) {
-                        entry.1 = *workspace;
-                    } else {
-                        active.push((monitor.clone(), *workspace));
-                    }
-                    painted.extend(inner.engine.repaint_active(
-                        &[(monitor.clone(), *workspace)],
-                        force.then_some(Effect::Cut),
-                    ));
-                }
-                sync_colors_to_active(&inner, &painted);
-            }
-            inner.note_backend_change();
-            debug_log(&format!("switch -> {active:?}"));
+        if ran_repaint {
             reasserts_left = 2;
             next_due = Some(Instant::now() + settle / 2);
         } else if ran_set {
             reasserts_left = 0;
             next_due = None;
         }
-
         // The startup paint (and its palette priming) is on screen; a client
         // waiting for readiness can now start without repainting over it.
-        for done in startup_done {
+        for done in plan.startup_done {
             let _ = done.send(());
         }
     }
@@ -1071,6 +1226,13 @@ fn run_chain(inner: &Inner, job: &Job) -> ChainReport {
         failed("skipped"),
     );
 
+    if inner.stopping.load(Ordering::SeqCst) {
+        return ChainReport {
+            failed_stage: "color".into(),
+            failed_detail: "daemon is stopping".into(),
+            ..base
+        };
+    }
     if *wallpaper_only {
         // Neither color stage ran, so neither may be reported as applied:
         // clients use `palette` to decide whether to reload colors.
@@ -1101,6 +1263,13 @@ fn colors_then_templates(
     seq: Option<u64>,
     wallpaper_stage: StageOutcome,
 ) -> ChainReport {
+    if inner.stopping.load(Ordering::SeqCst) {
+        return ChainReport {
+            failed_stage: "color".into(),
+            failed_detail: "daemon is stopping".into(),
+            ..base
+        };
+    }
     let config = inner.config_snapshot();
     // See `Inner::publish_lock`: one palette is published at a time.
     let _publish = wallflux_wallpaper::locks::lock(&inner.publish_lock);
@@ -1208,13 +1377,53 @@ fn sync_colors_to_active(inner: &Inner, changed: &[(String, i32)]) {
             elapsed_ms: 0,
         };
         let t0 = Instant::now();
-        let report = colors_then_templates(inner, base, &input, None, wallpaper_stage);
+        let seq = inner.seq.fetch_add(1, Ordering::SeqCst);
+        let report = colors_then_templates(inner, base, &input, Some(seq), wallpaper_stage);
         debug_log(&format!(
             "ws {ws} palette+templates in {} ms (palette ok: {}, theme ok: {})",
             t0.elapsed().as_millis(),
             report.palette_ok,
             report.theme_ok
         ));
+        inner.hub.publish(
+            crate::ipc::events::WALLPAPER_CHANGED,
+            serde_json::json!({"monitor": report.monitor, "workspace": report.workspace,
+                               "path": report.path, "seq": seq}),
+        );
+        if report.failed_stage == "color" {
+            inner.hub.publish(
+                crate::ipc::events::PIPELINE_FAILED,
+                serde_json::json!({"stage": "color", "seq": seq,
+                                   "detail": report.failed_detail}),
+            );
+        } else if report.palette_ran {
+            if !report.palette_ok {
+                inner.hub.publish(
+                    crate::ipc::events::PIPELINE_FAILED,
+                    serde_json::json!({"stage": report.failed_stage, "seq": seq,
+                                       "detail": report.failed_detail}),
+                );
+            } else {
+                inner.hub.publish(
+                    crate::ipc::events::PALETTE_CHANGED,
+                    serde_json::json!({"mode": report.palette_mode,
+                                       "from_cache": report.palette_cached,
+                                       "seq": seq}),
+                );
+                inner.hub.publish(
+                    crate::ipc::events::THEME_CHANGED,
+                    serde_json::json!({"variant": report.variant,
+                                       "partial": !report.theme_ok, "seq": seq}),
+                );
+                if !report.theme_ok {
+                    inner.hub.publish(
+                        crate::ipc::events::PIPELINE_FAILED,
+                        serde_json::json!({"stage": "theme", "seq": seq,
+                                           "detail": report.failed_detail}),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1245,6 +1454,9 @@ fn persist_pipeline(
         // one alone keeps `last_pipeline.seq` monotonic for clients that order
         // by it.
         if let Some(seq) = seq {
+            // Client requests can be queued concurrently with a switch chain;
+            // never let persisted state move backwards in sequence order.
+            let seq = state.last_pipeline.seq.max(seq);
             state.last_pipeline = PipelineSummary {
                 wallpaper,
                 palette,
@@ -1275,15 +1487,102 @@ mod tests {
     }
 
     fn set_job(path: &str) -> Job {
+        set_job_target("DP-1", "2", path)
+    }
+
+    fn set_job_target(monitor: &str, workspace: &str, path: &str) -> Job {
         let (tx, _rx) = mpsc::channel();
         Job::Set {
-            monitor: "DP-1".into(),
-            workspace: "2".into(),
+            monitor: monitor.into(),
+            workspace: workspace.into(),
             path: path.into(),
             seq: 1,
             wallpaper_only: false,
             reply: tx,
         }
+    }
+
+    #[test]
+    fn sets_for_different_targets_are_not_coalesced() {
+        let plan = drain(vec![
+            set_job_target("DP-1", "1", "/a.png"),
+            set_job_target("DP-2", "2", "/b.png"),
+        ]);
+        let sets: Vec<_> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PlanOp::Set(plan) => match &plan.job {
+                    Job::Set {
+                        monitor, workspace, ..
+                    } => Some((monitor.clone(), workspace.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 2, "different targets must all run");
+        assert_eq!(sets[0], ("DP-1".into(), "1".into()));
+        assert_eq!(sets[1], ("DP-2".into(), "2".into()));
+        assert!(plan.superseded.is_empty());
+    }
+
+    #[test]
+    fn preview_and_set_keep_arrival_order() {
+        let (p_tx, p_rx) = mpsc::channel();
+        let plan = drain(vec![
+            Job::Preview {
+                monitor: "DP-1".into(),
+                path: Some("/preview.png".into()),
+                reply: p_tx,
+            },
+            set_job("/assigned.png"),
+        ]);
+        assert!(matches!(plan.ops.first(), Some(PlanOp::Preview(_))));
+        assert!(matches!(plan.ops.get(1), Some(PlanOp::Set(_))));
+        assert!(p_rx.try_recv().is_err(), "winner is answered by the worker");
+
+        let (p_tx, p_rx) = mpsc::channel();
+        let plan = drain(vec![
+            set_job("/assigned.png"),
+            Job::Preview {
+                monitor: "DP-1".into(),
+                path: Some("/preview.png".into()),
+                reply: p_tx,
+            },
+        ]);
+        assert!(matches!(plan.ops.first(), Some(PlanOp::Set(_))));
+        assert!(matches!(plan.ops.get(1), Some(PlanOp::Preview(_))));
+        assert!(p_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn superseded_preview_is_answered_with_an_error() {
+        let (old_tx, old_rx) = mpsc::channel();
+        let (new_tx, _new_rx) = mpsc::channel();
+        let plan = drain(vec![
+            Job::Preview {
+                monitor: "DP-1".into(),
+                path: Some("/old.png".into()),
+                reply: old_tx,
+            },
+            Job::Preview {
+                monitor: "DP-1".into(),
+                path: Some("/new.png".into()),
+                reply: new_tx,
+            },
+        ]);
+        assert_eq!(plan.previews.len(), 1);
+        assert!(old_rx.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_set_disables_a_startup_repaint_in_the_same_batch() {
+        let (done, _finished) = mpsc::channel();
+        let plan = drain(vec![Job::StartupPaint { done }, set_job("/new.png")]);
+        assert!(!plan.force_current);
+        assert!(plan.startup_done.len() == 1);
+        assert!(plan.ops.iter().any(|op| matches!(op, PlanOp::Set(_))));
     }
 
     /// A `Set` queued with a workspace repaint must still run and still answer:

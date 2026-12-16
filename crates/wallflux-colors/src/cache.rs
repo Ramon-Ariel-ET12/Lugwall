@@ -123,9 +123,9 @@ impl PaletteCache {
         let text =
             serde_json::to_string_pretty(&file).map_err(|e| ColorError::Cache(e.to_string()))?;
         let path = self.path_for(key);
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp, text).map_err(|e| ColorError::Cache(e.to_string()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| ColorError::Cache(e.to_string()))?;
+        crate::template::fs::write_if_changed(&path, text.as_bytes(), false)
+            .map_err(|e| ColorError::Cache(e.to_string()))?;
+        crate::template::fs::cleanup_temp_files(&self.dir);
         self.prune(&path);
         Ok(())
     }

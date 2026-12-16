@@ -24,6 +24,10 @@ use crate::error::GpuError;
 use crate::{Direction, Effect, TransitionSpec, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR};
 
 const MAX_DIMENSION: u32 = 32_768;
+const MAX_TEXTURE_PIXELS: u64 = 64_000_000;
+const MAX_GPU_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_GPU_ALLOCATION_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_STAGING_BYTES: u64 = 256 * 1024 * 1024;
 const UNIFORM_BYTES: usize = 128;
 const WAIT_TIMEOUT_NS: u64 = 5_000_000_000;
 
@@ -46,13 +50,6 @@ const FS_BLUR_UP: &CStr = c"fs_blur_up";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn vk_err(context: &str, e: vk::Result) -> GpuError {
-    match e {
-        vk::Result::ERROR_DEVICE_LOST => GpuError::DeviceLost,
-        other => GpuError::Operation(format!("{context}: {other:?}")),
-    }
 }
 
 /// Public, stable description of the selected GPU.
@@ -112,6 +109,8 @@ pub(crate) struct Inner {
     external_memory_fd: Option<external_memory_fd::Device>,
     info: GpuInfo,
     lost: AtomicBool,
+    max_image_dimension: u32,
+    allocated_bytes: std::sync::atomic::AtomicU64,
     /// False while `Gpu::init` is still building `State`; Drop must not touch
     /// placeholder null handles in that case.
     initialized: bool,
@@ -128,6 +127,8 @@ pub(crate) struct TextureInner {
     pub(crate) format: TextureFormat,
     /// Current Vulkan image layout (raw `vk::ImageLayout` value).
     layout: AtomicI32,
+    /// Size of the bound VkDeviceMemory, released on drop.
+    allocation_bytes: u64,
 }
 
 impl Inner {
@@ -144,6 +145,55 @@ impl Inner {
 
     fn mark_lost(&self) {
         self.lost.store(true, Ordering::SeqCst);
+    }
+
+    fn vk_error(&self, context: &str, e: vk::Result) -> GpuError {
+        if e == vk::Result::ERROR_DEVICE_LOST {
+            self.mark_lost();
+            GpuError::DeviceLost
+        } else {
+            GpuError::Operation(format!("{context}: {e:?}"))
+        }
+    }
+
+    fn try_reserve(&self, bytes: u64) -> bool {
+        if bytes > MAX_GPU_ALLOCATION_BYTES {
+            return false;
+        }
+        let mut current = self.allocated_bytes.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > MAX_GPU_MEMORY_BYTES {
+                return false;
+            }
+            match self.allocated_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        let mut current = self.allocated_bytes.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.allocated_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
@@ -183,15 +233,16 @@ impl Drop for Inner {
 
 impl Drop for TextureInner {
     fn drop(&mut self) {
+        // Check lost only after taking the device lock: a concurrent submit may
+        // mark the device lost and release the lock while its timed-out command
+        // still references this image.
+        let _state = lock(&self.gpu.state);
         if self.gpu.lost.load(Ordering::SeqCst) {
             // A lost device may still reference the image; leaking the handle
             // until `Inner::drop` destroys the device is safer than a destroy
             // call on a hung/lost device.
             return;
         }
-        // Every operation waits for its fence while holding the device lock, so
-        // no GPU work references these objects once the lock is held.
-        let _state = lock(&self.gpu.state);
         // SAFETY: all handles were created on `self.gpu.device` and are not in
         // flight or concentrated by any other Texture clone (last strong ref).
         unsafe {
@@ -200,6 +251,7 @@ impl Drop for TextureInner {
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
         }
+        self.gpu.release(self.allocation_bytes);
     }
 }
 
@@ -318,9 +370,13 @@ impl Gpu {
         let instance = entry
             .create_instance(&create_info, None)
             .map_err(|e| GpuError::Init(format!("create_instance: {e}")))?;
-        let devices = instance
-            .enumerate_physical_devices()
-            .map_err(|e| GpuError::Init(format!("enumerate_physical_devices: {e}")))?;
+        let devices = match instance.enumerate_physical_devices() {
+            Ok(devices) => devices,
+            Err(e) => {
+                instance.destroy_instance(None);
+                return Err(GpuError::Init(format!("enumerate_physical_devices: {e}")));
+            }
+        };
 
         let mut last_reason = String::from("no Vulkan physical devices");
         let mut chosen = None;
@@ -359,6 +415,11 @@ impl Gpu {
 
         let memory_properties =
             instance.get_physical_device_memory_properties(probe.physical_device);
+        let max_image_dimension = instance
+            .get_physical_device_properties(probe.physical_device)
+            .limits
+            .max_image_dimension2_d
+            .min(MAX_DIMENSION);
         let external_fd = probe
             .external_memory_fd_enabled
             .then(|| external_memory_fd::Device::new(&instance, &device));
@@ -385,6 +446,8 @@ impl Gpu {
             external_memory_fd: external_fd,
             info,
             lost: AtomicBool::new(false),
+            max_image_dimension,
+            allocated_bytes: std::sync::atomic::AtomicU64::new(0),
             initialized: false,
             // Placeholder replaced below; State holds device objects that are
             // created right after the device.
@@ -437,7 +500,8 @@ impl Gpu {
             .get_physical_device_format_properties(physical_device, vk::Format::B8G8R8A8_UNORM);
         let need = vk::FormatFeatureFlags::COLOR_ATTACHMENT
             | vk::FormatFeatureFlags::SAMPLED_IMAGE
-            | vk::FormatFeatureFlags::TRANSFER_SRC;
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::TRANSFER_DST;
         if !props8.optimal_tiling_features.contains(need) {
             return Err(format!("{name} lacks B8G8R8A8_UNORM render/sample support"));
         }
@@ -732,7 +796,7 @@ impl Gpu {
                 .dependencies(&dependencies);
             let pass = device
                 .create_render_pass(&info, None)
-                .map_err(|e| vk_err("create_render_pass", e))?;
+                .map_err(|e| inner.vk_error("create_render_pass", e))?;
             state.render_passes.insert(format, pass);
             Ok(pass)
         }
@@ -796,7 +860,7 @@ impl Gpu {
                 .subpass(0);
             let pipelines = device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-                .map_err(|(_, e)| vk_err("create_graphics_pipelines", e))?;
+                .map_err(|(_, e)| inner.vk_error("create_graphics_pipelines", e))?;
             let pipeline = pipelines[0];
             state.pipelines.insert((format, entry), pipeline);
             Ok(pipeline)
@@ -892,15 +956,19 @@ impl Gpu {
     ) -> Result<(), GpuError> {
         self.inner.check_lost()?;
         let device = &self.inner.device;
+        let vk = |context: &str, e: vk::Result| self.inner.vk_error(context, e);
         unsafe {
-            device
+            if let Err(e) = device
                 .reset_command_buffer(state.command_buffer, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| vk_err("reset_command_buffer", e))?;
+            {
+                cleanup(device);
+                return Err(vk("reset_command_buffer", e));
+            }
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             if let Err(e) = device.begin_command_buffer(state.command_buffer, &begin) {
                 cleanup(device);
-                return Err(vk_err("begin_command_buffer", e));
+                return Err(vk("begin_command_buffer", e));
             }
             let result = record(device, state.command_buffer);
             if let Err(e) = result {
@@ -910,35 +978,32 @@ impl Gpu {
             }
             if let Err(e) = device.end_command_buffer(state.command_buffer) {
                 cleanup(device);
-                return Err(vk_err("end_command_buffer", e));
+                return Err(vk("end_command_buffer", e));
             }
             if let Err(e) = device.reset_fences(&[state.fence]) {
                 cleanup(device);
-                return Err(vk_err("reset_fences", e));
+                return Err(vk("reset_fences", e));
             }
             let cmd = [state.command_buffer];
             let submit = vk::SubmitInfo::default().command_buffers(&cmd);
             if let Err(e) = device.queue_submit(self.inner.queue, &[submit], state.fence) {
-                cleanup(device);
-                return Err(vk_err("queue_submit", e));
+                // Submission state is uncertain on error: never free objects
+                // that the driver may still reference. Mark lost and let the
+                // device teardown reclaim them.
+                self.inner.mark_lost();
+                return Err(self.inner.vk_error("queue_submit", e));
             }
             match device.wait_for_fences(&[state.fence], true, WAIT_TIMEOUT_NS) {
                 Ok(()) => Ok(()),
-                Err(vk::Result::ERROR_DEVICE_LOST) => {
-                    self.inner.mark_lost();
-                    // Do not free resources that may still be referenced by a
-                    // lost device; they are reclaimed when the device drops.
-                    Err(GpuError::DeviceLost)
-                }
-                Err(vk::Result::TIMEOUT) => {
-                    // A hung GPU cannot be safely reused; treat it as lost so
-                    // the engine falls back to CPU instead of stalling.
-                    self.inner.mark_lost();
-                    Err(GpuError::DeviceLost)
-                }
                 Err(e) => {
-                    cleanup(device);
-                    Err(vk_err("wait_for_fences", e))
+                    // A lost or hung GPU may still be executing the command
+                    // buffer; do not destroy referenced resources.
+                    self.inner.mark_lost();
+                    if matches!(e, vk::Result::TIMEOUT | vk::Result::ERROR_DEVICE_LOST) {
+                        Err(GpuError::DeviceLost)
+                    } else {
+                        Err(self.inner.vk_error("wait_for_fences", e))
+                    }
                 }
             }
         }
@@ -949,8 +1014,11 @@ impl Gpu {
         record: impl FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), GpuError>,
         cleanup: impl FnOnce(&ash::Device),
     ) -> Result<(), GpuError> {
-        self.inner.check_lost()?;
         let mut state = lock(&self.inner.state);
+        if let Err(e) = self.inner.check_lost() {
+            cleanup(&self.inner.device);
+            return Err(e);
+        }
         self.submit_locked(&mut state, record, cleanup)
     }
 
@@ -970,9 +1038,22 @@ impl Gpu {
         external_modifier: Option<u64>,
     ) -> Result<Texture, GpuError> {
         self.inner.check_lost()?;
-        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        if width == 0
+            || height == 0
+            || width > self.inner.max_image_dimension
+            || height > self.inner.max_image_dimension
+        {
             return Err(GpuError::InvalidInput(format!(
-                "texture size {width}x{height} is out of range"
+                "texture size {width}x{height} is out of range (max {} per side)",
+                self.inner.max_image_dimension
+            )));
+        }
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| GpuError::InvalidInput("texture dimensions overflow".into()))?;
+        if pixels > MAX_TEXTURE_PIXELS {
+            return Err(GpuError::InvalidInput(format!(
+                "texture {width}x{height} exceeds the {MAX_TEXTURE_PIXELS}-pixel limit"
             )));
         }
         let device = self.inner.device();
@@ -1005,8 +1086,17 @@ impl Gpu {
         }
         let image = device
             .create_image(&info, None)
-            .map_err(|e| vk_err("create_image", e))?;
+            .map_err(|e| self.inner.vk_error("create_image", e))?;
         let requirements = device.get_image_memory_requirements(image);
+        if requirements.size > MAX_GPU_ALLOCATION_BYTES
+            || !self.inner.try_reserve(requirements.size)
+        {
+            device.destroy_image(image, None);
+            return Err(GpuError::Operation(format!(
+                "GPU memory budget exceeded for {width}x{height} image ({} bytes)",
+                requirements.size
+            )));
+        }
 
         let memory = if external_dmabuf {
             let dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
@@ -1047,6 +1137,7 @@ impl Gpu {
                 Some(memory) => memory,
                 None => {
                     device.destroy_image(image, None);
+                    self.inner.release(requirements.size);
                     return Err(GpuError::Operation(
                         "allocate exportable DMA-BUF memory failed".into(),
                     ));
@@ -1064,6 +1155,7 @@ impl Gpu {
                 wanted,
             ) else {
                 device.destroy_image(image, None);
+                self.inner.release(requirements.size);
                 return Err(GpuError::Operation(
                     "no memory type for image allocation".into(),
                 ));
@@ -1073,13 +1165,15 @@ impl Gpu {
                 .memory_type_index(memory_type);
             device.allocate_memory(&alloc, None).map_err(|e| {
                 device.destroy_image(image, None);
-                vk_err("allocate image memory", e)
+                self.inner.release(requirements.size);
+                self.inner.vk_error("allocate image memory", e)
             })?
         };
         if let Err(e) = device.bind_image_memory(image, memory, 0) {
             device.destroy_image(image, None);
             device.free_memory(memory, None);
-            return Err(vk_err("bind image memory", e));
+            self.inner.release(requirements.size);
+            return Err(self.inner.vk_error("bind image memory", e));
         }
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
@@ -1091,7 +1185,8 @@ impl Gpu {
             Err(e) => {
                 device.destroy_image(image, None);
                 device.free_memory(memory, None);
-                return Err(vk_err("create_image_view", e));
+                self.inner.release(requirements.size);
+                return Err(self.inner.vk_error("create_image_view", e));
             }
         };
         Ok(Texture {
@@ -1104,6 +1199,7 @@ impl Gpu {
                 height,
                 format,
                 layout: AtomicI32::new(vk::ImageLayout::UNDEFINED.as_raw()),
+                allocation_bytes: requirements.size,
             }),
         })
     }
@@ -1116,14 +1212,28 @@ impl Gpu {
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), GpuError> {
+        if size == 0 || size > MAX_STAGING_BYTES {
+            return Err(GpuError::InvalidInput(format!(
+                "staging size {size} is out of range"
+            )));
+        }
+        if !self.inner.try_reserve(size) {
+            return Err(GpuError::Operation(format!(
+                "GPU memory budget exceeded for {size}-byte staging buffer"
+            )));
+        }
         let device = self.inner.device();
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = device
-            .create_buffer(&info, None)
-            .map_err(|e| vk_err("create staging buffer", e))?;
+        let buffer = match device.create_buffer(&info, None) {
+            Ok(buffer) => buffer,
+            Err(e) => {
+                self.inner.release(size);
+                return Err(self.inner.vk_error("create staging buffer", e));
+            }
+        };
         let requirements = device.get_buffer_memory_requirements(buffer);
         let Some(memory_type) = find_memory_type(
             &self.inner.memory_properties,
@@ -1131,6 +1241,7 @@ impl Gpu {
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         ) else {
             device.destroy_buffer(buffer, None);
+            self.inner.release(size);
             return Err(GpuError::Operation(
                 "no host-visible coherent memory for staging".into(),
             ));
@@ -1142,20 +1253,23 @@ impl Gpu {
             Ok(memory) => memory,
             Err(e) => {
                 device.destroy_buffer(buffer, None);
-                return Err(vk_err("allocate staging memory", e));
+                self.inner.release(size);
+                return Err(self.inner.vk_error("allocate staging memory", e));
             }
         };
         if let Err(e) = device.bind_buffer_memory(buffer, memory, 0) {
             device.destroy_buffer(buffer, None);
             device.free_memory(memory, None);
-            return Err(vk_err("bind staging memory", e));
+            self.inner.release(size);
+            return Err(self.inner.vk_error("bind staging memory", e));
         }
         let ptr = match device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
             Ok(ptr) => ptr as *mut u8,
             Err(e) => {
                 device.destroy_buffer(buffer, None);
                 device.free_memory(memory, None);
-                return Err(vk_err("map staging memory", e));
+                self.inner.release(size);
+                return Err(self.inner.vk_error("map staging memory", e));
             }
         };
         Ok((buffer, memory, ptr))
@@ -1183,6 +1297,11 @@ impl Gpu {
             return Err(GpuError::InvalidInput(format!(
                 "upload expects {expected} bytes for {width}x{height}, got {}",
                 bgra.len()
+            )));
+        }
+        if expected as u64 > MAX_STAGING_BYTES {
+            return Err(GpuError::InvalidInput(format!(
+                "upload of {expected} bytes exceeds the staging limit"
             )));
         }
         unsafe {
@@ -1246,11 +1365,13 @@ impl Gpu {
                 |device| {
                     device.destroy_buffer(buffer, None);
                     device.free_memory(memory, None);
+                    self.inner.release(bgra.len() as u64);
                 },
             );
             result?;
             device.destroy_buffer(buffer, None);
             device.free_memory(memory, None);
+            self.inner.release(bgra.len() as u64);
             texture
                 .inner
                 .set_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -1261,15 +1382,35 @@ impl Gpu {
     /// Create a zeroed sampleable texture (used for the first transition's
     /// blank previous frame).
     pub fn blank(&self, width: u32, height: u32) -> Result<Texture, GpuError> {
-        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        if width == 0
+            || height == 0
+            || width > self.inner.max_image_dimension
+            || height > self.inner.max_image_dimension
+        {
             return Err(GpuError::InvalidInput(format!(
-                "texture size {width}x{height} is out of range"
+                "texture size {width}x{height} is out of range (max {} per side)",
+                self.inner.max_image_dimension
             )));
         }
-        let bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
             .ok_or_else(|| GpuError::InvalidInput("texture dimensions overflow".into()))?;
+        if pixels > MAX_TEXTURE_PIXELS {
+            return Err(GpuError::InvalidInput(format!(
+                "texture {width}x{height} exceeds the {MAX_TEXTURE_PIXELS}-pixel limit"
+            )));
+        }
+        let bytes = usize::try_from(
+            pixels
+                .checked_mul(4)
+                .ok_or_else(|| GpuError::InvalidInput("texture bytes overflow".into()))?,
+        )
+        .map_err(|_| GpuError::InvalidInput("texture bytes do not fit in memory".into()))?;
+        if bytes as u64 > MAX_STAGING_BYTES {
+            return Err(GpuError::InvalidInput(format!(
+                "blank texture of {bytes} bytes exceeds the staging limit"
+            )));
+        }
         self.upload(width, height, &vec![0u8; bytes])
     }
 
@@ -1357,10 +1498,12 @@ impl Gpu {
                 .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let raw_fd = external
                 .get_memory_fd(&get_info)
-                .map_err(|e| vk_err("get_memory_fd", e))?;
+                .map_err(|e| self.inner.vk_error("get_memory_fd", e))?;
             let fd = <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd);
+            // DRM-modifier images must be queried by memory-plane aspect
+            // (VUID-vkGetImageSubresourceLayout-tiling-09433), not COLOR.
             let subresource = vk::ImageSubresource {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
+                aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
                 mip_level: 0,
                 array_layer: 0,
             };
@@ -1368,9 +1511,12 @@ impl Gpu {
                 .inner
                 .device()
                 .get_image_subresource_layout(texture.inner.image, subresource);
-            if layout.offset > u32::MAX as u64 || layout.row_pitch > u32::MAX as u64 {
+            if layout.offset > u32::MAX as u64
+                || layout.row_pitch > u32::MAX as u64
+                || layout.row_pitch == 0
+            {
                 return Err(GpuError::Operation(
-                    "DMA-BUF layout exceeds 32-bit stride/offset".into(),
+                    "DMA-BUF layout has invalid stride/offset".into(),
                 ));
             }
             Ok(DmaBufTexture {
@@ -1415,7 +1561,17 @@ impl Gpu {
         self.inner.check_lost()?;
         let width = texture.width;
         let height = texture.height;
-        let bytes = width as u64 * height as u64 * 4;
+        let bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| GpuError::InvalidInput("readback dimensions overflow".into()))?;
+        if bytes > MAX_STAGING_BYTES {
+            return Err(GpuError::InvalidInput(format!(
+                "readback of {bytes} bytes exceeds the staging limit"
+            )));
+        }
+        let bytes_usize = usize::try_from(bytes)
+            .map_err(|_| GpuError::InvalidInput("readback size does not fit in memory".into()))?;
         // SAFETY: staging memory is host-visible/coherent, unmapped before
         // submission (so error cleanup never frees mapped memory) and mapped
         // again only after the fence has completed the copy.
@@ -1425,6 +1581,12 @@ impl Gpu {
             let device = self.inner.device();
             device.unmap_memory(memory);
             let mut state = lock(&self.inner.state);
+            if let Err(e) = self.inner.check_lost() {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+                self.inner.release(bytes);
+                return Err(e);
+            }
             let old_layout = texture.layout();
             let result = self.submit_locked(
                 &mut state,
@@ -1472,6 +1634,7 @@ impl Gpu {
                 |device| {
                     device.destroy_buffer(buffer, None);
                     device.free_memory(memory, None);
+                    self.inner.release(bytes);
                 },
             );
             if result.is_ok() {
@@ -1484,14 +1647,16 @@ impl Gpu {
                 Err(e) => {
                     device.destroy_buffer(buffer, None);
                     device.free_memory(memory, None);
-                    return Err(vk_err("map readback memory", e));
+                    self.inner.release(bytes);
+                    return Err(self.inner.vk_error("map readback memory", e));
                 }
             };
-            let mut out = vec![0u8; bytes as usize];
-            ptr::copy_nonoverlapping(mapped as *const u8, out.as_mut_ptr(), bytes as usize);
+            let mut out = vec![0u8; bytes_usize];
+            ptr::copy_nonoverlapping(mapped as *const u8, out.as_mut_ptr(), bytes_usize);
             device.unmap_memory(memory);
             device.destroy_buffer(buffer, None);
             device.free_memory(memory, None);
+            self.inner.release(bytes);
             Ok(out)
         }
     }
@@ -1524,11 +1689,13 @@ impl Gpu {
                 unique_sources.push(source);
             }
         }
+        let mut state = lock(&self.inner.state);
+        self.inner.check_lost()?;
+        // Layouts are protected by the device lock; snapshot only while holding it.
         let source_layouts: Vec<vk::ImageLayout> = unique_sources
             .iter()
             .map(|source| source.inner.layout())
             .collect();
-        let mut state = lock(&self.inner.state);
         let device = &self.inner.device;
         unsafe {
             let pipeline =
@@ -1592,7 +1759,7 @@ impl Gpu {
                 .layers(1);
             let framebuffer = device
                 .create_framebuffer(&framebuffer_info, None)
-                .map_err(|e| vk_err("create_framebuffer", e))?;
+                .map_err(|e| self.inner.vk_error("create_framebuffer", e))?;
             let old_layout = target.inner.layout();
             let target_image = target.inner.image;
             let width = target.inner.width;
@@ -1787,11 +1954,21 @@ impl Gpu {
     /// crop rectangle and filters as the CPU renderer (Triangle downscale,
     /// Lanczos3 upscale).
     pub fn scale_cover(&self, src: &Texture, dst_w: u32, dst_h: u32) -> Result<Texture, GpuError> {
+        self.check_device(src)?;
+        if dst_w == 0 || dst_h == 0 {
+            return self.blank(dst_w, dst_h);
+        }
+        if dst_w > self.inner.max_image_dimension || dst_h > self.inner.max_image_dimension {
+            return Err(GpuError::InvalidInput(format!(
+                "target size {dst_w}x{dst_h} is out of range (max {} per side)",
+                self.inner.max_image_dimension
+            )));
+        }
         let (sw, sh) = (src.width() as f64, src.height() as f64);
         if src.width() == dst_w && src.height() == dst_h {
             return Ok(src.clone());
         }
-        if sw == 0.0 || sh == 0.0 || dst_w == 0 || dst_h == 0 {
+        if sw == 0.0 || sh == 0.0 {
             return self.blank(dst_w, dst_h);
         }
         let scale = (dst_w as f64 / sw).max(dst_h as f64 / sh);
@@ -2173,6 +2350,10 @@ mod tests {
             gpu.blank(100_000, 100_000),
             Err(GpuError::InvalidInput(_))
         ));
+        assert!(matches!(
+            gpu.blank(16_384, 16_384),
+            Err(GpuError::InvalidInput(_))
+        ));
         let a = gpu.blank(4, 4).unwrap();
         assert!(matches!(
             gpu.copy_into(&a, &a),
@@ -2187,6 +2368,10 @@ mod tests {
             ));
             assert!(matches!(
                 gpu.scale_cover(&foreign, 8, 8),
+                Err(GpuError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                gpu.scale_cover(&foreign, foreign.width(), foreign.height()),
                 Err(GpuError::InvalidInput(_))
             ));
             assert!(matches!(

@@ -21,6 +21,10 @@ pub enum RenderError {
     Size(String),
     #[error("GPU rendering failed: {0}")]
     Gpu(String),
+    #[error("presentation failed: {0}")]
+    Present(String),
+    #[error("presentation backpressure: {0}")]
+    Backpressure(String),
     #[error("frame is still shared and cannot be used as a render target")]
     SharedTarget,
 }
@@ -84,7 +88,8 @@ impl PartialEq for Frame {
 impl Frame {
     pub fn matches_size(&self, width: u32, height: u32) -> bool {
         match self {
-            Self::Cpu(bytes) => bytes.len() == width as usize * height as usize * 4,
+            Self::Cpu(bytes) => crate::decode::checked_frame_bytes(width, height)
+                .is_ok_and(|len| bytes.len() == len),
             #[cfg(feature = "gpu")]
             Self::Gpu(tex) => tex.width() == width && tex.height() == height,
         }
@@ -261,16 +266,13 @@ impl FrameRenderer for CpuRenderer {
     }
 
     fn cover_fit(&self, src: &Decoded, dst_w: u32, dst_h: u32) -> Result<Frame, RenderError> {
+        crate::decode::checked_frame_bytes(dst_w, dst_h).map_err(RenderError::Size)?;
         Ok(Frame::Cpu(Arc::new(cover_fit(src, dst_w, dst_h))))
     }
 
     fn blank(&self, width: u32, height: u32) -> Result<Frame, RenderError> {
-        Ok(Frame::Cpu(Arc::new(vec![
-            0u8;
-            width as usize
-                * height as usize
-                * 4
-        ])))
+        let len = crate::decode::checked_frame_bytes(width, height).map_err(RenderError::Size)?;
+        Ok(Frame::Cpu(Arc::new(vec![0u8; len])))
     }
 
     fn create_target(&self, width: u32, height: u32) -> Result<Frame, RenderError> {
@@ -288,7 +290,8 @@ impl FrameRenderer for CpuRenderer {
         easing: Easing,
     ) -> Result<Box<dyn FrameTransition>, RenderError> {
         let (old_bytes, new_bytes) = cpu_pair(old, new)?;
-        let pixels = width as usize * height as usize * 4;
+        let pixels =
+            crate::decode::checked_frame_bytes(width, height).map_err(RenderError::Size)?;
         if old_bytes.len() != pixels || new_bytes.len() != pixels {
             return Err(RenderError::Size(format!(
                 "expected {pixels} bytes for {width}x{height}"

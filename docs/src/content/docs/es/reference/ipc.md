@@ -7,15 +7,22 @@ Solo los comandos que necesitan el demonio en ejecución se sirven por IPC. La
 generación de paletas, la exportación JSON, el renderizado de plantillas y la
 lectura de configuración son trabajo local de la CLI y no tienen método RPC.
 
-Ruta del socket: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, modo `0600`. Sin
-`XDG_RUNTIME_DIR` cae a `$HOME/.cache/wallflux/wallflux.sock` y después a
-`$TMPDIR/wallflux.sock`. Un archivo de socket obsoleto solo se reemplaza cuando
-ningún demonio vivo responde a `ping`.
+Ruta del socket: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, modo `0600`. Sin un
+`XDG_RUNTIME_DIR` absoluto cae a `$HOME/.cache/wallflux/wallflux.sock` y después
+a `/run/user/<uid>/wallflux/wallflux.sock` (nunca una ruta `/tmp` escribible por
+todos). Un archivo de socket obsoleto solo se reemplaza cuando pertenece al
+usuario actual y ningún demonio vivo responde a `ping`; las rutas que no son
+sockets y los enlaces simbólicos se rechazan. Las conexiones de otro UID se
+rechazan con `SO_PEERCRED`.
 
 :::note
-El acceso se controla con el modo `0600` del socket; no hay una capa de
-autenticación separada. El transporte es UTF-8, **un objeto JSON por línea**, en
-ambas direcciones. Un cliente debe enmarcar cada petición en su propia línea.
+El acceso se controla con el modo `0600` del socket y una comprobación de par
+con el mismo UID. El transporte es UTF-8, **un objeto JSON por línea**, en ambas
+direcciones, con límite de 1 MiB por petición y 16 MiB por respuesta. El demonio
+limita las conexiones concurrentes (`64`), los suscriptores de eventos (`32`) y
+las colas de suscripción (`256` eventos); las escrituras tienen tiempo límite,
+así que un cliente que deja de leer no retiene un hilo indefinidamente, y los
+suscriptores desconectados se liberan sin esperar un anuncio.
 :::
 
 - Petición: `{"jsonrpc":"2.0","id":1,"method":"status","params":{}}`

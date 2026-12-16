@@ -81,8 +81,34 @@ Version 0.2.3 is in the tree but not tagged yet.
 - The classic `hyprland.conf` example. Hyprland 0.5x uses the Lua config, and
   `hypr_lua.lua` replaces it.
 
+### Security
+
+- Template hooks no longer interpolate `{{ image }}`/`{{ wallpaper }}` values raw
+  into `sh -c`: hook rendering shell-quotes the path according to the surrounding
+  shell quoting context, and a `shell_quote` filter is available for explicit
+  quoting in templates. Hook stdout is drained and discarded with bounded
+  stderr capture, and hooks that leave descendants behind no longer hang the
+  paint worker.
+- IPC connections and event subscribers are capped (`MAX_CONNECTIONS`,
+  `MAX_SUBSCRIBERS`), server writes have a timeout and disconnected
+  subscribers are reaped without waiting for a published event. The runtime
+  socket is created with `0600` permissions under a startup lock, and stale
+  non-socket paths/foreign sockets are refused.
+- Image and video extraction enforce encoded-size, decoded-pixel and ffmpeg
+  timeout/output limits; atomic state, cache, assignment and template writes
+  use exclusively created sibling temp files instead of predictable symlink
+  targets.
+
 ### Fixed
 
+- Wayland SHM presentation never reuses an unreleased buffer (it drops the
+  frame with backpressure instead), `ensure_surface` uses a real polled
+  configure deadline, output lookups are re-resolved by stable id after event
+  dispatch, and GPU/DMA-BUF slots are retired only after compositor release.
+- Vulkan DMA-BUF layout queries use the DRM memory-plane aspect, device loss is
+  latched under the device lock for destruction checks, allocation dimensions
+  and aggregate GPU memory are bounded, and `VkFramebuffer`/staging cleanup and
+  explicit-sync rollback are complete on error paths.
 - Transitions now derive progress from elapsed wall-clock time, skip overdue
   frames when rendering falls behind, and schedule the exact incoming frame at
   the end of the configured `duration_ms` timeline instead of stretching
@@ -112,9 +138,10 @@ Version 0.2.3 is in the tree but not tagged yet.
 - `wallflux-bin` checksums are reset to `SKIP` for an unreleased tree, and the
   release-assets job names that mistake instead of failing on a missing
   download.
-- The Arch packages depend on `vulkan-icd-loader` and list `vulkan-radeon`,
-  `vulkan-intel` and `vulkan-nouveau` as optional dependencies for GPU
-  acceleration; `packaging/config.toml.example` documents `[graphics]`.
+- The Arch packages list `vulkan-icd-loader`, `vulkan-radeon`, `vulkan-intel`,
+  `vulkan-nouveau` and `nvidia-utils` as optional dependencies for GPU
+  acceleration (the CPU fallback works without them);
+  `packaging/config.toml.example` documents `[graphics]`.
 - Packages, release assets, CI and the user unit install only `/usr/bin/wallflux`;
   the obsolete `/usr/bin/wallfluxd` executable is gone.
 

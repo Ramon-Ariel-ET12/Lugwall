@@ -10,7 +10,9 @@
 //! preference. Ties and flat images fall back to the mean.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use wallflux_core::{media_kind, MediaKind};
 
@@ -19,6 +21,14 @@ use crate::rgb::Rgb;
 
 /// Working thumbnail width; height follows aspect ratio.
 const THUMB_W: u32 = 160;
+
+/// Encoded input cap for palette extraction (64 MiB) and decoded pixel cap.
+const MAX_ENCODED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PALETTE_PIXELS: u64 = 64_000_000;
+/// Bound on the first-frame PNG emitted by ffmpeg and on captured stderr.
+const MAX_VIDEO_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FFMPEG_STDERR: usize = 64 * 1024;
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Downscaled opaque pixels plus the image mean.
 #[derive(Debug)]
@@ -35,46 +45,257 @@ pub struct Sample {
 pub fn source_bytes(path: &Path) -> Result<Vec<u8>, ColorError> {
     match media_kind(path) {
         MediaKind::Video => first_video_frame(path),
-        MediaKind::Image | MediaKind::Gif => {
-            std::fs::read(path).map_err(|source| ColorError::ImageRead {
-                path: path.display().to_string(),
-                source,
-            })
-        }
+        MediaKind::Image | MediaKind::Gif => read_bounded(path),
     }
 }
 
-/// Extract the first frame of a video as PNG bytes.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, ColorError> {
+    let label = path.display().to_string();
+    let file = std::fs::File::open(path).map_err(|source| ColorError::ImageRead {
+        path: label.clone(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| ColorError::ImageRead {
+        path: label.clone(),
+        source,
+    })?;
+    if meta.len() > MAX_ENCODED_BYTES {
+        return Err(ColorError::ImageRead {
+            path: label,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "encoded file is {} bytes (limit {MAX_ENCODED_BYTES})",
+                    meta.len()
+                ),
+            ),
+        });
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_ENCODED_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| ColorError::ImageRead {
+            path: label.clone(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_ENCODED_BYTES {
+        return Err(ColorError::ImageRead {
+            path: label,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("encoded input exceeds {MAX_ENCODED_BYTES} bytes"),
+            ),
+        });
+    }
+    Ok(bytes)
+}
+
+/// Extract the first frame of a video as PNG bytes with a deadline and bounded
+/// stdout/stderr capture. A wedged or output-flooding decoder must not hang or
+/// exhaust the daemon.
 fn first_video_frame(path: &Path) -> Result<Vec<u8>, ColorError> {
+    if wallflux_core::cancel::is_stopped() {
+        return Err(ColorError::VideoFrame {
+            path: path.display().to_string(),
+            detail: "daemon is stopping".into(),
+        });
+    }
     let label = path.display().to_string();
     let unavailable = |detail: String| ColorError::VideoFrame {
         path: label.clone(),
         detail,
     };
-    let output = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y", "-i"])
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin", "-y", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
         .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                unavailable(
-                    "ffmpeg is not installed (it is needed for a video's first frame)".into(),
-                )
-            } else {
-                unavailable(e.to_string())
-            }
-        })?;
-    if !output.status.success() {
-        return Err(unavailable(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            unavailable("ffmpeg is not installed (it is needed for a video's first frame)".into())
+        } else {
+            unavailable(e.to_string())
+        }
+    })?;
+    let (status, stdout, stderr) = capture_bounded(child, FFMPEG_TIMEOUT).map_err(unavailable)?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr).trim().to_string();
+        return Err(unavailable(if detail.is_empty() {
+            "ffmpeg extraction failed".into()
+        } else {
+            detail
+        }));
     }
-    if output.stdout.is_empty() {
+    if stdout.is_empty() {
         return Err(unavailable("ffmpeg produced no frame".into()));
     }
-    Ok(output.stdout)
+    Ok(stdout)
+}
+
+/// Wait for a child while draining both pipes into bounded buffers. On timeout
+/// the whole process group is killed and reaped; an escaped descendant cannot
+/// keep the reader blocked because pipes are polled non-blockingly.
+fn capture_bounded(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
+    let pid = child.id() as i32;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        for fd in [
+            stdout.as_ref().map(|p| p.as_raw_fd()),
+            stderr.as_ref().map(|p| p.as_raw_fd()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut overflow = false;
+    loop {
+        drain_pipe(
+            &mut stdout,
+            &mut out,
+            MAX_VIDEO_FRAME_BYTES,
+            &mut overflow,
+            64 * 1024,
+        );
+        drain_pipe(
+            &mut stderr,
+            &mut err,
+            MAX_FFMPEG_STDERR,
+            &mut overflow,
+            64 * 1024,
+        );
+        if wallflux_core::cancel::is_stopped() {
+            kill_process_group(pid, &mut child);
+            return Err("daemon is stopping".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if overflow && out.len() >= MAX_VIDEO_FRAME_BYTES {
+                    return Err("ffmpeg first frame exceeds the size limit".into());
+                }
+                return Ok((status, out, err));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                kill_process_group(pid, &mut child);
+                return Err(format!("cannot wait for ffmpeg: {e}"));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_process_group(pid, &mut child);
+            return Err(format!("ffmpeg timed out after {}s", timeout.as_secs()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut fds: Vec<libc::pollfd> = Vec::with_capacity(2);
+            if let Some(pipe) = stdout.as_ref() {
+                fds.push(libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                    revents: 0,
+                });
+            }
+            if let Some(pipe) = stderr.as_ref() {
+                fds.push(libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                    revents: 0,
+                });
+            }
+            if !fds.is_empty() {
+                let wait_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 20) as i32;
+                let rc =
+                    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
+                if rc < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    kill_process_group(pid, &mut child);
+                    return Err(format!(
+                        "cannot poll ffmpeg: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        #[cfg(not(unix))]
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn drain_pipe<R: Read>(
+    pipe: &mut Option<R>,
+    out: &mut Vec<u8>,
+    cap: usize,
+    overflow: &mut bool,
+    budget: usize,
+) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut buf = [0u8; 8192];
+    let mut read_total = 0usize;
+    while read_total < budget {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => {
+                read_total += n;
+                let room = cap.saturating_sub(out.len());
+                let take = room.min(n);
+                if take > 0 {
+                    out.extend_from_slice(&buf[..take]);
+                }
+                if take < n {
+                    *overflow = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *pipe = None;
+                break;
+            }
+        }
+    }
+}
+
+fn kill_process_group(pid: i32, child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if pid > 1 {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Read and sample a wallpaper file.
@@ -85,6 +306,38 @@ pub fn sample_path(path: &Path) -> Result<Sample, ColorError> {
 
 /// Sample already-read image bytes (PNG/JPEG/GIF, or a PNG video frame).
 pub fn sample_bytes(bytes: &[u8], label: &str) -> Result<Sample, ColorError> {
+    if bytes.len() as u64 > MAX_ENCODED_BYTES {
+        return Err(ColorError::ImageDecode {
+            path: label.to_string(),
+            detail: format!("encoded input exceeds {MAX_ENCODED_BYTES} bytes"),
+        });
+    }
+    // Validate the header dimensions before decoding: a small compressed image
+    // can declare an enormous surface (decompression bomb).
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ColorError::ImageDecode {
+            path: label.to_string(),
+            detail: e.to_string(),
+        })?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| ColorError::ImageDecode {
+            path: label.to_string(),
+            detail: e.to_string(),
+        })?;
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| ColorError::ImageDecode {
+            path: label.to_string(),
+            detail: "image dimensions overflow".into(),
+        })?;
+    if pixels == 0 || pixels > MAX_PALETTE_PIXELS {
+        return Err(ColorError::ImageDecode {
+            path: label.to_string(),
+            detail: format!("image too large: {pixels} pixels"),
+        });
+    }
     let img = image::load_from_memory(bytes).map_err(|e| ColorError::ImageDecode {
         path: label.to_string(),
         detail: e.to_string(),
@@ -234,6 +487,47 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn oversized_encoded_file_is_rejected_before_reading() {
+        let path = std::env::temp_dir().join(format!("wf-big-{}.png", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_ENCODED_BYTES + 1).unwrap();
+        let err = source_bytes(&path).unwrap_err().to_string();
+        assert!(err.contains("limit") || err.contains("bytes"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn huge_declared_image_dimensions_are_rejected_before_decode() {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut c = 0xffff_ffffu32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 {
+                        0xedb8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // Patch the IHDR width/height and fix its CRC so the header itself is
+        // valid while declaring a decompression-bomb surface.
+        png[16..20].copy_from_slice(&100_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&100_000u32.to_be_bytes());
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        let err = sample_bytes(&png, "huge.png").unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
     }
 
     #[test]

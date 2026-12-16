@@ -93,8 +93,9 @@ a plan; it is the current boundary.
   `wallpaper.set`/`theme.set`; the CLI's 60 s reply timeout is the point where it
   reports a transport error even though the daemon is still working.
 - **Shutdown stops the paint thread first.** A `daemon.quit`/SIGTERM sets a stop
-  flag, waits up to 1.5 s for a running paint, then stops external players; a
-  paint that was blocked in a hook is skipped, so no player is orphaned. The
+  flag, cancels active hooks and ffmpeg helpers, waits up to 3 s for a running
+  paint, then stops external players; a paint that was blocked is skipped, so no
+  player is orphaned. The
   socket is bound before the first paint, but `wallflux daemon run` reports
   readiness only after the startup palette and paint complete (bounded at 10 s);
   a slower chain continues in the background.
