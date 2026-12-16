@@ -44,13 +44,45 @@ fallo de la etapa de color se informa con el evento `pipeline.failed` con
 | `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restaura la asignación) |
 | `theme.get` | — | `{variant, override, variant_mode}` |
 | `theme.set` | `{variant: "dark"\|"light"\|"auto"}` | `{variant, applied, resolved, override}` |
-| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, last_pipeline{…}}` |
+| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, graphics{…}, last_pipeline{…}}` |
 | `cache.info` | — | `{palette{entries,bytes}, posters{…}, palette_json{path,bytes}, state_bytes}` |
 | `cache.clear` | `{scope: "palette"\|"posters"\|"all"}` | `{removed}` |
 | `daemon.reload` | — | `{ok}` |
 | `daemon.quit` | — | `{ok}` (responde primero y después se apaga) |
 | `events.subscribe` | `{events?:[…]}` (vacío = todos) | `{subscribed:true}`, después notificaciones |
 | `ping` | — | `{pong:true}` |
+
+`status.graphics` informa el backend de renderizado seleccionado sin cambiar
+ningún campo existente:
+
+```json
+{
+  "requested": "auto",
+  "selected": "gpu",
+  "api": "vulkan",
+  "device": "AMD Radeon Graphics (RADV RENOIR)",
+  "device_type": "integrated_gpu",
+  "vendor_id": 4098,
+  "device_id": 5688,
+  "driver_version": "26.3.2",
+  "presentation": "dmabuf (explicit sync)",
+  "dmabuf": true,
+  "explicit_sync": true,
+  "capabilities": {
+    "scaling": true, "transitions": true, "blur": true,
+    "dmabuf_export": true, "explicit_sync": true
+  },
+  "fallback_reason": null
+}
+```
+
+`selected` es `cpu` o `gpu`; `presentation` identifica la ruta del fotograma
+(`dmabuf (explicit sync)`, `dmabuf (implicit sync)`, `wl_shm`,
+`wl_shm (gpu readback)`, `headless` o `headless (gpu readback)`).
+`fallback_reason` explica un respaldo de `auto` o un cambio en ejecución a CPU.
+Con selección CPU los campos existen con `api`/`device` a `null` y las
+capacidades en `false`. `daemon.reload` no cambia el renderizador; reinicia el
+demonio para aplicar un `graphics.backend` modificado.
 
 `wallpaper.set` con `wallpaper_only` pinta y asigna sin generar una paleta ni
 renderizar plantillas, y no publica `palette.changed` / `theme.changed`. Con

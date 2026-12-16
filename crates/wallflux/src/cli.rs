@@ -751,8 +751,22 @@ fn render_human(method: &str, value: &Value) -> String {
         crate::ipc::methods::STATUS => {
             let up = value.get("uptime_s").and_then(Value::as_u64).unwrap_or(0);
             let engines = value.get("engines");
+            let graphics = value.get("graphics");
+            let renderer = graphics
+                .and_then(|g| g.get("selected"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let presentation = graphics
+                .and_then(|g| g.get("presentation"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let device = graphics
+                .and_then(|g| g.get("device"))
+                .and_then(Value::as_str)
+                .map(|name| format!(" ({name})"))
+                .unwrap_or_default();
             format!(
-                "wallflux {} · daemon up {}s · degraded: {}\nwallpaper: {}\ncolor: {}\ntheme: {}\nlast pipeline seq: {}",
+                "wallflux {} · daemon up {}s · degraded: {}\nwallpaper: {}\ngraphics: {renderer}{device} · presentation: {presentation}\ncolor: {}\ntheme: {}\nlast pipeline seq: {}",
                 value.get("version").and_then(Value::as_str).unwrap_or("?"),
                 up,
                 value.get("degraded").and_then(Value::as_bool).unwrap_or(false),

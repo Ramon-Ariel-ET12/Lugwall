@@ -144,6 +144,45 @@ cancelación de pintados se sigue por monitor, más una época global para
 peticiones que no nombran salida; un pintado en un monitor ya no corta la
 transición en curso de otro monitor.
 
+## Los backends gráficos comparten un flujo
+
+**Decisión.** El renderizado se divide en un trait `FrameRenderer` neutral
+respecto al backend con dos implementaciones: el renderizador de referencia CPU
+en `wallflux-wallpaper` y un renderizador GPU opcional en el nuevo crate
+`wallflux-gpu`, seleccionado al arrancar el demonio según `[graphics] backend`.
+La ruta GPU usa Vulkan directo mediante `ash` (cargado dinámicamente en tiempo de
+ejecución) con renderizado headless y presentación `linux-dmabuf`; no usa `wgpu`,
+EGL ni una swapchain.
+
+**Por qué.** La ruta Wayland debe evitar viajes GPU → CPU → GPU, así que el
+renderizador no puede ser independiente de la presentación: `auto` solo elige la
+GPU cuando se puede negociar un modificador de formato DMA-BUF con el compositor;
+si no, la CPU es más rápida en conjunto. `wgpu` no podía exportar/importar memoria
+externa con el MSRV de Rust 1.88 del proyecto cuando se implementó esto, y una
+swapchain ocultaría la negociación de modificadores y el control de
+sincronización explícita. Vulkan directo con `ash` no necesita bibliotecas del
+sistema en compilación (carga `libvulkan.so.1` dinámicamente y vuelve a CPU si
+falta), expone modificadores de formato DRM y sincronización explícita, y
+mantiene pocas dependencias. Todo el `unsafe` de Vulkan está confinado en
+`wallflux-gpu/src/vk.rs`; los ioctls de syncobj DRM para presentación explícita
+viven en un pequeño módulo en `live.rs`. La decodificación y la extracción de
+paleta se quedan en CPU: la paleta trabaja sobre una miniatura de 160 px donde una
+transferencia cuesta más que el cálculo, y la decodificación es la etapa de
+entrada compartida.
+
+**Consecuencia.** CPU y GPU producen los mismos fotogramas lógicos; las pruebas de
+corrección fijan tolerancias de escala y transición (como máximo un nivel de 8
+bits de diferencia en remuestreo y efectos de coma flotante, extremos exactos,
+paletas idénticas porque la extracción es código CPU compartido). Un fallo de
+render GPU cambia el motor a CPU en ejecución, un fallo DMA-BUF vuelve a lectura
+`wl_shm` por salida, y cambiar `graphics.backend` exige reiniciar el demonio
+(`daemon.reload` conserva el renderizador activo). El diagnóstico se añade en
+`status.graphics` sin cambiar los campos existentes. Los ejemplos de benchmark
+(`graphics_bench`, `palette_bench`, `transition_bench`) y las tolerancias
+documentadas respaldan las afirmaciones de rendimiento; la selección `auto` se
+basa en capacidades (disponibilidad de DMA-BUF), no en un heurístico de tamaño
+por carga, y el usuario puede forzar `cpu` o `gpu`.
+
 ## La publicación está serializada
 
 **Decisión.** El trabajador, la pasada de arranque y `theme set` comparten un

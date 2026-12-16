@@ -14,12 +14,15 @@
 pub mod assign;
 pub mod backend;
 pub mod decode;
+#[cfg(feature = "gpu")]
+pub mod gpu_render;
 #[cfg(feature = "live")]
 pub mod live;
 pub mod locks;
 pub mod monitor;
 mod pacing;
 pub mod player;
+pub mod render;
 pub mod transition;
 pub mod watch;
 
@@ -31,8 +34,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::assign::Assignments;
-use crate::decode::{cover_fit, is_animated, load, Decoded};
+use crate::decode::{is_animated, load, Decoded};
 use crate::player::{palette_source_for, PaletteSource, Player};
+use crate::render::{CpuRenderer, Frame, FrameRenderer, GraphicsInfo, RenderError, RendererKind};
 
 /// Decoded source images kept warm (four 1080p wallpapers ≈ 25 MB).
 const PRELOADED_CAP: usize = 4;
@@ -65,6 +69,27 @@ pub trait SurfaceBackend: Send + Sync {
     /// is what `wl_shm` expects. The live backend writes it directly; other
     /// backends may interpret the bytes freely.
     fn show(&self, monitor: &str, frame: &[u8], width: u32, height: u32);
+
+    /// Present a backend-native frame. The default implementation converts to
+    /// CPU bytes (a readback for GPU frames) and calls [`Self::show`]; a live
+    /// backend that shares the GPU context overrides this to attach a DMA-BUF
+    /// buffer directly without a round trip through CPU memory.
+    fn present_frame(&self, monitor: &str, frame: &Frame, width: u32, height: u32) {
+        match frame {
+            Frame::Cpu(bytes) => self.show(monitor, bytes, width, height),
+            #[cfg(feature = "gpu")]
+            Frame::Gpu(texture) => match texture.readback() {
+                Ok(bytes) => self.show(monitor, &bytes, width, height),
+                Err(e) => {
+                    eprintln!("wallflux: GPU frame readback for presentation failed: {e}")
+                }
+            },
+        }
+    }
+
+    /// Release any GPU presentation resources after the engine falls back to
+    /// the CPU renderer. Backends without GPU state do nothing.
+    fn detach_gpu(&self) {}
 }
 
 /// Trace helper: `WALLFLUX_DEBUG=1` makes engine decisions visible on stderr.
@@ -211,6 +236,11 @@ impl<V: Clone> Bounded<V> {
         self.map.len()
     }
 
+    fn map_clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
     /// Drop every entry whose key fails `keep` (used when an output disappears).
     fn retain(&mut self, keep: impl Fn(&FrameKey) -> bool) {
         self.map.retain(|key, _| keep(key));
@@ -226,18 +256,21 @@ pub struct Engine {
     poster_dir: PathBuf,
     player: Arc<dyn Player>,
     backend: Arc<dyn SurfaceBackend>,
+    renderer: RwLock<Arc<dyn FrameRenderer>>,
+    graphics: RwLock<GraphicsInfo>,
     transition: std::sync::Mutex<TransitionSettings>,
     /// Known output sizes (pixels). Refreshed from the compositor;
     /// presentation falls back to image size when unknown.
     sizes: std::sync::Mutex<HashMap<String, (u32, u32)>>,
-    /// Last cover-fit frame per (monitor, decoded-image identity, w, h):
+    /// Last cover-fit frame per (monitor, path, content stamp, w, h):
     /// repeated paints (the workspace watcher repaints several times per
-    /// switch) then cost only the SHM upload. Keyed on the `Arc` identity of
-    /// the decoded image, so two different images of equal size never collide.
-    frame_cache: std::sync::Mutex<Bounded<Arc<Vec<u8>>>>,
+    /// switch) then cost only the presentation copy. Keyed by path and file
+    /// stamp rather than by the decoded `Arc` address, because a freed image's
+    /// address can be reused by a later decode (see `frame_for`).
+    frame_cache: std::sync::Mutex<Bounded<Arc<Frame>>>,
     /// Last frame presented per monitor. Transitions animate from what is on
     /// screen rather than from black.
-    last_frame: std::sync::Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    last_frame: std::sync::Mutex<HashMap<String, Arc<Frame>>>,
     /// Animated wallpaper currently handed to the external player, per monitor.
     /// Kept so a repaint for the same video does not paint a poster frame over
     /// it and a switch to a still wallpaper stops the player.
@@ -365,6 +398,36 @@ impl Engine {
         player: Arc<dyn Player>,
         backend: Arc<dyn SurfaceBackend>,
     ) -> Result<Self, EngineError> {
+        let presentation = if backend.available() {
+            if backend.name() == "wayland" {
+                "wl_shm"
+            } else {
+                "headless"
+            }
+        } else {
+            "headless"
+        };
+        let info = GraphicsInfo::cpu("cpu", backend.name(), presentation);
+        Self::open_with_graphics(
+            dir,
+            poster_dir,
+            player,
+            backend,
+            Arc::new(CpuRenderer),
+            info,
+        )
+    }
+
+    /// Open the engine with an explicit renderer and diagnostics chosen by
+    /// [`backend::select_graphics`].
+    pub fn open_with_graphics(
+        dir: &Path,
+        poster_dir: PathBuf,
+        player: Arc<dyn Player>,
+        backend: Arc<dyn SurfaceBackend>,
+        renderer: Arc<dyn FrameRenderer>,
+        graphics: GraphicsInfo,
+    ) -> Result<Self, EngineError> {
         Ok(Self {
             assignments: std::sync::Mutex::new(Assignments::load(dir)?),
             preloaded: RwLock::new(Bounded::new(PRELOADED_CAP)),
@@ -372,6 +435,8 @@ impl Engine {
             poster_dir,
             player,
             backend,
+            renderer: RwLock::new(renderer),
+            graphics: RwLock::new(graphics),
             transition: std::sync::Mutex::new(TransitionSettings::default()),
             sizes: std::sync::Mutex::new(HashMap::new()),
             frame_cache: std::sync::Mutex::new(Bounded::new(FRAME_CACHE_CAP)),
@@ -386,6 +451,40 @@ impl Engine {
             #[cfg(test)]
             last_metrics: std::sync::Mutex::new(None),
         })
+    }
+
+    fn renderer(&self) -> Arc<dyn FrameRenderer> {
+        locks::read(&self.renderer).clone()
+    }
+
+    /// Snapshot of the selected graphics backend for status diagnostics.
+    pub fn graphics_info(&self) -> GraphicsInfo {
+        locks::read(&self.graphics).clone()
+    }
+
+    /// Replace the active renderer with the CPU fallback after a GPU failure.
+    fn disable_gpu(&self, reason: &str) {
+        if self.renderer().kind() != RendererKind::Gpu {
+            return;
+        }
+        *locks::write(&self.renderer) = Arc::new(CpuRenderer);
+        self.backend.detach_gpu();
+        {
+            let mut info = locks::write(&self.graphics);
+            info.selected = "cpu";
+            info.presentation = if self.backend.available() && self.backend.name() == "wayland" {
+                "wl_shm".into()
+            } else {
+                "headless".into()
+            };
+            info.api = None;
+            info.dmabuf = false;
+            info.explicit_sync = false;
+            info.capabilities = crate::render::GraphicsCapabilities::default();
+            info.fallback_reason = Some(reason.to_string());
+        }
+        locks::lock(&self.frame_cache).map_clear();
+        locks::lock(&self.last_frame).clear();
     }
 
     /// Re-read output sizes from the compositor (best effort; failures keep
@@ -850,13 +949,49 @@ impl Engine {
         dir: transition::Direction,
         token: PaintToken,
     ) -> bool {
+        let renderer = self.renderer();
+        match self.show_still_inner(&renderer, monitor, key_path, img, effect, dir, token) {
+            Ok(complete) => complete,
+            Err(e) => {
+                if renderer.kind() == RendererKind::Gpu {
+                    eprintln!(
+                        "wallflux: GPU rendering failed ({e}); falling back to CPU rendering"
+                    );
+                    self.disable_gpu(&e.to_string());
+                    let cpu = self.renderer();
+                    match self.show_still_inner(&cpu, monitor, key_path, img, effect, dir, token) {
+                        Ok(complete) => complete,
+                        Err(e) => {
+                            eprintln!("wallflux: wallpaper paint failed after CPU fallback: {e}");
+                            false
+                        }
+                    }
+                } else {
+                    eprintln!("wallflux: wallpaper paint failed: {e}");
+                    false
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_still_inner(
+        &self,
+        renderer: &Arc<dyn FrameRenderer>,
+        monitor: &str,
+        key_path: &str,
+        img: &Arc<Decoded>,
+        effect: transition::Effect,
+        dir: transition::Direction,
+        token: PaintToken,
+    ) -> Result<bool, RenderError> {
         // Cover-fit to the known output size; fall back to image size when the
         // compositor is unreachable (degraded/headless).
         let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
         let settings = *locks::lock(&self.transition);
         debug_log(&format!(
-            "show_still: {monitor} {w}x{h} effect={:?} dir={:?} easing={:?} duration={}ms",
-            effect, dir, settings.easing, settings.duration_ms
+            "show_still: {monitor} {w}x{h} effect={:?} dir={:?} easing={:?} duration={}ms renderer={:?}",
+            effect, dir, settings.easing, settings.duration_ms, renderer.kind()
         ));
         let mut metrics = AnimationMetrics::default();
         if !self.paint_is_current(monitor, token) {
@@ -864,9 +999,9 @@ impl Engine {
                 "show_still: {monitor} superseded before preparation"
             ));
             self.finish_metrics(metrics, settings.duration_ms, true);
-            return false;
+            return Ok(false);
         }
-        let new_frame = self.frame_for(monitor, key_path, img, w, h);
+        let new_frame = self.frame_for(renderer, monitor, key_path, img, w, h)?;
         // Cut (or first paint) needs a single frame.
         if effect.is_instant() || !self.backend.available() {
             if !self.paint_is_current(monitor, token) {
@@ -874,40 +1009,29 @@ impl Engine {
                     "show_still: {monitor} superseded before instant submission"
                 ));
                 self.finish_metrics(metrics, settings.duration_ms, true);
-                return false;
+                return Ok(false);
             }
             // Degraded (no compositor): a multi-frame blend would be pure CPU
             // and allocation churn for a screen that will never see it.
             let clock_start = Instant::now();
             let call_start = Instant::now();
-            self.backend.show(monitor, &new_frame, w, h);
+            self.backend.present_frame(monitor, &new_frame, w, h);
             metrics.add_backend_call(call_start.elapsed());
             metrics.animation_elapsed = clock_start.elapsed();
             self.finish_metrics(metrics, settings.duration_ms, false);
             self.remember_frame(monitor, new_frame);
-            return true;
+            return Ok(true);
         }
         // Animate from what the monitor already shows, so a slide reveals the
         // new wallpaper over the old one instead of over black.
         let previous = locks::lock(&self.last_frame).get(monitor).cloned();
-        let blank;
-        let old_frame: &[u8] = match previous.as_deref() {
-            Some(f) if f.len() == new_frame.len() => f,
-            _ => {
-                blank = vec![0u8; new_frame.len()];
-                &blank
-            }
+        let old_frame = match previous {
+            Some(frame) if frame.matches_size(w, h) => frame,
+            _ => Arc::new(renderer.blank(w, h)?),
         };
-        let mut out = vec![0u8; new_frame.len()];
-        let mut renderer = transition::Transition::new(
-            old_frame,
-            new_frame.as_slice(),
-            w,
-            h,
-            effect,
-            dir,
-            settings.easing,
-        );
+        let mut out = renderer.create_target(w, h)?;
+        let mut animation =
+            renderer.transition(&old_frame, &new_frame, w, h, effect, dir, settings.easing)?;
         // Re-check before the expensive preparation: frame setup above can
         // take time, and a newer request must not pay for stale work either.
         if !self.paint_is_current(monitor, token) {
@@ -915,7 +1039,7 @@ impl Engine {
                 "show_still: {monitor} superseded before preparation"
             ));
             self.finish_metrics(metrics, settings.duration_ms, true);
-            return false;
+            return Ok(false);
         }
         #[cfg(test)]
         {
@@ -927,7 +1051,7 @@ impl Engine {
         // Build effect-specific buffers before the clock starts, so the first
         // animation frame is not delayed by blur/zoom/circle setup.
         let prep_start = Instant::now();
-        renderer.prepare();
+        animation.prepare()?;
         metrics.preparation_time = prep_start.elapsed();
         if !self.paint_is_current(monitor, token) {
             // Superseded while preparing: abandon before the clock starts, do
@@ -937,7 +1061,7 @@ impl Engine {
                 "show_still: {monitor} superseded during preparation"
             ));
             self.finish_metrics(metrics, settings.duration_ms, true);
-            return false;
+            return Ok(false);
         }
         let mut scheduler = pacing::FrameScheduler::new(settings.duration_ms);
         let start = Instant::now();
@@ -962,18 +1086,18 @@ impl Engine {
                             frame.progress
                         ));
                         if metrics.backend_calls > 0 {
-                            self.remember_frame(monitor, Arc::new(out));
+                            self.remember_frame(monitor, Arc::new(out.clone()));
                         }
                         self.finish_metrics(metrics, settings.duration_ms, true);
-                        return false;
+                        return Ok(false);
                     }
                     let render_start = Instant::now();
                     let elapsed_at_render_start = render_start.saturating_duration_since(start);
                     metrics.note_render_start(elapsed_at_render_start, frame.deadline);
-                    renderer.render(&mut out, frame.progress);
+                    animation.render(&mut out, frame.progress)?;
                     metrics.add_render(render_start.elapsed());
                     let call_start = Instant::now();
-                    self.backend.show(monitor, &out, w, h);
+                    self.backend.present_frame(monitor, &out, w, h);
                     metrics.add_backend_call(call_start.elapsed());
                     if frame.final_frame {
                         break;
@@ -985,32 +1109,30 @@ impl Engine {
         metrics.animation_elapsed = start.elapsed();
         self.finish_metrics(metrics, settings.duration_ms, false);
         self.remember_frame(monitor, new_frame);
-        true
+        Ok(true)
     }
 
     /// Cover-fitted frame for `(monitor, path, size)`, from the cache when the
     /// file's content has not changed.
     fn frame_for(
         &self,
+        renderer: &Arc<dyn FrameRenderer>,
         monitor: &str,
         path: &str,
         img: &Arc<Decoded>,
         w: u32,
         h: u32,
-    ) -> Arc<Vec<u8>> {
+    ) -> Result<Arc<Frame>, RenderError> {
         // Keyed by the wallpaper path, not by the `Arc` address of the decoded
         // image: a freed image's address can be reused by the next allocation,
         // and the cache would then serve the previous wallpaper's frame.
         let key = FrameKey::new(monitor, path, w, h);
-        let cached = locks::lock(&self.frame_cache).get(&key);
-        match cached {
-            Some(frame) => frame,
-            None => {
-                let frame = Arc::new(cover_fit(img, w, h));
-                locks::lock(&self.frame_cache).insert(key, Arc::clone(&frame));
-                frame
-            }
+        if let Some(frame) = locks::lock(&self.frame_cache).get(&key) {
+            return Ok(frame);
         }
+        let frame = Arc::new(renderer.cover_fit(img, w, h)?);
+        locks::lock(&self.frame_cache).insert(key, Arc::clone(&frame));
+        Ok(frame)
     }
 
     /// Record the frame a monitor is showing (transition source next time).
@@ -1030,8 +1152,10 @@ impl Engine {
         if !is_animated(path) {
             if let Some(img) = self.still(path) {
                 let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
-                let frame = self.frame_for(monitor, path, &img, w, h);
-                self.remember_frame(monitor, frame);
+                let renderer = self.renderer();
+                if let Ok(frame) = self.frame_for(&renderer, monitor, path, &img, w, h) {
+                    self.remember_frame(monitor, frame);
+                }
             }
         }
     }
@@ -1048,11 +1172,12 @@ impl Engine {
     fn show_still_cut_for_test(&self, monitor: &str, path: &str) {
         if let Some(img) = self.still(path) {
             let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
-            self.frame_for(monitor, path, &img, w, h);
+            let renderer = self.renderer();
+            let _ = self.frame_for(&renderer, monitor, path, &img, w, h);
         }
     }
 
-    fn remember_frame(&self, monitor: &str, frame: Arc<Vec<u8>>) {
+    fn remember_frame(&self, monitor: &str, frame: Arc<Frame>) {
         let mut map = locks::lock(&self.last_frame);
         if map.len() > 16 {
             map.clear();

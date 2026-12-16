@@ -26,6 +26,38 @@ a plan; it is the current boundary.
   video's colors cannot be extracted (the error names `ffmpeg`); GIFs are decoded
   internally and need nothing.
 
+## Hardware acceleration
+
+- **GPU rendering needs a Vulkan loader and hardware driver.** The packaged build
+  compiles the GPU backend in; `graphics.backend = "cpu"` never initializes it,
+  and a build without the `live`/`gpu` features stays CPU-only. Software
+  rasterizers (`llvmpipe`/`lavapipe`) are rejected; a missing driver, device or
+  Vulkan loader makes `auto` fall back to CPU (with a reason) and `gpu` fail
+  startup with a clear error.
+- **DMA-BUF presentation depends on compositor support.** The GPU path negotiates
+  `zwp_linux_dmabuf_v1` formats and DRM format modifiers; a compositor without
+  the protocol or without a common modifier receives either a `wl_shm` readback
+  (explicit `gpu`, slower) or the CPU backend (`auto`). Explicit synchronization
+  requires `linux-drm-syncobj-v1` and DRM syncobj timeline support; otherwise
+  implicit DMA-BUF synchronization with `wl_buffer.release` is used.
+- **Decoding and palette extraction are CPU-only.** The GPU backend accelerates
+  cover-fit scaling, transition rendering, blur preparation and DMA-BUF
+  presentation; PNG/JPEG/GIF decoding and palette extraction are shared CPU code,
+  so palettes are identical on both backends. The palette samples a 160 px
+  thumbnail where a GPU transfer would cost more than `pick_source()`.
+- **`graphics.backend` is chosen at daemon startup.** `daemon.reload` updates
+  wallpaper, palette and template settings but keeps the running renderer; restart
+  the daemon after changing the backend. A runtime GPU render failure switches to
+  the CPU renderer until restart; a DMA-BUF presentation failure disables DMA-BUF
+  for that output (it stays on `wl_shm` readback).
+- **Verified vs. theoretical hardware.** Live GPU presentation, all transition
+  effects and explicit synchronization were verified on Hyprland 0.57.2 with an
+  AMD Radeon Vega iGPU (RADV RENOIR, Mesa 26.3.2, Vulkan 1.4.363,
+  `linux-dmabuf` v3 modifiers and `linux-drm-syncobj` advertised). Other Mesa/vendor Vulkan
+  drivers and wlroots compositors are supported by the same negotiated code paths
+  but were not manually exercised here; the GPU correctness tests run against the
+  local hardware and skip when no hardware GPU is available (CI is headless).
+
 ## Color and themes
 
 - **The palette is Wallflux's own Material-style construction**, not a
@@ -78,7 +110,21 @@ a plan; it is the current boundary.
 - Every shipped template is rendered in CI against a real palette
   (`crates/wallflux-colors/tests/shipped_templates.rs`), so a typo in the default
   set cannot ship.
+- CPU/GPU equivalence is covered by hardware-gated tests: `gpu_correctness`
+  checks scaling (upscale Lanczos3, downscale Triangle, crop, odd sizes, plus a
+  1080p case), every transition effect and direction, easing curves, alpha
+  handling, exact endpoints and exact circle masks across sizes/progress;
+  `wallflux-gpu`'s tests cover DMA-BUF modifier round-trips, invalid inputs,
+  cross-device/aliased textures, concurrent readback, device-loss errors and
+  resource lifecycle; `live.rs` unit tests cover implicit/explicit slot
+  bookkeeping; `engine_graphics` covers GPU headless paints, multi-monitor CPU
+  paints and CPU fallback after simulated GPU failures (cover-fit and
+  transition). Tolerances are at most one 8-bit level difference on
+  resampling/float effects (MAE < 0.5 scaling, < 0.05 transitions). Hardware is
+  skipped when absent, so headless CI does not claim GPU validation.
 - Live behaviour of the layer-shell backend (actual pixels) cannot be covered by
-  the test suite: it needs a running compositor. It was verified manually on
-  Hyprland (painting, transitions, per-workspace switching, video playback
-  through `mpvpaper`).
+  the hermetic test suite: it needs a running compositor. It was verified manually
+  on Hyprland 0.57.2 / AMD RADV: CPU `wl_shm` painting, transitions,
+  per-workspace switching, video playback through `mpvpaper`, and the GPU DMA-BUF
+  path with explicit synchronization (`examples/live_gpu_smoke.rs`, which asserts
+  the selected presentation mode, and the daemon status `graphics` block).

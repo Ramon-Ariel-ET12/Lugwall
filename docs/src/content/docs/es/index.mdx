@@ -39,10 +39,11 @@ reciente al más antiguo.
       unreleased: true,
       categories: [
         { label: 'Añadido', tone: 'added' },
+        { label: 'Cambiado', tone: 'changed' },
         { label: 'Corregido', tone: 'fixed' },
       ],
       summary:
-        'Nuevas transiciones zoom, blur, wipe, circle y split, una opción de suavizado, cancelación de pintados por monitor y de nuevo un solo pintado por cambio de espacio.',
+        'Aceleración GPU con shaders Vulkan y presentación DMA-BUF, nuevas transiciones y suavizado, ajuste de backend gráfico y diagnóstico en status, cancelación de pintados por monitor y un solo pintado por cambio de espacio.',
       href: 'changelog/',
     },
     {
@@ -105,8 +106,8 @@ motor de fondos → paleta de color → palette.json → tus plantillas
     [Referencia de plantillas](./guides/templates/)
   </Card>
   <Card title="Arquitectura" icon="setting">
-    Cuatro crates, dos motores independientes y una capa de aplicación fina.
-    [Visión general del sistema](./architecture/overview/)
+    Cinco crates, dos motores independientes, un backend GPU opcional y una capa
+    de aplicación fina. [Visión general del sistema](./architecture/overview/)
   </Card>
 </CardGrid>
 

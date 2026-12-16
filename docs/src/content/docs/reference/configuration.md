@@ -32,6 +32,9 @@ transition = "slide"                      # slide | fade | zoom | blur | wipe | 
 duration_ms = 200                         # 50..2000 ms
 easing = "ease-out"                       # linear | ease-in | ease-out | ease-in-out
 
+[graphics]
+backend = "auto"                          # auto | cpu | gpu
+
 [palette]
 scheme = ""                               # "" = default; vibrant | expressive
                                           # | neutral | monochrome
@@ -68,6 +71,7 @@ An explicit `wallflux theme set dark|light` (served by the daemon) overrides
 | `WALLFLUX_CONFIG` | Configuration file path. |
 | `WALLFLUX_TRANSITION` | `slide` \| `fade` \| `zoom` \| `blur` \| `wipe` \| `circle` \| `split` \| `none` (alias `cut`). |
 | `WALLFLUX_EASING` | `linear` \| `ease-in` \| `ease-out` \| `ease-in-out`. |
+| `WALLFLUX_GRAPHICS_BACKEND` | `auto` \| `cpu` \| `gpu`. |
 | `WALLFLUX_VARIANT_MODE` | `auto` \| `dark` \| `light`. |
 | `WALLFLUX_WALLPAPER_DIR` | Wallpapers directory. |
 | `WALLFLUX_TEMPLATES_DIR` | User template directory. |
@@ -88,6 +92,21 @@ frame. `ease-out` (the default) is the cubic ease-out used by earlier releases;
 `duration_ms` controls the animation timeline only; effect preparation and
 synchronous backend submission add to completion latency. See
 [Transitions](../../guides/wallpapers/#transitions) for the timing model.
+
+`graphics.backend` selects wallpaper rendering and presentation:
+
+- `auto` (default) uses the GPU backend only when hardware rendering **and**
+  DMA-BUF presentation without a CPU round trip are available. Otherwise it uses the CPU
+  backend and records why in `wallflux status --json` (`graphics.fallback_reason`).
+- `cpu` forces the CPU renderer and never initializes Vulkan.
+- `gpu` requires a hardware GPU; initialization failure is a startup error.
+  When the compositor shares no usable DMA-BUF format it still renders on the
+  GPU and presents through `wl_shm` readback, reported in `graphics.presentation`.
+
+Palette extraction and image decoding stay on the CPU for both backends. The
+graphics backend is chosen when the daemon starts; `wallflux reload` does not
+replace it (restart the daemon after changing `graphics.backend`). See
+[Hardware acceleration](../../guides/wallpapers/#hardware-acceleration).
 
 :::caution
 `pre_hook` and `post_hook` run with `sh -c`, time out after 10 seconds, and take

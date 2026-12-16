@@ -136,6 +136,41 @@ incomplete. Paint cancellation is tracked per monitor, plus a global epoch for
 requests that name no output; a paint on one monitor no longer cuts another
 monitor's running transition short.
 
+## Graphics backends share one pipeline
+
+**Decision.** Rendering is split into a backend-neutral `FrameRenderer` trait
+with two implementations: the CPU reference renderer in `wallflux-wallpaper` and
+an optional GPU renderer in the new `wallflux-gpu` crate, selected at daemon
+startup by `[graphics] backend`. The GPU path uses direct Vulkan via `ash`
+(dynamically loaded at runtime) with headless rendering and `linux-dmabuf`
+presentation; it does not use `wgpu`, EGL or a swapchain.
+
+**Why.** The wayland path must avoid GPU → CPU → GPU round trips, so the renderer
+cannot be independent from presentation: `auto` only selects the GPU when a
+DMA-BUF format modifier can be negotiated with the compositor, otherwise CPU is
+faster overall. `wgpu` could not export/import external memory at the project's
+Rust 1.88 MSRV when this was implemented, and a swapchain would hide modifier
+negotiation and explicit-sync control. Direct Vulkan via `ash` needs no build-time
+system library (it loads `libvulkan.so.1` dynamically and falls back to CPU when
+absent), exposes DRM format modifiers and explicit sync, and keeps a small
+dependency footprint. All `unsafe` Vulkan calls are confined to
+`wallflux-gpu/src/vk.rs`; the DRM syncobj ioctls for explicit presentation live in
+one small module in `live.rs`. Decoding and palette extraction stay on CPU: the
+palette works on a 160 px thumbnail where a transfer costs more than the compute,
+and decoding is the shared input stage.
+
+**Consequence.** CPU and GPU produce the same logical frames; correctness tests
+pin scaling and transition tolerances (at most one 8-bit level difference for
+resampling and float effects, exact endpoints, identical palettes because palette
+extraction is shared CPU code). A GPU render failure switches the engine to CPU
+at runtime, a DMA-BUF failure falls back to `wl_shm` readback per output, and
+`graphics.backend` changes require a daemon restart (`daemon.reload` keeps the
+active renderer). Diagnostics are additive on `status.graphics`; existing status
+fields are unchanged. The benchmark examples (`graphics_bench`, `palette_bench`,
+`transition_bench`) and documented tolerances support the performance claims;
+`auto` selection is capability-based (DMA-BUF availability) rather than a
+per-workload size heuristic, and users can force `cpu` or `gpu`.
+
 ## Publishing is serialised
 
 **Decision.** The worker, the startup pass and `theme set` share one publish

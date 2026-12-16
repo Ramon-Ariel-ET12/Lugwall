@@ -50,7 +50,10 @@ live pixels need Hyprland with the `live` feature, animated wallpapers need
 crates/
   wallflux-core        configuration, XDG paths, media classification
   wallflux-wallpaper   assignments, decode/cover-fit, transitions, player,
-                       workspace watcher, layer-shell backend
+                       workspace watcher, renderer abstraction, layer-shell
+                       backend (wl_shm + DMA-BUF)
+  wallflux-gpu         optional Vulkan renderer (ash): GPU textures, scaling,
+                       transitions, blur, readback, DMA-BUF export
   wallflux-colors      extraction, palettes, JSON export, cache,
                        template engine + template catalog
   wallflux             application layer: workflow, daemon, IPC, state, CLI
@@ -68,10 +71,12 @@ paru -S wallflux-bin     # prebuilt binaries from the release
 paru -S wallflux-git     # builds the latest master with cargo
 ```
 
-The package builds both binaries with the live layer-shell backend and installs
-the default templates to `/usr/share/wallflux/templates/`. Optional dependencies
-(`mpvpaper`, `ffmpeg`, `hyprland`) enable animated wallpapers, video palettes and
-workspace-following; a missing one is reported, never fatal.
+The package builds both binaries with the live layer-shell and GPU backends and
+installs the default templates to `/usr/share/wallflux/templates/`. Optional
+dependencies (`mpvpaper`, `ffmpeg`, `hyprland`, and a Vulkan driver such as
+`vulkan-radeon`/`vulkan-intel`/`vulkan-nouveau`) enable animated wallpapers,
+video palettes, workspace-following and hardware acceleration; a missing one is
+reported, never fatal (the CPU backend remains available).
 
 See [Installation](https://ramon-ariel-et12.github.io/Wallflux/getting-started/installation/) for building from source and the
 systemd user unit.
@@ -168,14 +173,17 @@ any of it without touching the wallpaper again.
 
 ```bash
 cargo build --workspace                     # both binaries
-cargo build -p wallflux --features live     # + live layer-shell backend
+cargo build -p wallflux --features live     # + live layer-shell and GPU backends
+cargo build -p wallflux --features gpu      # headless GPU rendering build
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```
 
-Requirements: Rust 1.88+. No system Wayland library is linked (pure-Rust
-`wayland-client`).
+Requirements: Rust 1.88+. No system Wayland or Vulkan library is linked at build
+time: `wayland-client` is pure Rust and `ash` loads `libvulkan.so.1` dynamically
+at runtime (a missing loader or GPU makes the GPU backend fall back to CPU in
+`auto` mode).
 
 ### Build the documentation
 

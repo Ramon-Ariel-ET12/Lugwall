@@ -16,6 +16,13 @@ transition = "slide"      # slide | fade | zoom | blur | wipe | circle | split |
 duration_ms = 200         # animation length, 50..2000 ms
 easing = "ease-out"       # linear | ease-in | ease-out | ease-in-out
 
+[graphics]
+backend = "auto"          # auto | cpu | gpu
+                          # auto = GPU only when rendering and DMA-BUF presentation
+                          #        are both available; otherwise CPU with a reason
+                          # cpu  = never initializes Vulkan
+                          # gpu  = require a hardware GPU (clear error otherwise)
+
 [palette]
 scheme = ""               # "" = default; vibrant | expressive | neutral | monochrome
 contrast = 0.0            # -1.0 .. 1.0 tonal spread

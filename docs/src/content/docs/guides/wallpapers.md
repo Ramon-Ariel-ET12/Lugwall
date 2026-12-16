@@ -111,6 +111,130 @@ switch once; the daemon's post-switch re-asserts use a cut and are skipped when
 the monitor already shows the target.
 :::
 
+## Hardware acceleration
+
+```toml
+[graphics]
+backend = "auto"   # auto | cpu | gpu
+```
+
+`WALLFLUX_GRAPHICS_BACKEND` overrides the key. The packaged build includes the
+GPU backend; a CPU-only build still renders every effect.
+
+- `auto` selects the GPU only when hardware rendering and DMA-BUF presentation
+  (without a CPU round trip) are both available. If no hardware GPU is found, Vulkan is
+  missing, the device is a software rasterizer, or the compositor advertises no
+  common DMA-BUF format/modifier, the CPU backend runs and the reason is
+  reported in `wallflux status --json` under `graphics.fallback_reason`.
+- `cpu` never loads Vulkan and writes frames through `wl_shm` as before.
+- `gpu` requires a hardware GPU. If initialization fails the daemon reports a
+  clear error at startup instead of pretending to be accelerated. If the
+  compositor lacks a shared DMA-BUF format, the GPU still renders and each
+  frame is read back for `wl_shm` presentation; `graphics.presentation` says so.
+
+The backend is selected at daemon startup. `wallflux reload` updates wallpaper,
+palette and template settings but keeps the running renderer; restart the daemon
+after changing `graphics.backend`.
+
+### What runs on the GPU
+
+- Cover-fit scaling: the same centre crop and filters as the CPU path
+  (Lanczos3 for upscale, Triangle for downscale), done in two separable passes
+  in VRAM.
+- Every transition effect (`slide`, `fade`, `zoom`, `blur`, `wipe`, `circle`,
+  `split`) and the one-time blur preparation, rendered from GPU textures into a
+  GPU target.
+- Presentation: when the compositor supports `zwp_linux_dmabuf_v1`, the rendered
+  texture is copied into a triple-buffered DMA-BUF (exported with a DRM format
+  modifier negotiated against the compositor's advertised formats) and attached
+  to the existing layer-shell surface. Frames never return to CPU memory.
+- Synchronization: if `wp_linux_drm_syncobj_manager_v1` is advertised and a DRM
+  syncobj timeline can be opened on the GPU's render node, the client uses
+  explicit acquire/release timeline points; otherwise it relies on implicit
+  DMA-BUF synchronization with `wl_buffer.release` slot tracking.
+- Image decoding and palette extraction remain on the CPU: decoding is the
+  shared input stage and the palette work runs on a 160 px thumbnail, where a
+  GPU transfer would cost more than the computation. Both backends therefore
+  produce identical palettes.
+- Cut paints present the incoming frame directly. Animated transitions render
+  every frame into the work target (including the exact incoming frame at the end
+  of the timeline) and then copy it into the DMA-BUF presentation buffer; there is
+  no CPU readback, but each animated frame does one GPU-to-GPU copy per layer.
+
+GPU output matches the CPU reference within rounding: scale and transition
+frames differ by at most one 8-bit level in tests at up to 1080p (`max <= 1`,
+mean absolute error below 0.5 on scaling and below 0.05 on transitions); endpoints
+and circle masks are exact.
+
+### Diagnostics and failures
+
+`wallflux status --json` includes a `graphics` object:
+
+```json
+{
+  "requested": "auto",
+  "selected": "gpu",
+  "api": "vulkan",
+  "device": "AMD Radeon Graphics (RADV RENOIR)",
+  "device_type": "integrated_gpu",
+  "presentation": "dmabuf (explicit sync)",
+  "dmabuf": true,
+  "explicit_sync": true,
+  "capabilities": {
+    "scaling": true, "transitions": true, "blur": true,
+    "dmabuf_export": true, "explicit_sync": true
+  },
+  "fallback_reason": null
+}
+```
+
+`presentation` is one of `dmabuf (explicit sync)`, `dmabuf (implicit sync)`,
+`wl_shm`, `wl_shm (gpu readback)`, `headless`, or `headless (gpu readback)`.
+The human-readable `wallflux status` prints `graphics: …` with the selected
+renderer and presentation method.
+
+If a GPU render fails after startup (for example device loss), the engine logs
+the error, clears its cached GPU frames and repaints with the CPU renderer;
+`graphics.selected` changes to `cpu` and `fallback_reason` records the error. If
+DMA-BUF presentation fails on an output, that output falls back to `wl_shm`
+readback and stays on it. Allocation and unsupported-modifier failures never
+abort a paint.
+
+### Requirements and troubleshooting
+
+- A Vulkan loader (`libvulkan.so.1`) and a working hardware Vulkan driver
+  (Mesa RADV/ANV or the vendor driver). Mesa's `llvmpipe`/`lavapipe` are rejected
+  as software rasterizers.
+- A wlroots compositor exposing `zwlr_layer_shell_v1`, optionally
+  `zwp_linux_dmabuf_v1` version 3 (DRM format modifiers) for GPU DMA-BUF; older
+  servers fall back to the CPU backend in `auto` or to `wl_shm` readback in
+  `gpu`. Explicit sync additionally needs `linux-drm-syncobj-v1` plus DRM
+  syncobj timeline support.
+- `graphics.backend = "gpu"` fails at startup when no hardware GPU is usable;
+  use `auto` or `cpu` to keep running on CPU.
+- If `status` shows `selected: "cpu"` unexpectedly, read `fallback_reason`:
+  common causes are a missing Vulkan driver, a software-only device, a
+  compositor without `linux-dmabuf`, or no common DRM format modifier.
+- Force the CPU path at any time with `WALLFLUX_GRAPHICS_BACKEND=cpu`.
+
+:::note
+Measured on the development machine (Ryzen 5 5600G, Radeon Vega/RADV, Hyprland
+0.57.2): cover-fit scaling is roughly 3.7–14.4× faster on GPU including source
+upload, transitions are up to ~10× faster at 4K and for blur, end-to-end paint is
+~1.1×/1.7×/1.7× faster at 1080p/1440p/4K, and a dual 1440p+1080p switch is
+~1.35× faster. Simple 1080p
+slide/wipe/split frames are slightly slower per frame on GPU (about 0.7–0.9×)
+because of submission/synchronisation overhead; `auto` is capability-based
+(DMA-BUF availability), not a per-workload size heuristic, and `cpu` remains
+available. The three benchmark examples are reproducible:
+
+```bash
+cargo run --release -p wallflux-wallpaper --features live,gpu --example graphics_bench
+cargo run --release -p wallflux-wallpaper --example transition_bench
+cargo run --release -p wallflux-colors --example palette_bench
+```
+:::
+
 ## Workspace switching
 
 With Hyprland, the daemon watches
@@ -136,4 +260,5 @@ still wallpapers are unaffected.
 A build without the `live` feature, or a session without a supported compositor,
 still stores assignments, generates palettes and renders templates — nothing
 reaches the screen. `wallflux status` reports `degraded: true` and names the
-wallpaper backend.
+wallpaper backend; the `graphics` block reports the selected renderer and
+presentation method (for example `headless` or `headless (gpu readback)`).

@@ -1,19 +1,21 @@
 ---
 title: Visión general del sistema
-description: Los cuatro crates de Wallflux, los dos motores y el ciclo de vida del demonio.
+description: Los cinco crates de Wallflux, los dos motores, el backend gráfico y el ciclo de vida del demonio.
 ---
 
 import ArchitectureDiagram from '../../../../components/ArchitectureDiagram.astro';
 
-Wallflux son cuatro crates: una pequeña base compartida, dos motores de dominio y
-una capa de aplicación fina. Los motores no dependen entre sí.
+Wallflux son cinco crates: una pequeña base compartida, dos motores de dominio,
+un crate de backend gráfico usado por el motor de fondos y una capa de aplicación
+fina. Los motores no dependen entre sí.
 
 <ArchitectureDiagram />
 
 | Crate | Responsabilidad |
 |---|---|
 | `wallflux-core` | Las estructuras de `config.toml`, las ubicaciones XDG (configuración, caché, el directorio de plantillas del usuario, los directorios de plantillas del sistema, el JSON de paleta), las rutas de la caché/estado de paleta y `MediaKind` (imagen / GIF / vídeo). Sin lógica de motores. |
-| `wallflux-wallpaper` | Asignaciones por monitor y por espacio de trabajo, decodificación y ajuste de imágenes estáticas, mezcla de transiciones, reproducción animada mediante un reproductor externo, el observador de espacios de trabajo de Hyprland y la presentación detrás de `SurfaceBackend` (layer-shell en vivo, o `NullBackend` cuando no hay compositor). |
+| `wallflux-wallpaper` | Asignaciones por monitor y por espacio de trabajo, decodificación y ajuste de imágenes estáticas, mezcla de transiciones, renderizado de fotogramas neutral respecto al backend (`render::FrameRenderer`: referencia CPU y adaptador GPU opcional), reproducción animada mediante un reproductor externo, el observador de espacios de trabajo de Hyprland y la presentación detrás de `SurfaceBackend` (layer-shell en vivo con rutas `wl_shm` y DMA-BUF, o `NullBackend` cuando no hay compositor). |
+| `wallflux-gpu` | Backend Vulkan opcional (`ash`, cargado dinámicamente) usado cuando la característica `gpu` está activada: sondeo de dispositivo/formatos, texturas GPU, shaders de ajuste cover-fit, shaders de transición y desenfoque, lectura de vuelta de texturas y exportación DMA-BUF con modificadores de formato DRM. Todo el `unsafe` de Vulkan está aislado aquí detrás de tipos RAII; no depende de Wayland. |
 | `wallflux-colors` | Extracción de color del primer fotograma de una imagen/GIF/vídeo, generación de paletas (asignaciones oscura + clara, compañero base16 de 16 ranuras), el documento JSON de paleta, la caché de paletas direccionada por contenido y el motor de plantillas: compilar, renderizar, escribir, hooks, además del catálogo de plantillas de usuario/sistema (`seed`, `restore`, fallback). |
 | `wallflux` | La capa de aplicación. Es dueña del flujo (fondo → paleta → JSON → plantillas), del demonio JSON-RPC, del archivo de estado duradero y de la CLI. Es el único crate que enlaza ambos motores. |
 
@@ -27,6 +29,20 @@ capa de aplicación encola cada pintado a ese hilo. Dos reafirmaciones posterior
 al cambio, espaciadas por un periodo de asentamiento, corrigen un fotograma que la
 animación de espacios de trabajo del compositor sustituyó por su instantánea
 anterior; repintan con un corte y solo cuando el monitor no muestra ya el destino.
+
+El renderizado y la presentación están separados detrás de
+`render::FrameRenderer`. La implementación CPU es la referencia; la
+implementación GPU (`gpu_render::GpuRenderer` más `wallflux-gpu`) sube los
+fotogramas decodificados una vez, hace el ajuste cover-fit y los fotogramas de
+transición en Vulkan y entrega la textura resultante al backend en vivo. El
+backend en vivo la presenta directamente mediante un DMA-BUF con triple búfer
+(`zwp_linux_dmabuf_v1`, sincronización explícita `linux-drm-syncobj-v1` cuando
+está disponible, sincronización implícita DMA-BUF en caso contrario) o, cuando
+no existe un formato/modificador común, mediante lectura de vuelta `wl_shm`.
+`backend::select_graphics` elige el runtime según `[graphics] backend`; `auto`
+solo escoge GPU cuando la presentación DMA-BUF está disponible, y un fallo de
+render GPU cambia el motor al renderizador CPU. La decodificación y la extracción
+de paleta se quedan en CPU en ambas rutas.
 
 **Motor de color.** Responde dos preguntas sin ningún conocimiento del escritorio:
 *qué colores implica esta imagen* y *qué archivos de texto deben escribirse para

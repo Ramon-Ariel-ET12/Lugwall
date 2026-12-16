@@ -29,6 +29,35 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   renderizado estable de cada efecto animado a 1080p, 1440p y 4K con fotogramas
   sintéticos. Ejecútalo con
   `cargo run --release -p wallflux-wallpaper --example transition_bench`.
+- Renderizado y presentación de fondos acelerados por hardware detrás de un nuevo
+  ajuste `[graphics] backend = "auto" | "cpu" | "gpu"` (sobrescribible con
+  `WALLFLUX_GRAPHICS_BACKEND`). El nuevo crate opcional `wallflux-gpu` usa Vulkan
+  cargado dinámicamente (`ash`) para renderizar el ajuste cover-fit (Lanczos3 /
+  Triangle), todos los efectos de transición, la preparación del desenfoque y
+  copias de texturas, con todo el `unsafe` de Vulkan aislado detrás de tipos RAII.
+- Presentación DMA-BUF mediante `zwp_linux_dmabuf_v1` con modificadores de formato
+  DRM negociados (sin vuelta por CPU; una copia GPU por fotograma presentado al
+  búfer exportado), ranuras con triple búfer, sincronización explícita mediante
+  `linux-drm-syncobj-v1` cuando el compositor y la línea temporal DRM lo soportan,
+  y sincronización DMA-BUF implícita en caso contrario. Si no hay un
+  formato/modificador común, el renderizado GPU vuelve a lectura `wl_shm`; `auto`
+  selecciona el backend CPU en su lugar y registra el motivo.
+- Diagnóstico gráfico en `wallflux status` y en el resultado IPC `status`: un
+  nuevo objeto aditivo `graphics` informa backend solicitado/seleccionado, API,
+  dispositivo, método de presentación, capacidades y motivo de respaldo. El
+  estado legible añade una línea `graphics:`.
+- El respaldo CPU sigue siendo la implementación de referencia: `auto` usa GPU
+  solo cuando la presentación DMA-BUF está disponible, un fallo de render GPU en
+  ejecución cambia el motor de vuelta a CPU, y la decodificación de imágenes y la
+  extracción de paleta permanecen en código CPU compartido, así que las paletas
+  son idénticas en ambos backends.
+- Pruebas de equivalencia CPU/GPU (`gpu_correctness`, `engine_graphics`) que
+  cubren escala, todos los efectos y direcciones, curvas de suavizado, manejo de
+  alfa, ida y vuelta de modificadores DMA-BUF y respaldo tras pérdida simulada
+  del dispositivo; además, ejemplos de benchmark en release `graphics_bench`
+  (escala CPU vs GPU, transiciones, transferencias, lectura de vuelta, pintado de
+  extremo a extremo, inicialización y renderizado sostenido) y `palette_bench`
+  (por qué la extracción de paleta se queda en CPU).
 
 ### Cambiado
 
@@ -41,6 +70,18 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   explícito, una previsualización y un cambio de espacio de trabajo. La clave
   `switch_transition` añadida en 0.2.2 se ha eliminado; `transition: "none"`
   sigue haciendo un corte.
+
+- `wallflux-wallpaper` renderiza ahora a través de un trait `FrameRenderer`
+  neutral respecto al backend (referencia CPU y adaptador GPU) y comparte los
+  fotogramas de entrada de las transiciones sin copia. La característica
+  empaquetada `live` activa el soporte GPU; las compilaciones solo CPU siguen
+  disponibles y cambiar `graphics.backend` exige reiniciar el demonio
+  (`daemon.reload` conserva el renderizador en marcha).
+- `wallflux status` imprime el backend gráfico seleccionado y el método de
+  presentación; `--json` y la respuesta IPC `status` incluyen el objeto
+  `graphics` completo.
+- La extracción de paleta y la decodificación de imágenes estáticas se quedan
+  solo en CPU y son compartidas por ambos backends gráficos.
 
 ### Eliminado
 
@@ -80,6 +121,9 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 - Las sumas de comprobación de `wallflux-bin` vuelven a `SKIP` para un árbol sin
   publicar, y el trabajo de recursos de publicación nombra ese error en lugar de
   fallar por una descarga ausente.
+- Los paquetes de Arch dependen de `vulkan-icd-loader` y listan `vulkan-radeon`,
+  `vulkan-intel` y `vulkan-nouveau` como dependencias opcionales para la
+  aceleración GPU; `packaging/config.toml.example` documenta `[graphics]`.
 
 ## [0.2.2] - 2026-12-10
 

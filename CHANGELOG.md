@@ -23,6 +23,33 @@ Version 0.2.3 is in the tree but not tagged yet.
   preparation and steady-state rendering for every animated effect at
   1080p, 1440p and 4K using synthetic frames. Run it with
   `cargo run --release -p wallflux-wallpaper --example transition_bench`.
+- Hardware-accelerated wallpaper rendering and presentation behind a new
+  `[graphics] backend = "auto" | "cpu" | "gpu"` setting (environment override
+  `WALLFLUX_GRAPHICS_BACKEND`). The new optional `wallflux-gpu` crate uses
+  dynamically loaded Vulkan (`ash`) to render cover-fit scaling (Lanczos3 /
+  Triangle), every transition effect, blur preparation and texture copies,
+  with all Vulkan `unsafe` isolated behind RAII types.
+- DMA-BUF presentation through `zwp_linux_dmabuf_v1` with negotiated DRM format
+  modifiers (no CPU round trip; one GPU copy per presented frame into the
+  exported buffer), triple-buffered slots, explicit synchronization via
+  `linux-drm-syncobj-v1` when the compositor and DRM timeline support it, and
+  implicit DMA-BUF synchronization otherwise. When no shared format/modifier is
+  available, GPU rendering falls back to `wl_shm` readback; `auto` selects the
+  CPU backend instead and records the reason.
+- Graphics diagnostics in `wallflux status` and the `status` IPC result: a new
+  additive `graphics` object reports requested/selected backend, API, device,
+  presentation method, capabilities and fallback reason. The human-readable
+  status adds a `graphics:` line.
+- CPU fallback remains the reference implementation: `auto` uses GPU only when
+  DMA-BUF presentation is available, a runtime GPU render failure switches the
+  engine back to CPU, and image decoding plus palette extraction stay on shared
+  CPU code so palettes are identical on both backends.
+- CPU/GPU equivalence tests (`gpu_correctness`, `engine_graphics`) covering
+  scaling, all effects and directions, easing curves, alpha handling, DMA-BUF
+  modifier round-trips and simulated device-loss fallback, plus release
+  benchmark examples `graphics_bench` (CPU vs GPU scaling, transitions,
+  transfers, readback, end-to-end paint, initialization and sustained rendering)
+  and `palette_bench` (why palette extraction stays on CPU).
 
 ### Changed
 
@@ -33,6 +60,16 @@ Version 0.2.3 is in the tree but not tagged yet.
 - `[wallpaper] transition` is the animation of every paint again: an explicit
   `set`, a preview and a workspace switch. The `switch_transition` key added in
   0.2.2 has been removed; `transition: "none"` still snaps.
+- `wallflux-wallpaper` now renders through a backend-neutral `FrameRenderer`
+  trait (CPU reference and GPU adapter) and shares transition input frames
+  zero-copy. The packaged `live` feature enables GPU support; CPU-only builds
+  remain available and `graphics.backend` changes require a daemon restart
+  (`daemon.reload` keeps the running renderer).
+- `wallflux status` prints the selected graphics backend and presentation
+  method; `--json` and the `status` IPC reply include the full `graphics`
+  object.
+- Palette extraction and still-image decoding remain CPU-only and are shared by
+  both graphics backends.
 
 ### Removed
 
@@ -70,6 +107,9 @@ Version 0.2.3 is in the tree but not tagged yet.
 - `wallflux-bin` checksums are reset to `SKIP` for an unreleased tree, and the
   release-assets job names that mistake instead of failing on a missing
   download.
+- The Arch packages depend on `vulkan-icd-loader` and list `vulkan-radeon`,
+  `vulkan-intel` and `vulkan-nouveau` as optional dependencies for GPU
+  acceleration; `packaging/config.toml.example` documents `[graphics]`.
 
 ## [0.2.2] - 2026-12-10
 

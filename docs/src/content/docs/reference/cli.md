@@ -83,7 +83,7 @@ wallflux daemon run --foreground   # stay attached (the user unit, debugging)
 wallflux daemon restart        # stop if running, then start
 wallflux daemon status
 wallflux daemon stop
-wallflux status                # engines, degraded state, last chain
+wallflux status                # engines, graphics backend, degraded state, last chain
 wallflux reload                # re-read config.toml and repaint
 wallflux events [--event palette.changed]
 ```
@@ -105,6 +105,10 @@ wallflux config get            # every key with its origin
 wallflux config get palette.scheme
 wallflux config path           # the configuration file in use
 ```
+
+`wallflux status` also prints a `graphics:` line with the selected renderer,
+device and presentation method; `--json` returns the full `graphics` object
+documented in the [IPC reference](../../reference/ipc/#methods).
 
 ## Global flags
 

@@ -28,6 +28,42 @@ plan; es la frontera actual.
   él, no se pueden extraer los colores de un vídeo (el error nombra `ffmpeg`); los
   GIF se decodifican internamente y no necesitan nada.
 
+## Aceleración por hardware
+
+- **El renderizado GPU necesita un cargador de Vulkan y un controlador de
+  hardware.** La compilación empaquetada incluye el backend GPU;
+  `graphics.backend = "cpu"` nunca lo inicializa, y una compilación sin las
+  características `live`/`gpu` se queda solo en CPU. Los rasterizadores por
+  software (`llvmpipe`/`lavapipe`) se rechazan; si faltan controlador,
+  dispositivo o cargador de Vulkan, `auto` vuelve a CPU (con un motivo) y `gpu`
+  falla el arranque con un error claro.
+- **La presentación DMA-BUF depende del soporte del compositor.** La ruta GPU
+  negocia formatos `zwp_linux_dmabuf_v1` y modificadores de formato DRM; un
+  compositor sin el protocolo o sin un modificador común recibe una lectura de
+  vuelta `wl_shm` (`gpu` explícito, más lento) o el backend CPU (`auto`). La
+  sincronización explícita requiere `linux-drm-syncobj-v1` y soporte de timeline
+  syncobj DRM; en caso contrario se usa la sincronización DMA-BUF implícita con
+  `wl_buffer.release`.
+- **La decodificación y la extracción de paleta son solo CPU.** El backend GPU
+  acelera el ajuste cover-fit, el renderizado de transiciones, la preparación del
+  desenfoque y la presentación DMA-BUF; la decodificación PNG/JPEG/GIF y la
+  extracción de paleta son código CPU compartido, así que las paletas son
+  idénticas en ambos backends. La paleta muestrea una miniatura de 160 px donde
+  una transferencia a GPU costaría más que `pick_source()`.
+- **`graphics.backend` se elige al arrancar el demonio.** `daemon.reload`
+  actualiza fondos, paleta y plantillas pero conserva el renderizador en marcha;
+  reinicia el demonio tras cambiar el backend. Un fallo de render GPU en
+  ejecución pasa al renderizador CPU hasta reiniciar; un fallo de presentación
+  DMA-BUF desactiva DMA-BUF en esa salida (se queda en lectura `wl_shm`).
+- **Hardware verificado frente a teórico.** La presentación GPU en vivo, todos los
+  efectos de transición y la sincronización explícita se verificaron en Hyprland
+  0.57.2 con una iGPU AMD Radeon Vega (RADV RENOIR, Mesa 26.3.2, Vulkan 1.4.363,
+  con modificadores `linux-dmabuf` v3 y `linux-drm-syncobj` anunciados). Otros controladores Vulkan
+  de Mesa o del fabricante y compositores wlroots están soportados por las mismas
+  rutas negociadas pero no se ejercieron manualmente aquí; las pruebas de
+  corrección GPU se ejecutan contra el hardware local y se omiten si no hay GPU
+  física (la CI no tiene cabecera gráfica).
+
 ## Color y temas
 
 - **La paleta es una construcción propia de estilo Material de Wallflux**, no una
@@ -83,7 +119,24 @@ plan; es la frontera actual.
 - Cada plantilla incluida se renderiza en CI contra una paleta real
   (`crates/wallflux-colors/tests/shipped_templates.rs`), así que una errata en el
   conjunto por defecto no puede publicarse.
+- La equivalencia CPU/GPU está cubierta por pruebas condicionadas al hardware:
+  `gpu_correctness` comprueba escala (ampliación Lanczos3, reducción Triangle,
+  recorte, tamaños impares y un caso 1080p), todos los efectos y direcciones,
+  curvas de suavizado, manejo de alfa, extremos exactos y máscaras de círculo
+  exactas en varios tamaños/progresos; las pruebas de `wallflux-gpu` cubren ida y
+  vuelta de modificadores DMA-BUF, entradas inválidas, texturas de otro
+  dispositivo/alias, lectura concurrente, errores de pérdida de dispositivo y
+  ciclo de vida de recursos; las pruebas unitarias de `live.rs` cubren el conteo
+  de ranuras implícitas/explícitas; `engine_graphics` cubre pintado GPU sin
+  cabecera, CPU multi-monitor y vuelta a CPU tras fallos GPU simulados (cover-fit
+  y transición). Las tolerancias son como máximo un nivel de 8 bits de diferencia
+  en remuestreo/efectos de coma flotante (MAE < 0,5 escala, < 0,05 transiciones).
+  El hardware se omite si falta, así que la CI sin cabecera no afirma validación
+  GPU.
 - El comportamiento en vivo del backend layer-shell (píxeles reales) no puede
-  cubrirse con la suite: necesita un compositor en ejecución. Se verificó
-  manualmente en Hyprland (pintado, transiciones, cambio por espacio de trabajo,
-  reproducción de vídeo con `mpvpaper`).
+  cubrirse con la suite hermética: necesita un compositor en ejecución. Se
+  verificó manualmente en Hyprland 0.57.2 / AMD RADV: pintado CPU por `wl_shm`,
+  transiciones, cambio por espacio de trabajo, reproducción de vídeo con
+  `mpvpaper`, y la ruta GPU DMA-BUF con sincronización explícita
+  (`examples/live_gpu_smoke.rs`, que afirma el modo de presentación
+  seleccionado, y el bloque `graphics` del estado del demonio).

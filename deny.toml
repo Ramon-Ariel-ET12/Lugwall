@@ -14,6 +14,7 @@ allow = [
   "Unlicense",
   "Zlib",
   "0BSD",
+  "ISC",
   "Apache-2.0 WITH LLVM-exception",
 ]
 confidence-threshold = 0.8

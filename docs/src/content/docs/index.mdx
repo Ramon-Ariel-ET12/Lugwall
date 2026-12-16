@@ -38,10 +38,11 @@ Latest changes across releases and the unreleased tree, newest first.
       unreleased: true,
       categories: [
         { label: 'Added', tone: 'added' },
+        { label: 'Changed', tone: 'changed' },
         { label: 'Fixed', tone: 'fixed' },
       ],
       summary:
-        'New zoom, blur, wipe, circle and split transitions, an easing setting, per-monitor paint cancellation, and one paint per workspace switch again.',
+        'GPU acceleration with Vulkan shaders and DMA-BUF presentation, new transitions and easing, a graphics backend setting and status diagnostics, per-monitor paint cancellation and one paint per workspace switch.',
       href: 'changelog/',
     },
     {
@@ -103,8 +104,8 @@ wallpaper engine → color palette → palette.json → your templates
     errors, hooks and a user/system catalog. [Template reference](./guides/templates/)
   </Card>
   <Card title="Architecture" icon="setting">
-    Four crates, two independent engines and a thin application layer.
-    [System overview](./architecture/overview/)
+    Five crates, two independent engines, an optional GPU backend and a thin
+    application layer. [System overview](./architecture/overview/)
   </Card>
 </CardGrid>
 

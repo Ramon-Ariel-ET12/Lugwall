@@ -117,6 +117,138 @@ cambio una vez; las reafirmaciones posteriores del demonio usan un corte y se
 omiten cuando el monitor ya muestra el destino.
 :::
 
+## Aceleración por hardware
+
+```toml
+[graphics]
+backend = "auto"   # auto | cpu | gpu
+```
+
+`WALLFLUX_GRAPHICS_BACKEND` sobrescribe la clave. La compilación empaquetada
+incluye el backend GPU; una compilación solo CPU sigue renderizando todos los
+efectos.
+
+- `auto` selecciona la GPU solo cuando están disponibles a la vez el renderizado
+  por hardware y la presentación DMA-BUF (sin vuelta por CPU). Si no se encuentra una GPU
+  física, falta Vulkan, el dispositivo es un rasterizador por software o el
+  compositor no anuncia ningún formato/modificador DMA-BUF común, se ejecuta el
+  backend CPU y el motivo se informa en `wallflux status --json` dentro de
+  `graphics.fallback_reason`.
+- `cpu` nunca carga Vulkan y escribe fotogramas por `wl_shm` como antes.
+- `gpu` exige una GPU física. Si falla la inicialización, el demonio informa un
+  error claro al arrancar en lugar de fingir aceleración. Si al compositor le
+  falta un formato DMA-BUF compartido, la GPU renderiza igualmente y cada
+  fotograma se lee de vuelta para presentarlo por `wl_shm`;
+  `graphics.presentation` lo indica.
+
+El backend se elige al arrancar el demonio. `wallflux reload` actualiza la
+configuración de fondos, paleta y plantillas pero conserva el renderizador en
+marcha; reinicia el demonio tras cambiar `graphics.backend`.
+
+### Qué se ejecuta en la GPU
+
+- Ajuste cover-fit: el mismo recorte central y filtros que la ruta CPU
+  (Lanczos3 al ampliar, Triangle al reducir), en dos pasadas separables en VRAM.
+- Todos los efectos de transición (`slide`, `fade`, `zoom`, `blur`, `wipe`,
+  `circle`, `split`) y la preparación única del desenfoque, renderizados desde
+  texturas GPU a un destino GPU.
+- Presentación: cuando el compositor admite `zwp_linux_dmabuf_v1`, la textura
+  renderizada se copia a un DMA-BUF con triple búfer (exportado con un
+  modificador de formato DRM negociado con los formatos anunciados por el
+  compositor) y se adjunta a la superficie layer-shell existente. Los fotogramas
+  nunca vuelven a memoria CPU.
+- Sincronización: si se anuncia `wp_linux_drm_syncobj_manager_v1` y se puede
+  abrir una línea temporal syncobj DRM en el nodo de render de la GPU, el cliente
+  usa puntos de timeline explícitos de adquisición/liberación; en caso contrario
+  usa la sincronización DMA-BUF implícita con seguimiento de ranuras por
+  `wl_buffer.release`.
+- La decodificación de imágenes y la extracción de paleta se quedan en la CPU:
+  la decodificación es la etapa de entrada compartida y el trabajo de paleta
+  corre sobre una miniatura de 160 px, donde una transferencia a GPU costaría más
+  que la propia computación. Por eso ambos backends producen paletas idénticas.
+- Los cortes presentan directamente el fotograma entrante. Las transiciones
+  animadas renderizan cada fotograma en el destino de trabajo (incluido el
+  fotograma entrante exacto al final de la línea temporal) y después lo copian al
+  búfer de presentación DMA-BUF; no hay lectura de vuelta a CPU, pero cada
+  fotograma animado hace una copia GPU a GPU por capa.
+
+La salida GPU coincide con la referencia CPU dentro del redondeo: los
+fotogramas de escala y transición difieren como máximo en un nivel de 8 bits en
+las pruebas hasta 1080p (`max <= 1`, error absoluto medio inferior a 0,5 en
+escala y 0,05 en transiciones); los extremos y las máscaras de círculo son
+exactos.
+
+### Diagnóstico y fallos
+
+`wallflux status --json` incluye un objeto `graphics`:
+
+```json
+{
+  "requested": "auto",
+  "selected": "gpu",
+  "api": "vulkan",
+  "device": "AMD Radeon Graphics (RADV RENOIR)",
+  "device_type": "integrated_gpu",
+  "presentation": "dmabuf (explicit sync)",
+  "dmabuf": true,
+  "explicit_sync": true,
+  "capabilities": {
+    "scaling": true, "transitions": true, "blur": true,
+    "dmabuf_export": true, "explicit_sync": true
+  },
+  "fallback_reason": null
+}
+```
+
+`presentation` es uno de `dmabuf (explicit sync)`, `dmabuf (implicit sync)`,
+`wl_shm`, `wl_shm (gpu readback)`, `headless` o `headless (gpu readback)`. El
+`wallflux status` legible imprime `graphics: …` con el renderizador seleccionado
+y el método de presentación.
+
+Si un renderizado GPU falla después del arranque (por ejemplo, pérdida del
+dispositivo), el motor registra el error, limpia sus fotogramas GPU en caché y
+repinta con el renderizador CPU; `graphics.selected` pasa a `cpu` y
+`fallback_reason` guarda el error. Si la presentación DMA-BUF falla en una
+salida, esa salida pasa a lectura de vuelta `wl_shm` y se queda ahí. Los fallos
+de asignación y los modificadores no soportados nunca abortan un pintado.
+
+### Requisitos y solución de problemas
+
+- Un cargador de Vulkan (`libvulkan.so.1`) y un controlador Vulkan de hardware
+  funcional (Mesa RADV/ANV o el controlador del fabricante). Los rasterizadores
+  por software `llvmpipe`/`lavapipe` de Mesa se rechazan.
+- Un compositor wlroots que exponga `zwlr_layer_shell_v1`, opcionalmente
+  `zwp_linux_dmabuf_v1` versión 3 (modificadores de formato DRM) para DMA-BUF en
+  GPU; servidores antiguos vuelven al backend CPU en `auto` o a lectura `wl_shm`
+  en `gpu`. La sincronización explícita necesita además `linux-drm-syncobj-v1` y
+  soporte de timeline syncobj DRM.
+- `graphics.backend = "gpu"` falla al arrancar si no hay una GPU física
+  utilizable; usa `auto` o `cpu` para seguir en CPU.
+- Si `status` muestra `selected: "cpu"` inesperadamente, lee
+  `fallback_reason`: las causas habituales son un controlador Vulkan ausente, un
+  dispositivo solo software, un compositor sin `linux-dmabuf` o ningún
+  modificador de formato DRM común.
+- Fuerza la ruta CPU en cualquier momento con `WALLFLUX_GRAPHICS_BACKEND=cpu`.
+
+:::note
+Medido en la máquina de desarrollo (Ryzen 5 5600G, Radeon Vega/RADV, Hyprland
+0.57.2): el ajuste cover-fit es aproximadamente 3,7–14,4× más rápido en GPU
+incluyendo la subida de la fuente, las transiciones hasta ~10× más rápidas a 4K y
+en desenfoque, el pintado de extremo a extremo ~1,1×/1,7×/1,7× más rápido a
+1080p/1440p/4K, y un cambio dual 1440p+1080p ~1,35× más rápido. Los fotogramas
+simples de `slide`/`wipe`/`split` a 1080p son
+ligeramente más lentos por fotograma en GPU (unos 0,7–0,9×) por la sobrecarga de
+envío/sincronización; `auto` se basa en capacidades (disponibilidad de DMA-BUF),
+no en un heurístico de tamaño por carga, y `cpu` sigue disponible. Los tres
+ejemplos de benchmark son reproducibles:
+
+```bash
+cargo run --release -p wallflux-wallpaper --features live,gpu --example graphics_bench
+cargo run --release -p wallflux-wallpaper --example transition_bench
+cargo run --release -p wallflux-colors --example palette_bench
+```
+:::
+
 ## Cambio de espacio de trabajo
 
 Con Hyprland, el demonio observa
@@ -142,4 +274,6 @@ las imágenes estáticas no se ven afectadas.
 Una compilación sin la característica `live`, o una sesión sin un compositor
 compatible, sigue guardando asignaciones, generando paletas y renderizando
 plantillas, pero nada llega a la pantalla. `wallflux status` informa
-`degraded: true` y nombra el backend del fondo.
+`degraded: true` y nombra el backend del fondo; el bloque `graphics` informa el
+renderizador seleccionado y el método de presentación (por ejemplo `headless` o
+`headless (gpu readback)`).

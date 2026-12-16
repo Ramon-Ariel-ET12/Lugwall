@@ -10,6 +10,9 @@ rust-version.workspace = true
 # Live layer-shell presentation. Off by default so the default build needs no
 # Wayland system libraries; the daemon degrades gracefully without it.
 live = ["dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:tempfile"]
+# Hardware rendering and DMA-BUF presentation (Vulkan via ash, loaded at
+# runtime; no system development libraries are required to build).
+gpu = ["dep:wallflux-gpu"]
 
 [dependencies]
 # `malloc_trim` after a Lanczos upscale: the `image` crate's float
@@ -25,6 +28,7 @@ image.workspace = true
 sha2.workspace = true
 tempfile = { version = "3", optional = true }
 wayland-client = { version = "0.31", optional = true }
-wayland-protocols = { version = "0.32", features = ["client", "unstable"], optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"], optional = true }
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
 wallflux-core = { path = "../wallflux-core" }
+wallflux-gpu = { path = "../wallflux-gpu", optional = true }

@@ -10,8 +10,8 @@ pub mod media;
 pub mod paths;
 
 pub use config::{
-    Config, ConfigError, EasingKind, PaletteSection, TemplateSection, ThemeSection, TransitionKind,
-    VariantMode, WallpaperSection,
+    Config, ConfigError, EasingKind, GraphicsKind, GraphicsSection, PaletteSection,
+    TemplateSection, ThemeSection, TransitionKind, VariantMode, WallpaperSection,
 };
 pub use media::{is_animated_media, media_kind, MediaKind};
 pub use paths::{

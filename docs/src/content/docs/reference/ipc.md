@@ -43,13 +43,45 @@ stage is reported through the `pipeline.failed` event with `stage:"color"`).
 | `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restores the assignment) |
 | `theme.get` | — | `{variant, override, variant_mode}` |
 | `theme.set` | `{variant: "dark"\|"light"\|"auto"}` | `{variant, applied, resolved, override}` |
-| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, last_pipeline{…}}` |
+| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, graphics{…}, last_pipeline{…}}` |
 | `cache.info` | — | `{palette{entries,bytes}, posters{…}, palette_json{path,bytes}, state_bytes}` |
 | `cache.clear` | `{scope: "palette"\|"posters"\|"all"}` | `{removed}` |
 | `daemon.reload` | — | `{ok}` |
 | `daemon.quit` | — | `{ok}` (reply first, then shutdown) |
 | `events.subscribe` | `{events?:[…]}` (empty = all) | `{subscribed:true}`, then notifications |
 | `ping` | — | `{pong:true}` |
+
+`status.graphics` reports the selected rendering backend without changing any
+existing field:
+
+```json
+{
+  "requested": "auto",
+  "selected": "gpu",
+  "api": "vulkan",
+  "device": "AMD Radeon Graphics (RADV RENOIR)",
+  "device_type": "integrated_gpu",
+  "vendor_id": 4098,
+  "device_id": 5688,
+  "driver_version": "26.3.2",
+  "presentation": "dmabuf (explicit sync)",
+  "dmabuf": true,
+  "explicit_sync": true,
+  "capabilities": {
+    "scaling": true, "transitions": true, "blur": true,
+    "dmabuf_export": true, "explicit_sync": true
+  },
+  "fallback_reason": null
+}
+```
+
+`selected` is `cpu` or `gpu`; `presentation` identifies the frame path
+(`dmabuf (explicit sync)`, `dmabuf (implicit sync)`, `wl_shm`,
+`wl_shm (gpu readback)`, `headless` or `headless (gpu readback)`).
+`fallback_reason` explains an `auto` fallback or a runtime switch back to CPU.
+The fields for a CPU selection are present with `api`/`device` as `null` and
+the capabilities `false`. `daemon.reload` does not switch the renderer; restart
+the daemon to apply a changed `graphics.backend`.
 
 `wallpaper.set` with `wallpaper_only` paints and assigns without generating a
 palette or rendering templates, and publishes no `palette.changed` /

@@ -32,6 +32,9 @@ transition = "slide"                      # slide | fade | zoom | blur | wipe | 
 duration_ms = 200                         # 50..2000 ms
 easing = "ease-out"                       # linear | ease-in | ease-out | ease-in-out
 
+[graphics]
+backend = "auto"                          # auto | cpu | gpu
+
 [palette]
 scheme = ""                               # "" = por defecto; vibrant | expressive
                                           # | neutral | monochrome
@@ -68,6 +71,7 @@ Un `wallflux theme set dark|light` explícito (servido por el demonio) sobrescri
 | `WALLFLUX_CONFIG` | Ruta del archivo de configuración. |
 | `WALLFLUX_TRANSITION` | `slide` \| `fade` \| `zoom` \| `blur` \| `wipe` \| `circle` \| `split` \| `none` (alias `cut`). |
 | `WALLFLUX_EASING` | `linear` \| `ease-in` \| `ease-out` \| `ease-in-out`. |
+| `WALLFLUX_GRAPHICS_BACKEND` | `auto` \| `cpu` \| `gpu`. |
 | `WALLFLUX_VARIANT_MODE` | `auto` \| `dark` \| `light`. |
 | `WALLFLUX_WALLPAPER_DIR` | Directorio de fondos. |
 | `WALLFLUX_TEMPLATES_DIR` | Directorio de plantillas del usuario. |
@@ -88,6 +92,24 @@ versiones anteriores; `ease-in-out` es simétrica y `linear` desactiva la curva.
 del efecto y el envío síncrono al backend añaden latencia de finalización.
 Consulta [Transiciones](../../guides/wallpapers/#transiciones) para el modelo de
 tiempos.
+
+`graphics.backend` elige el renderizado y la presentación del fondo:
+
+- `auto` (por defecto) usa el backend GPU solo cuando están disponibles el
+  renderizado por hardware **y** la presentación DMA-BUF sin vuelta por CPU. En caso
+  contrario usa el backend CPU y registra el motivo en
+  `wallflux status --json` (`graphics.fallback_reason`).
+- `cpu` fuerza el renderizador CPU y nunca inicializa Vulkan.
+- `gpu` exige una GPU por hardware; un fallo de inicialización es un error de
+  arranque. Si el compositor no comparte ningún formato DMA-BUF utilizable,
+  renderiza igualmente en GPU y presenta mediante lectura de vuelta `wl_shm`,
+  indicado en `graphics.presentation`.
+
+La extracción de paleta y la decodificación de imágenes se quedan en la CPU
+para ambos backends. El backend gráfico se elige al arrancar el demonio;
+`wallflux reload` no lo sustituye (reinicia el demonio tras cambiar
+`graphics.backend`). Consulta
+[Aceleración por hardware](../../guides/wallpapers/#aceleración-por-hardware).
 
 :::caution
 `pre_hook` y `post_hook` se ejecutan con `sh -c`, agotan su tiempo a los 10

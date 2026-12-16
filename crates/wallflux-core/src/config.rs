@@ -121,6 +121,48 @@ impl EasingKind {
     }
 }
 
+/// Graphics execution backend for wallpaper rendering.
+///
+/// `Auto` prefers hardware acceleration only when the complete path can stay
+/// on the GPU (rendering and DMA-BUF presentation); `Cpu` never initializes a
+/// GPU; `Gpu` requires a hardware GPU and reports a clear error when it cannot
+/// be initialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicsKind {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+impl GraphicsKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+}
+
+/// Hardware acceleration selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(default)]
+pub struct GraphicsSection {
+    /// auto | cpu | gpu
+    pub backend: GraphicsKind,
+}
+
 /// Which palette variant a generated theme uses.
 ///
 /// `Auto` follows the wallpaper (a dark image yields the dark assignments);
@@ -263,6 +305,8 @@ struct Provenance {
 pub struct Config {
     #[serde(default)]
     pub wallpaper: WallpaperSection,
+    #[serde(default)]
+    pub graphics: GraphicsSection,
     #[serde(default)]
     pub palette: PaletteSection,
     #[serde(default)]
@@ -436,9 +480,10 @@ impl Config {
     /// Apply `$WALLFLUX_*` overrides on top of the file.
     ///
     /// Supported: `WALLFLUX_TRANSITION`, `WALLFLUX_EASING`,
-    /// `WALLFLUX_VARIANT_MODE`, `WALLFLUX_WALLPAPER_DIR` (`WALLFLUX_CONFIG`
-    /// picks the file itself, `WALLFLUX_TEMPLATES_DIR` the user template
-    /// directory). A bad value is reported, not silently ignored.
+    /// `WALLFLUX_GRAPHICS_BACKEND`, `WALLFLUX_VARIANT_MODE`,
+    /// `WALLFLUX_WALLPAPER_DIR` (`WALLFLUX_CONFIG` picks the file itself,
+    /// `WALLFLUX_TEMPLATES_DIR` the user template directory). A bad value is
+    /// reported, not silently ignored.
     pub fn apply_env(&mut self) {
         let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
         if let Some(v) = env("WALLFLUX_TRANSITION") {
@@ -462,6 +507,17 @@ impl Config {
                 }
                 None => eprintln!(
                     "wallflux: ignoring WALLFLUX_EASING={v:?} (expected linear|ease-in|ease-out|ease-in-out)"
+                ),
+            }
+        }
+        if let Some(v) = env("WALLFLUX_GRAPHICS_BACKEND") {
+            match GraphicsKind::parse(&v) {
+                Some(kind) => {
+                    self.graphics.backend = kind;
+                    self.provenance.env_keys.insert("graphics.backend".into());
+                }
+                None => eprintln!(
+                    "wallflux: ignoring WALLFLUX_GRAPHICS_BACKEND={v:?} (expected auto|cpu|gpu)"
                 ),
             }
         }
@@ -515,6 +571,10 @@ impl Config {
         put(
             "wallpaper.easing",
             self.wallpaper.easing.as_str().to_string(),
+        );
+        put(
+            "graphics.backend",
+            self.graphics.backend.as_str().to_string(),
         );
         put(
             "palette.scheme",
@@ -581,6 +641,25 @@ mod tests {
         assert_eq!(cfg.wallpaper.duration_ms, 200);
         assert_eq!(cfg.wallpaper.easing, EasingKind::EaseOut);
         assert_eq!(cfg.theme.variant_mode, VariantMode::Auto);
+        assert_eq!(cfg.graphics.backend, GraphicsKind::Auto);
+    }
+
+    #[test]
+    fn graphics_backend_parses_and_validates() {
+        for (text, kind) in [
+            ("auto", GraphicsKind::Auto),
+            ("cpu", GraphicsKind::Cpu),
+            ("gpu", GraphicsKind::Gpu),
+        ] {
+            assert_eq!(GraphicsKind::parse(text), Some(kind), "{text}");
+            let cfg: Config = toml::from_str(&format!("[graphics]\nbackend = \"{text}\"\n"))
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(cfg.graphics.backend, kind);
+            assert!(cfg.validate().is_ok(), "{text}");
+        }
+        assert!(toml::from_str::<Config>("[graphics]\nbackend = \"vulkan\"\n").is_err());
+        let cfg: Config = toml::from_str("[wallpaper]\ntransition = \"fade\"\n").unwrap();
+        assert_eq!(cfg.graphics.backend, GraphicsKind::Auto);
     }
 
     #[test]
@@ -739,13 +818,16 @@ mod tests {
         std::env::set_var("WALLFLUX_TRANSITION", "cut");
         std::env::set_var("WALLFLUX_EASING", "linear");
         std::env::set_var("WALLFLUX_VARIANT_MODE", "light");
+        std::env::set_var("WALLFLUX_GRAPHICS_BACKEND", "cpu");
         let cfg = Config::load(&path).unwrap();
         std::env::remove_var("WALLFLUX_TRANSITION");
         std::env::remove_var("WALLFLUX_EASING");
         std::env::remove_var("WALLFLUX_VARIANT_MODE");
+        std::env::remove_var("WALLFLUX_GRAPHICS_BACKEND");
         assert_eq!(cfg.wallpaper.transition, TransitionKind::None);
         assert_eq!(cfg.wallpaper.easing, EasingKind::Linear);
         assert_eq!(cfg.theme.variant_mode, VariantMode::Light);
+        assert_eq!(cfg.graphics.backend, GraphicsKind::Cpu);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -796,6 +878,7 @@ mod tests {
             "palette.cache",
             "theme.variant_mode",
             "theme.templates_dir",
+            "graphics.backend",
         ] {
             assert!(view.contains_key(key), "missing {key}");
         }

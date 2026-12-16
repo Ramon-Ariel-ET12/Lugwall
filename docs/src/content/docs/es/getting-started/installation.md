@@ -28,8 +28,10 @@ Ambos proporcionan y entran en conflicto con `wallflux`. Cualquiera de los dos i
 :::note
 Dependencias opcionales: `mpvpaper` (fondos animados), `ffmpeg` (primer fotograma
 de un vídeo para la paleta), `hyprland` (repintados al cambiar de espacio de
-trabajo). Si falta una herramienta solo se desactiva ese paso; se informa, nunca
-es fatal.
+trabajo) y un controlador Vulkan como `vulkan-radeon`, `vulkan-intel` o
+`vulkan-nouveau` (aceleración por hardware; la dependencia `vulkan-icd-loader` se
+instala automáticamente). Si falta una herramienta solo se desactiva ese paso o
+se vuelve a CPU; se informa, nunca es fatal.
 :::
 
 :::caution
@@ -52,14 +54,18 @@ La CI ejecuta `makepkg` para ambos paquetes en cada push.
 
 ## Desde el código fuente
 
-Requisitos: Rust **1.88+**. No se enlaza ninguna biblioteca de Wayland del sistema:
-`wayland-client` usa su backend puro en Rust, así que la característica `live`
-solo necesita libc/libgcc en tiempo de ejecución.
+Requisitos: Rust **1.88+**. No se enlaza ninguna biblioteca de Wayland ni Vulkan del
+sistema en tiempo de compilación: `wayland-client` usa su backend puro en Rust y
+el backend GPU (`ash`) carga `libvulkan.so.1` dinámicamente en tiempo de
+ejecución, así que la característica `live` solo necesita libc/libgcc en tiempo de
+ejecución (más un cargador y controlador Vulkan para la aceleración GPU; sin
+Vulkan, `auto` vuelve a CPU).
 
 ```bash
 cargo build --workspace                     # ambos binarios, modo degradado
-cargo build -p wallflux --features live     # + backend layer-shell en vivo
-cargo test --workspace --all-features       # también compila el backend live
+cargo build -p wallflux --features live     # + backends layer-shell y GPU en vivo
+cargo build -p wallflux --features gpu      # + renderizador GPU solo (sin cabecera)
+cargo test --workspace --all-features       # también compila los backends live/GPU
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```

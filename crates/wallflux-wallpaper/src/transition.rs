@@ -12,6 +12,9 @@
 //! plugin system: adding one means adding a variant, a name, a render arm and
 //! tests.
 
+use std::ops::Deref;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// Available effects.
@@ -180,6 +183,24 @@ struct Axis {
     frac: u16,
 }
 
+/// Pixel storage for one transition input: borrowed slices for the
+/// benchmark/standalone API, shared `Arc<Vec<u8>>` for engine frame caches.
+enum Pixels<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl Deref for Pixels<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 /// A transition prepared for one animation.
 ///
 /// Construct it once with the old and new frames, call [`Self::prepare`] before
@@ -188,8 +209,8 @@ struct Axis {
 /// but the engine prepares explicitly so the first frame is not delayed by
 /// effect setup.
 pub struct Transition<'a> {
-    old: &'a [u8],
-    new: &'a [u8],
+    old: Pixels<'a>,
+    new: Pixels<'a>,
     width: usize,
     height: usize,
     effect: Effect,
@@ -217,8 +238,39 @@ impl<'a> Transition<'a> {
         easing: Easing,
     ) -> Self {
         Self {
-            old,
-            new,
+            old: Pixels::Borrowed(old),
+            new: Pixels::Borrowed(new),
+            width: width as usize,
+            height: height as usize,
+            effect,
+            direction,
+            easing,
+            prepared: false,
+            blurred_old: None,
+            blur_x: Vec::new(),
+            blur_y: Vec::new(),
+            zoom_x: Vec::new(),
+            zoom_y: Vec::new(),
+            circle_dx2: Vec::new(),
+            row_scratch: Vec::new(),
+        }
+    }
+
+    /// Like [`Self::new`], but the inputs are shared engine frame buffers.
+    /// Keeps the zero-copy path for the CPU renderer without extending any
+    /// borrow lifetime.
+    pub fn new_shared(
+        old: Arc<Vec<u8>>,
+        new: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+        effect: Effect,
+        direction: Direction,
+        easing: Easing,
+    ) -> Transition<'static> {
+        Transition {
+            old: Pixels::Shared(old),
+            new: Pixels::Shared(new),
             width: width as usize,
             height: height as usize,
             effect,
@@ -250,7 +302,7 @@ impl<'a> Transition<'a> {
         let (w, h) = (self.width, self.height);
         match self.effect {
             Effect::Blur => {
-                let (small, bw, bh) = blur_small(self.old, w, h);
+                let (small, bw, bh) = blur_small(&self.old, w, h);
                 fill_axis(&mut self.blur_x, w, bw, |x| {
                     (x as f64 + 0.5) * bw as f64 / w as f64 - 0.5
                 });
@@ -304,24 +356,24 @@ impl<'a> Transition<'a> {
         debug_assert_eq!(out.len(), pixels);
         let t = self.easing.apply(progress);
         if self.effect.is_instant() || t >= 1.0 {
-            out.copy_from_slice(self.new);
+            out.copy_from_slice(&self.new);
             return;
         }
         if t <= 0.0 {
-            out.copy_from_slice(self.old);
+            out.copy_from_slice(&self.old);
             return;
         }
         self.prepare();
         match self.effect {
             Effect::Slide => self.render_slide(out, t),
-            Effect::Fade => blend_into(out, self.old, self.new, weight(t)),
+            Effect::Fade => blend_into(out, &self.old, &self.new, weight(t)),
             Effect::Zoom => self.render_zoom(out, t),
             Effect::Blur => self.render_blur(out, t),
             Effect::Wipe => self.render_wipe(out, t),
             Effect::Circle => self.render_circle(out, t),
             Effect::Split => self.render_split(out, t),
             // Handled above.
-            Effect::Cut => out.copy_from_slice(self.new),
+            Effect::Cut => out.copy_from_slice(&self.new),
         }
     }
 
@@ -329,11 +381,11 @@ impl<'a> Transition<'a> {
         let (w, h) = (self.width, self.height);
         let shift = ((t * w as f64).round() as usize).min(w);
         if shift == 0 {
-            out.copy_from_slice(self.old);
+            out.copy_from_slice(&self.old);
             return;
         }
         if shift >= w {
-            out.copy_from_slice(self.new);
+            out.copy_from_slice(&self.new);
             return;
         }
         let row_bytes = w * 4;
@@ -452,11 +504,11 @@ impl<'a> Transition<'a> {
         let blend = weight(t);
         blend_into(
             out,
-            self.old,
+            &self.old,
             self.blurred_old.as_deref().expect("prepared before render"),
             blend,
         );
-        blend_in_place(out, self.new, blend);
+        blend_in_place(out, &self.new, blend);
     }
 }
 

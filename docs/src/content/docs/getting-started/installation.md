@@ -27,8 +27,11 @@ Both provide and conflict with `wallflux`. Either one installs:
 
 :::note
 Optional dependencies: `mpvpaper` (animated wallpapers), `ffmpeg` (a video's
-first frame for the palette), `hyprland` (workspace-aware repaints). A missing
-tool only disables that step; it is reported, never fatal.
+first frame for the palette), `hyprland` (workspace-aware repaints) and a Vulkan
+driver such as `vulkan-radeon`, `vulkan-intel` or `vulkan-nouveau` (hardware
+acceleration; the `vulkan-icd-loader` dependency is installed automatically). A
+missing tool only disables that step or falls back to CPU; it is reported, never
+fatal.
 :::
 
 :::caution
@@ -51,14 +54,17 @@ for both packages on every push.
 
 ## From source
 
-Requirements: Rust **1.88+**. No system Wayland library is linked: `wayland-client`
-uses its pure-Rust backend, so the `live` feature needs only libc/libgcc at
-runtime.
+Requirements: Rust **1.88+**. No system Wayland or Vulkan library is linked at
+build time: `wayland-client` uses its pure-Rust backend and the GPU backend
+(`ash`) loads `libvulkan.so.1` dynamically at runtime, so the `live` feature
+needs only libc/libgcc at runtime (plus a Vulkan loader and driver for GPU
+acceleration; absent Vulkan falls back to CPU in `auto` mode).
 
 ```bash
 cargo build --workspace                     # both binaries, degraded-capable
-cargo build -p wallflux --features live     # + live layer-shell backend
-cargo test --workspace --all-features       # also compiles the live backend
+cargo build -p wallflux --features live     # + live layer-shell and GPU backends
+cargo build -p wallflux --features gpu      # + GPU renderer only (headless)
+cargo test --workspace --all-features       # also compiles the live/GPU backends
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```

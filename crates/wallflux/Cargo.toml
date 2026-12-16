@@ -21,7 +21,9 @@ path = "src/bin/wallfluxd.rs"
 [features]
 # Live layer-shell presentation, forwarded to the wallpaper engine. Enabled by
 # the packaged build; without it the daemon degrades to assignments + colors.
-live = ["wallflux-wallpaper/live"]
+live = ["wallflux-wallpaper/live", "wallflux-wallpaper/gpu"]
+# Explicit GPU-only build (headless GPU rendering/readback).
+gpu = ["wallflux-wallpaper/gpu"]
 
 [dependencies]
 clap.workspace = true

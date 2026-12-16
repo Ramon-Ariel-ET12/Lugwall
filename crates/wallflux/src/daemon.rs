@@ -35,6 +35,30 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn graphics_json(info: &wallflux_wallpaper::render::GraphicsInfo) -> Value {
+    json!({
+        "requested": info.requested,
+        "selected": info.selected,
+        "api": info.api,
+        "device": info.device_name,
+        "device_type": info.device_type,
+        "vendor_id": info.vendor_id,
+        "device_id": info.device_id,
+        "driver_version": info.driver_version,
+        "presentation": info.presentation,
+        "dmabuf": info.dmabuf,
+        "explicit_sync": info.explicit_sync,
+        "capabilities": {
+            "scaling": info.capabilities.scaling,
+            "transitions": info.capabilities.transitions,
+            "blur": info.capabilities.blur,
+            "dmabuf_export": info.capabilities.dmabuf_export,
+            "explicit_sync": info.capabilities.explicit_sync,
+        },
+        "fallback_reason": info.fallback_reason,
+    })
+}
+
 /// Shared daemon state behind the IPC handler.
 pub struct Daemon {
     config_path: PathBuf,
@@ -239,6 +263,7 @@ impl Daemon {
                 "color": stage(&state.last_pipeline.palette),
                 "theme": stage(&state.last_pipeline.theme),
             },
+            "graphics": graphics_json(&self.pipeline.graphics_info()),
             "last_pipeline": {
                 "seq": state.last_pipeline.seq,
                 "wallpaper": {"ok": state.last_pipeline.wallpaper.ok,

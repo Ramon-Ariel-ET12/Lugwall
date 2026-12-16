@@ -270,6 +270,23 @@ fn wallpaper_set_publishes_the_palette_and_renders_templates() {
         Some(status["player"].is_string()),
         "{status}"
     );
+    assert!(
+        matches!(
+            status["graphics"]["selected"].as_str(),
+            Some("cpu") | Some("gpu")
+        ),
+        "{status}"
+    );
+    assert_eq!(status["graphics"]["requested"], json!("auto"));
+    assert!(
+        status["graphics"]["capabilities"]["transitions"].is_boolean(),
+        "{status}"
+    );
+    assert_eq!(
+        status["graphics"]["selected"] == json!("gpu"),
+        status["graphics"]["capabilities"]["transitions"] == json!(true),
+        "{status}"
+    );
 
     let set: Value = c
         .call(

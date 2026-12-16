@@ -141,11 +141,14 @@ impl Pipeline {
         let poster_dir = wallflux_core::paths::cache_dir().join("posters");
         std::fs::create_dir_all(&poster_dir).map_err(|e| e.to_string())?;
 
-        let engine = Engine::open(
+        let runtime = wallflux_wallpaper::backend::select_graphics(config.graphics.backend)?;
+        let engine = Engine::open_with_graphics(
             &config.wallpapers_dir(),
             poster_dir.clone(),
             Arc::new(MpvpaperPlayer::default()),
-            wallflux_wallpaper::backend::default_backend(),
+            runtime.backend,
+            runtime.renderer,
+            runtime.info,
         )
         .map_err(|e| e.to_string())?;
         engine.refresh_sizes();
@@ -263,6 +266,19 @@ impl Pipeline {
 
     pub fn wallpaper_backend_name(&self) -> &'static str {
         self.inner.engine.backend_name()
+    }
+
+    /// Selected graphics backend diagnostics. `requested` follows the live
+    /// configuration (so a reload that changes `graphics.backend` is visible)
+    /// while `selected`/`presentation` describe the running renderer until the
+    /// daemon restarts.
+    pub fn graphics_info(&self) -> wallflux_wallpaper::render::GraphicsInfo {
+        let mut info = self.inner.engine.graphics_info();
+        info.requested = wallflux_wallpaper::locks::lock(&self.inner.config)
+            .graphics
+            .backend
+            .as_str();
+        info
     }
 
     pub fn known_monitors(&self) -> Vec<String> {
