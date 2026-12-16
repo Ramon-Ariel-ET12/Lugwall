@@ -67,19 +67,22 @@ vuelta.
 ## La CLI es dueña del demonio
 
 **Decisión.** `wallflux` es la superficie de comandos, incluidos
-`daemon run|restart|status|stop`. `wallfluxd` solo acepta opciones y nunca un
-comando.
+`daemon run|restart|status|stop`, y es el único ejecutable. El demonio se ejecuta
+como el mismo ejecutable en un modo oculto `wallflux __daemon` que solo acepta
+opciones de transporte y nunca un comando público.
 
-**Por qué.** Una sola interfaz evita dos implementaciones del mismo verbo. Mantener
-un nombre de proceso distinto sigue haciendo identificable el proceso de larga
-duración en `ps`, `pgrep`, systemd y los registros.
+**Por qué.** Una sola interfaz evita dos implementaciones del mismo verbo. Un solo
+ejecutable también elimina un segundo binario que compilar, instalar y mantener
+sincronizado, mientras que el modo oculto sigue haciendo identificable el proceso
+de larga duración en `ps`, `pgrep`, systemd y los registros.
 
-**Consecuencia.** `wallflux daemon run` lanza `wallfluxd --foreground` con una
-tubería de disponibilidad y termina con el resultado real de arranque del hijo. La
-disponibilidad se publica después de la paleta y el pintado iniciales, con un
-límite de 10 segundos, así que un cliente puede arrancar de inmediato sin repintar
-sobre el demonio. La unidad de usuario ejecuta `wallfluxd --foreground`
-directamente para que systemd lo supervise. Ejecuta uno u otro, no ambos.
+**Consecuencia.** `wallflux daemon run` (alias `start`) lanza el ejecutable actual
+`wallflux` con `__daemon --foreground` y una tubería de disponibilidad, y termina
+con el resultado real de arranque del hijo. La disponibilidad se publica después
+de la paleta y el pintado iniciales, con un límite de 10 segundos, así que un
+cliente puede arrancar de inmediato sin repintar sobre el demonio. La unidad de
+usuario ejecuta `/usr/bin/wallflux __daemon --foreground` directamente para que
+systemd supervise el proceso demonio. Ejecuta uno u otro, no ambos.
 
 ## Las superficies se quedan en su hilo creador
 

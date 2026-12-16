@@ -85,16 +85,18 @@ paleta nunca bloquea el bucle de aceptación IPC.
 
 ## Ciclo de vida del demonio
 
-`wallflux daemon run` lo inicia en segundo plano: la CLI lanza `wallfluxd` con
-`--foreground` y una tubería de disponibilidad de una línea, después termina con
-el resultado real de arranque del hijo. Una configuración inválida, un archivo de
-estado ilegible y un socket propiedad de otro demonio llegan al código de salida y
-a stderr de quien llama, así que `wallflux daemon run && wallflux status` no puede
-adelantarse. La disponibilidad se publica después de la paleta y el pintado
-iniciales (con un límite de 10 s), así que un cliente que arranca cuando el comando
-vuelve no puede pintar un respaldo antes del primer pintado del demonio.
-`--foreground` se queda adjunto para systemd. El demonio no tiene comandos
-propios; la CLI es la interfaz.
+`wallflux daemon run` (alias `start`) lo inicia en segundo plano: la CLI lanza el
+mismo ejecutable `wallflux` en su modo oculto `__daemon --foreground` con una
+tubería de disponibilidad de una línea, después termina con el resultado real de
+arranque del hijo. Una configuración inválida, un archivo de estado ilegible y un
+socket propiedad de otro demonio llegan al código de salida y a stderr de quien
+llama, así que `wallflux daemon run && wallflux status` no puede adelantarse. La
+disponibilidad se publica después de la paleta y el pintado iniciales (con un
+límite de 10 s), así que un cliente que arranca cuando el comando vuelve no puede
+pintar un respaldo antes del primer pintado del demonio. `--foreground` se queda
+adjunto para systemd, que invoca `/usr/bin/wallflux __daemon --foreground`
+directamente. El demonio no tiene comandos públicos propios; la CLI es la
+interfaz y no se instala un segundo ejecutable.
 
 El apagado está ordenado: se responde primero a `daemon.quit`, después el demonio
 publica `engine.status_changed{daemon,stopping}`, detiene los reproductores

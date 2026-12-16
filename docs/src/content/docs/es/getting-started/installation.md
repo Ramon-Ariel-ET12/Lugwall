@@ -1,10 +1,11 @@
 ---
 title: Instalación
-description: Instala Wallflux desde el AUR o compila ambos binarios desde el código fuente.
+description: Instala Wallflux desde el AUR o compila el único ejecutable desde el código fuente.
 ---
 
-Wallflux distribuye dos binarios: `wallflux` (la CLI) y `wallfluxd` (el proceso
-demonio). Instala uno de los paquetes del AUR o compílalos desde el código fuente.
+Wallflux distribuye un único ejecutable, `wallflux`, que proporciona la CLI y el
+proceso demonio en segundo plano. Instala uno de los paquetes del AUR o compílalo
+desde el código fuente.
 
 ## Arch Linux
 
@@ -12,14 +13,14 @@ Dos paquetes del AUR se construyen desde este repositorio; elige uno:
 
 | Paquete | Qué instala |
 |---|---|
-| `wallflux-bin` | binarios precompilados de la versión publicada (no necesita Rust) |
+| `wallflux-bin` | ejecutable precompilado de la versión publicada (no necesita Rust) |
 | `wallflux-git` | compila el último `master` con cargo |
 
 Ambos proporcionan y entran en conflicto con `wallflux`. Cualquiera de los dos instala:
 
 | Ruta | Contenido |
 |---|---|
-| `/usr/bin/wallflux`, `/usr/bin/wallfluxd` | CLI y demonio |
+| `/usr/bin/wallflux` | CLI y demonio (un único ejecutable) |
 | `/usr/lib/systemd/user/wallflux.service` | unidad de usuario (instalada, **no** habilitada) |
 | `/usr/share/wallflux/templates/` | los ejemplos de plantillas por defecto |
 | `/usr/share/doc/wallflux/config.toml.example` | referencia comentada; nunca sobrescribe tu configuración |
@@ -62,7 +63,7 @@ ejecución (más un cargador y controlador Vulkan para la aceleración GPU; sin
 Vulkan, `auto` vuelve a CPU).
 
 ```bash
-cargo build --workspace                     # ambos binarios, modo degradado
+cargo build --workspace                     # único ejecutable, modo degradado
 cargo build -p wallflux --features live     # + backends layer-shell y GPU en vivo
 cargo build -p wallflux --features gpu      # + renderizador GPU solo (sin cabecera)
 cargo test --workspace --all-features       # también compila los backends live/GPU
@@ -77,8 +78,8 @@ Ejecuta la compilación de desarrollo desde el checkout en lugar de ponerla en `
 ./target/release/wallflux set ~/walls/hero.jpg
 ```
 
-`wallflux daemon run` inicia el binario del demonio que está junto a la CLI, así que
-ambos provienen siempre de la misma compilación. Para una instalación sin paquete
+`wallflux daemon run` inicia el demonio desde el mismo ejecutable, así que la CLI
+y el demonio provienen siempre de la misma compilación. Para una instalación sin paquete
 de los datos de plantillas, `WALLFLUX_SYSTEM_TEMPLATES_DIR` apunta el catálogo a
 cualquier directorio; `/usr/local/share` ya está en el `$XDG_DATA_DIRS` por defecto.
 
@@ -112,8 +113,8 @@ systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 o inicia el demonio desde el autostart del propio compositor
 (`exec-once = wallflux daemon run`), donde esas variables ya están definidas.
 `wallflux daemon run` vuelve cuando el socket está enlazado; la unidad usa
-`/usr/bin/wallfluxd --foreground` para que systemd lo supervise directamente.
-Ejecuta uno u otro, no ambos: la segunda instancia termina con
+`/usr/bin/wallflux __daemon --foreground` para que systemd supervise directamente
+el proceso demonio. Ejecuta uno u otro, no ambos: la segunda instancia termina con
 «another daemon owns …».
 
 Un compositor que no sea Hyprland también funciona: las asignaciones, las paletas,

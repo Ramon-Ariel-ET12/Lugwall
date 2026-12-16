@@ -22,8 +22,9 @@ theme: ready
 last pipeline seq: 0
 ```
 
-`daemon run` starts `wallfluxd` detached. `wallflux status` reports `degraded:
-true` when no compositor is available.
+`daemon run` (alias `start`) starts the daemon detached from the same `wallflux`
+executable. `wallflux status` reports `degraded: true` when no compositor is
+available.
 
 ## 2. Paint a wallpaper
 

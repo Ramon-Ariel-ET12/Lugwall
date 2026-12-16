@@ -6,8 +6,9 @@
 //!   template listing/rendering/restoring, configuration reads. They run in the
 //!   caller's process and need no daemon.
 //! - **daemon**: painting a wallpaper, previews, transitions, the light/dark
-//!   override, status, cache stats and events. They speak JSON-RPC to
-//!   `wallfluxd`.
+//!   override, status, cache stats and events. They speak JSON-RPC to the
+//!   daemon process, which is the same executable run in its internal
+//!   `__daemon` mode.
 //!
 //! Exit codes: 0 ok, 1 engine error, 2 usage, 3 daemon unreachable.
 
@@ -288,6 +289,7 @@ struct DaemonCmd {
 #[derive(Debug, Subcommand)]
 enum DaemonSub {
     /// Start the daemon (detached unless --foreground)
+    #[command(visible_alias = "start")]
     Run(DaemonRunArgs),
     /// Stop the daemon if it is running, then start it again
     Restart(DaemonRunArgs),
@@ -405,11 +407,12 @@ fn applied_json(applied: &Applied) -> Value {
 }
 
 fn run(cli: Cli) -> i32 {
-    // `daemon run` starts the daemon; it needs no socket.
+    // `daemon run`/`daemon start` and `daemon restart` manage the process;
+    // they need no socket RPC.
     if let Command::Daemon(d) = &cli.cmd {
         match &d.cmd {
-            DaemonSub::Run(args) => return daemon_run(args, cli.socket),
-            DaemonSub::Restart(args) => return daemon_restart(args, cli.socket),
+            DaemonSub::Run(args) => return daemon_run(args, cli.socket, cli.config),
+            DaemonSub::Restart(args) => return daemon_restart(args, cli.socket, cli.config),
             _ => {}
         }
     }
@@ -1124,7 +1127,7 @@ fn events(socket: &Path, args: &EventsArgs) -> Outcome {
 
 /// Stop the daemon if it is running, then start it again. The stop is
 /// best-effort: a restart must also work when nothing was running.
-fn daemon_restart(args: &DaemonRunArgs, socket: Option<PathBuf>) -> i32 {
+fn daemon_restart(args: &DaemonRunArgs, socket: Option<PathBuf>, config: Option<PathBuf>) -> i32 {
     let sock = socket.clone().unwrap_or_else(crate::ipc::socket_path);
     let _ = call(&sock, crate::ipc::methods::DAEMON_QUIT, json!({}));
     // Give the old process a moment to release the socket (it stops its
@@ -1135,27 +1138,30 @@ fn daemon_restart(args: &DaemonRunArgs, socket: Option<PathBuf>) -> i32 {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    daemon_run(args, socket)
+    daemon_run(args, socket, config)
 }
 
-fn daemon_run(args: &DaemonRunArgs, socket: Option<PathBuf>) -> i32 {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wallfluxd"));
-    // The daemon is a separate process and lives next to this binary; the
-    // package installs both, so a packaged CLI always starts a packaged daemon.
-    let daemon = exe.with_file_name("wallfluxd");
-    if !daemon.is_file() {
-        eprintln!(
-            "wallflux: the wallfluxd binary is missing next to {} (build the whole package)",
-            exe.display()
-        );
-        return EXIT_ENGINE;
-    }
-    let mut cmd = std::process::Command::new(daemon);
+fn daemon_run(args: &DaemonRunArgs, socket: Option<PathBuf>, config: Option<PathBuf>) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("wallflux: cannot locate own binary: {e}");
+            return EXIT_ENGINE;
+        }
+    };
+    // The daemon is a separate process run by this same executable in its
+    // internal `__daemon` mode. Keeping the mode off the public command tree
+    // avoids a second binary while preserving detached/foreground behavior.
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__daemon");
     if args.foreground {
         cmd.arg("--foreground");
     }
     if let Some(s) = socket {
         cmd.arg("--socket").arg(s);
+    }
+    if let Some(c) = config {
+        cmd.arg("--config").arg(c);
     }
     // The daemon's background path only exits once the child reported readiness
     // (or a startup error), so its status is the real outcome.
@@ -1170,6 +1176,14 @@ fn daemon_run(args: &DaemonRunArgs, socket: Option<PathBuf>) -> i32 {
 }
 
 pub fn main() {
+    // The hidden internal daemon mode bypasses clap and the public command
+    // handlers: it is a transport entry point for the spawned daemon process.
+    let mut args = std::env::args_os();
+    let _ = args.next();
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("__daemon")) {
+        crate::daemon::main(args.map(|a| a.to_string_lossy().into_owned()));
+        return;
+    }
     let cli = Cli::parse();
     std::process::exit(run(cli));
 }
@@ -1189,6 +1203,7 @@ mod tests {
     fn daemon_lifecycle_verbs_parse() {
         for (argv, expect) in [
             (vec!["daemon", "run"], "run"),
+            (vec!["daemon", "start"], "run"),
             (vec!["daemon", "restart"], "restart"),
             (vec!["daemon", "status"], "status"),
             (vec!["daemon", "stop"], "stop"),

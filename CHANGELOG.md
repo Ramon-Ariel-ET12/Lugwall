@@ -70,6 +70,11 @@ Version 0.2.3 is in the tree but not tagged yet.
   object.
 - Palette extraction and still-image decoding remain CPU-only and are shared by
   both graphics backends.
+- Wallflux now ships a single `wallflux` executable. The daemon remains an
+  independent background process and runs as the hidden `wallflux __daemon` mode
+  spawned by `wallflux daemon run` (alias `start`) and `wallflux daemon restart`;
+  the separate `wallfluxd` binary is no longer built or installed. The user unit
+  now runs `/usr/bin/wallflux __daemon --foreground`.
 
 ### Removed
 
@@ -110,6 +115,8 @@ Version 0.2.3 is in the tree but not tagged yet.
 - The Arch packages depend on `vulkan-icd-loader` and list `vulkan-radeon`,
   `vulkan-intel` and `vulkan-nouveau` as optional dependencies for GPU
   acceleration; `packaging/config.toml.example` documents `[graphics]`.
+- Packages, release assets, CI and the user unit install only `/usr/bin/wallflux`;
+  the obsolete `/usr/bin/wallfluxd` executable is gone.
 
 ## [0.2.2] - 2026-12-10
 
@@ -162,8 +169,10 @@ surface.
 - **Breaking:** AUR packaging split into `wallflux-bin` (prebuilt release
   asset) and `wallflux-git` (builds `master`). Both provide and conflict with
   `wallflux`.
-- `wallfluxd` accepts options only. `wallflux` owns the daemon lifecycle:
-  `daemon run`, `daemon restart` (new), `daemon status`, `daemon stop`.
+- The daemon accepted options only while `wallflux` owned the lifecycle
+  (`daemon run`, `daemon restart`, `daemon status`, `daemon stop`). Since the
+  unreleased single-executable change, the daemon runs as the hidden `wallflux
+  __daemon` mode.
 
 ### Added
 

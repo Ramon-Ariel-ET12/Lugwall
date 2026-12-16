@@ -9,10 +9,11 @@ plantillas y catálogo de plantillas, lectura de configuración), y **del demoni
 que hablan JSON-RPC con el demonio (pintado, previsualizaciones, override
 claro/oscuro, estado, caché y eventos).
 
-`wallflux` es la interfaz, incluido el ciclo de vida del demonio. `wallfluxd` es el
-proceso que hay detrás: no tiene comandos propios y nunca necesitas llamarlo
-directamente. `wallflux daemon run` lo inicia, `wallflux daemon restart` lo
-reemplaza y `wallflux daemon stop` lo termina.
+`wallflux` es la interfaz, incluido el ciclo de vida del demonio. No hay un segundo
+ejecutable: el demonio es `wallflux` ejecutándose en su modo oculto
+`wallflux __daemon`, como proceso independiente sin comandos públicos propios.
+Nunca necesitas llamar a ese modo directamente: `wallflux daemon run` lo inicia,
+`wallflux daemon restart` lo reemplaza y `wallflux daemon stop` lo termina.
 
 Códigos de salida: `0` éxito, `1` error del motor, `2` error de uso, `3` demonio
 inalcanzable. `--json` imprime la respuesta cruda de cada comando.
@@ -79,6 +80,7 @@ wallflux theme set auto       # vuelve a [theme] variant_mode
 
 ```bash
 wallflux daemon run            # inicia separado; termina cuando el socket está listo
+wallflux daemon start          # alias de run
 wallflux daemon run --foreground   # se queda adjunto (unidad de usuario, depuración)
 wallflux daemon restart        # detiene si está en marcha y vuelve a iniciar
 wallflux daemon status
@@ -91,10 +93,12 @@ wallflux events [--event palette.changed]
 Por qué existe un proceso separado: el fondo debe sobrevivir al comando que lo
 estableció, animar sus transiciones, poseer una superficie layer-shell por salida
 en el hilo que las creó y mantener los hijos de `mpvpaper`. Todo lo demás se
-ejecuta en tu proceso. `wallfluxd` existe como binario propio para que el proceso
-sea identificable —`pgrep -x wallfluxd`, `killall wallfluxd`,
-`systemctl --user status wallflux`— y solo acepta opciones (`--foreground`,
-`--socket`, `--config`, `--state`): la CLI es la superficie de comandos.
+ejecuta en tu proceso. Solo hay un ejecutable: el demonio es `wallflux` ejecutándose
+en su modo oculto `__daemon`, así que el proceso sigue siendo identificable
+—`pgrep -af 'wallflux __daemon'`, `systemctl --user status wallflux`—. Ese modo
+interno solo acepta opciones de transporte (`--foreground`, `--socket`,
+`--config`, `--state`); la CLI es la superficie de comandos y la unidad de usuario
+invoca `/usr/bin/wallflux __daemon --foreground` directamente.
 
 ## Caché y configuración (demonio / local)
 

@@ -15,7 +15,7 @@ Type=exec
 # or start the daemon from the compositor own autostart instead
 # (`wallflux daemon run`).
 PassEnvironment=WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR
-ExecStart=/usr/bin/wallfluxd --foreground
+ExecStart=/usr/bin/wallflux __daemon --foreground
 Restart=on-failure
 RestartSec=2
 # A stale socket from a killed instance must not block startup.

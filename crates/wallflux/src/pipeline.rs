@@ -424,7 +424,7 @@ impl Pipeline {
             state.variant_override = forced.map(|_| variant.to_string());
             state.variant = resolved.clone();
         }) {
-            eprintln!("wallfluxd: cannot persist the variant choice: {e}");
+            eprintln!("wallflux: cannot persist the variant choice: {e}");
         }
         *wallflux_wallpaper::locks::lock(&self.inner.variant_override) =
             forced.map(|_| variant.to_string());
@@ -935,13 +935,13 @@ impl Inner {
             Ok(palette) => {
                 let published = app::publish(&config, &palette);
                 eprintln!(
-                    "wallfluxd: primed palette from {path} ({} templates, theme ok: {})",
+                    "wallflux: primed palette from {path} ({} templates, theme ok: {})",
                     published.outputs.len(),
                     published.all_ok()
                 );
                 *wallflux_wallpaper::locks::lock(&self.last_palette) = Some(palette);
             }
-            Err(e) => eprintln!("wallfluxd: cannot prime the palette from {path}: {e}"),
+            Err(e) => eprintln!("wallflux: cannot prime the palette from {path}: {e}"),
         }
     }
 
@@ -1257,7 +1257,7 @@ fn persist_pipeline(
             state.variant = variant.to_string();
         }
     }) {
-        eprintln!("wallfluxd: cannot persist the pipeline summary: {e}");
+        eprintln!("wallflux: cannot persist the pipeline summary: {e}");
     }
 }
 

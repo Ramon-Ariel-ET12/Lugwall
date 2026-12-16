@@ -1,6 +1,6 @@
 # Maintainer: Ramon-Ariel-ET12 <128050805+Ramon-Ariel-ET12@users.noreply.github.com>
 #
-# wallflux-bin installs the prebuilt binaries and data files published with the
+# wallflux-bin installs the prebuilt executable and data files published with the
 # GitHub release for the tag. Nothing is compiled here.
 #
 # The asset is produced by packaging/release.sh in the upstream repository,

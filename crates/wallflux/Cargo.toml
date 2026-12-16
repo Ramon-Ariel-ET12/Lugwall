@@ -14,10 +14,6 @@ path = "src/lib.rs"
 name = "wallflux"
 path = "src/bin/wallflux.rs"
 
-[[bin]]
-name = "wallfluxd"
-path = "src/bin/wallfluxd.rs"
-
 [features]
 # Live layer-shell presentation, forwarded to the wallpaper engine. Enabled by
 # the packaged build; without it the daemon degrades to assignments + colors.

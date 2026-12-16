@@ -67,12 +67,13 @@ docs/                  Astro Starlight documentation site
 Two AUR packages build from this repository:
 
 ```bash
-paru -S wallflux-bin     # prebuilt binaries from the release
+paru -S wallflux-bin     # prebuilt executable from the release
 paru -S wallflux-git     # builds the latest master with cargo
 ```
 
-The package builds both binaries with the live layer-shell and GPU backends and
-installs the default templates to `/usr/share/wallflux/templates/`. Optional
+The package builds the single `wallflux` executable with the live layer-shell
+and GPU backends and installs the default templates to
+`/usr/share/wallflux/templates/`. Optional
 dependencies (`mpvpaper`, `ffmpeg`, `hyprland`, and a Vulkan driver such as
 `vulkan-radeon`/`vulkan-intel`/`vulkan-nouveau`) enable animated wallpapers,
 video palettes, workspace-following and hardware acceleration; a missing one is
@@ -172,7 +173,7 @@ any of it without touching the wallpaper again.
 ## Build and test
 
 ```bash
-cargo build --workspace                     # both binaries
+cargo build --workspace                     # single wallflux executable (degraded-capable)
 cargo build -p wallflux --features live     # + live layer-shell and GPU backends
 cargo build -p wallflux --features gpu      # headless GPU rendering build
 cargo test --workspace --all-features
@@ -204,13 +205,15 @@ A pull request that touches the documentation runs the same build; pushes to
 
 ## Daemon
 
-`wallflux daemon run` starts the daemon detached and returns once the socket is
-bound; `--foreground` stays attached for systemd. `wallflux` is the whole
-interface — `daemon run|restart|status|stop`, `status`, `reload` — and
-`wallfluxd` is only the process behind it. The daemon owns the layer-shell surfaces, drives animated
-wallpapers and follows workspace switches, so the visible workspace's colors are
-the ones published. Everything else (palette generation, JSON, templates,
-configuration reads) runs in your process.
+`wallflux` is the only executable. It contains the CLI and a hidden `__daemon`
+mode that runs the daemon as a separate process. `wallflux daemon run` (alias
+`start`) starts it detached and returns once the socket is bound; `--foreground`
+stays attached for systemd. `wallflux` is the whole interface — `daemon
+run|restart|status|stop`, `status`, `reload` — and the daemon process is the same
+executable running in its internal mode. The daemon owns the layer-shell
+surfaces, drives animated wallpapers and follows workspace switches, so the
+visible workspace's colors are the ones published. Everything else (palette
+generation, JSON, templates, configuration reads) runs in your process.
 
 IPC: JSON-RPC 2.0 over `$XDG_RUNTIME_DIR/wallflux/wallflux.sock` — see
 [IPC](https://ramon-ariel-et12.github.io/Wallflux/reference/ipc/).

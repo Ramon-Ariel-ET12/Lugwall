@@ -1,4 +1,4 @@
-//! `wallfluxd` — the Wallflux daemon.
+//! Wallflux daemon (`wallflux __daemon`).
 //!
 //! Only the work that genuinely needs a persistent process lives here: owning a
 //! layer-shell surface per output, driving animated wallpapers, and following
@@ -108,7 +108,7 @@ impl Daemon {
     /// the startup snapshot — is the source of truth.
     fn load_state(&self) -> AppliedState {
         AppliedState::load(&self.state_path).unwrap_or_else(|e| {
-            eprintln!("wallfluxd: cannot read state: {e}; reporting empty state");
+            eprintln!("wallflux: cannot read state: {e}; reporting empty state");
             AppliedState::new()
         })
     }
@@ -128,7 +128,7 @@ impl Daemon {
         match self.pipeline.republish() {
             Some(applied) if !applied.all_ok() => {
                 eprintln!(
-                    "wallfluxd: reload rendered with failures: {}",
+                    "wallflux: reload rendered with failures: {}",
                     applied.failure_summary()
                 );
             }
@@ -551,13 +551,14 @@ impl Daemon {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// The daemon has no command surface: it is started and managed by the
-/// `wallflux` CLI (`wallflux daemon run|restart|status|stop`), which is also
-/// what the user service and the compositor autostart call. The flags below
-/// are a transport detail of that launcher, not a second interface.
+/// The daemon has no public command surface: it runs as the hidden
+/// `wallflux __daemon` mode of the main executable and is started and managed
+/// by `wallflux daemon run|restart|status|stop`. The user service invokes the
+/// hidden mode directly, so the flags below are a transport detail of the
+/// launcher and the unit, not a second user interface.
 fn print_usage() {
     eprintln!(
-        "wallfluxd [--foreground] [--socket PATH] [--config PATH] [--state PATH]\n\
+        "wallflux __daemon [--foreground] [--socket PATH] [--config PATH] [--state PATH]\n\
          \n\
          This is the Wallflux daemon. Start it with `wallflux daemon run`\n\
          (or `wallflux daemon restart`), and inspect it with `wallflux status`.\n\
@@ -569,8 +570,12 @@ fn print_usage() {
     );
 }
 
-pub fn main() {
-    let mut args = std::env::args().skip(1);
+/// Entry point for the hidden `wallflux __daemon ...` mode.
+///
+/// `args` are the transport options after `__daemon`; the public CLI never
+/// routes its daemon lifecycle commands through this function.
+pub fn main(args: impl IntoIterator<Item = String>) {
+    let mut args = args.into_iter();
     let mut foreground = false;
     let mut socket: Option<PathBuf> = None;
     let mut config: Option<PathBuf> = None;
@@ -587,7 +592,7 @@ pub fn main() {
             }
             other => {
                 eprintln!(
-                    "wallfluxd: unexpected argument '{other}' \
+                    "wallflux: unexpected argument '{other}' \
                      (start it with `wallflux daemon run`)"
                 );
                 std::process::exit(2);
@@ -603,19 +608,19 @@ pub fn main() {
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(e) => {
-                eprintln!("wallfluxd: cannot locate own binary: {e}");
+                eprintln!("wallflux: cannot locate own binary: {e}");
                 std::process::exit(1);
             }
         };
         let (reader, writer) = match std::io::pipe() {
             Ok(pipe) => pipe,
             Err(e) => {
-                eprintln!("wallfluxd: cannot create the readiness pipe: {e}");
+                eprintln!("wallflux: cannot create the readiness pipe: {e}");
                 std::process::exit(1);
             }
         };
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg("--foreground");
+        cmd.arg("__daemon").arg("--foreground");
         if let Some(s) = &socket {
             cmd.arg("--socket").arg(s);
         }
@@ -633,7 +638,7 @@ pub fn main() {
         match cmd.spawn() {
             Ok(child) => std::process::exit(wait_for_ready(child, reader)),
             Err(e) => {
-                eprintln!("wallfluxd: cannot detach: {e}");
+                eprintln!("wallflux: cannot detach: {e}");
                 std::process::exit(1);
             }
         }
@@ -641,7 +646,7 @@ pub fn main() {
 
     let mut ready = Ready::detect();
     if let Err(e) = serve(socket, config, state, &mut ready) {
-        eprintln!("wallfluxd: {e}");
+        eprintln!("wallflux: {e}");
         ready.fail(&e);
         std::process::exit(1);
     }
@@ -718,7 +723,7 @@ fn wait_for_ready(mut child: std::process::Child, reader: std::io::PipeReader) -
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             eprintln!(
-                "wallfluxd: no readiness signal within {}s; stopping the daemon",
+                "wallflux: no readiness signal within {}s; stopping the daemon",
                 READY_TIMEOUT.as_secs()
             );
             let _ = child.kill();
@@ -732,7 +737,7 @@ fn wait_for_ready(mut child: std::process::Child, reader: std::io::PipeReader) -
                     return 0;
                 }
                 if let Some(message) = line.strip_prefix("error ") {
-                    eprintln!("wallfluxd: {message}");
+                    eprintln!("wallflux: {message}");
                     let _ = child.wait();
                     return 1;
                 }
@@ -741,7 +746,7 @@ fn wait_for_ready(mut child: std::process::Child, reader: std::io::PipeReader) -
             }
             Ok(None) => {
                 let status = child.wait();
-                eprintln!("wallfluxd: daemon exited before reporting readiness");
+                eprintln!("wallflux: daemon exited before reporting readiness");
                 return status.ok().and_then(|s| s.code()).unwrap_or(1).max(1);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -777,13 +782,13 @@ fn serve(
     // startup reporting unresolved templates.
     if let Some(seeded) = app::seed_user_templates(&config) {
         eprintln!(
-            "wallfluxd: seeded {} default templates into {} ({} already present)",
+            "wallflux: seeded {} default templates into {} ({} already present)",
             seeded.copied.len(),
             config.templates_dir().display(),
             seeded.skipped.len()
         );
         for error in &seeded.errors {
-            eprintln!("wallfluxd: cannot seed a template: {error}");
+            eprintln!("wallflux: cannot seed a template: {error}");
         }
     }
     let daemon = Daemon::from_config(config, config_path, state_path)?;
@@ -803,7 +808,7 @@ fn serve(
                 if sig == SIGHUP {
                     // A broken config edit must be visible, not silently ignored.
                     if let Err(e) = d.reload() {
-                        eprintln!("wallfluxd: reload failed: {}", e.message);
+                        eprintln!("wallflux: reload failed: {}", e.message);
                     }
                 } else {
                     d.begin_stop();
@@ -841,11 +846,11 @@ fn serve(
     {
         Ok(()) => {}
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => eprintln!(
-            "wallfluxd: startup paint did not finish within {}s; reporting ready",
+            "wallflux: startup paint did not finish within {}s; reporting ready",
             STARTUP_PAINT_TIMEOUT.as_secs()
         ),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            eprintln!("wallfluxd: the startup paint worker stopped before reporting ready")
+            eprintln!("wallflux: the startup paint worker stopped before reporting ready")
         }
     }
 

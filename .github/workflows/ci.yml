@@ -117,7 +117,7 @@ jobs:
           namcap wallflux-git/PKGBUILD
           namcap ./*/*.pkg.tar.zst
 
-      - name: Install from the package and run the binaries
+      - name: Install from the package and run the binary
         working-directory: /
         run: |
           set -eu
@@ -129,7 +129,7 @@ jobs:
           pacman -Q wallflux-bin
           wallflux --version
           wallflux daemon --help >/dev/null
-          wallfluxd --help
+          wallflux __daemon --help
           test -f /usr/share/wallflux/templates/gtk3.css
           test -f /usr/lib/systemd/user/wallflux.service
           pacman -R --noconfirm wallflux-bin
@@ -212,7 +212,7 @@ jobs:
           set -eu
           tar --zstd -tf /tmp/asset.tar.zst | sort > /tmp/listing
           for path in \
-            bin/wallflux bin/wallfluxd \
+            bin/wallflux \
             lib/systemd/user/wallflux.service \
             share/licenses/wallflux/LICENSE-MIT \
             share/doc/wallflux/README.md \

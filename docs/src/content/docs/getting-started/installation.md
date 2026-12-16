@@ -1,10 +1,11 @@
 ---
 title: Installation
-description: Install Wallflux from the AUR or build both binaries from source.
+description: Install Wallflux from the AUR or build the single executable from source.
 ---
 
-Wallflux ships two binaries: `wallflux` (the CLI) and `wallfluxd` (the daemon
-process). Install one of the AUR packages or build them from source.
+Wallflux ships a single executable, `wallflux`, which provides the CLI and the
+background daemon process. Install one of the AUR packages or build it from
+source.
 
 ## Arch Linux
 
@@ -12,14 +13,14 @@ Two AUR packages build from this repository; pick one:
 
 | Package | What it installs |
 |---|---|
-| `wallflux-bin` | prebuilt binaries from the release (no Rust needed) |
+| `wallflux-bin` | prebuilt executable from the release (no Rust needed) |
 | `wallflux-git` | builds the latest `master` with cargo |
 
 Both provide and conflict with `wallflux`. Either one installs:
 
 | Path | Content |
 |---|---|
-| `/usr/bin/wallflux`, `/usr/bin/wallfluxd` | CLI and daemon |
+| `/usr/bin/wallflux` | CLI and daemon (single executable) |
 | `/usr/lib/systemd/user/wallflux.service` | user unit (installed, **not** enabled) |
 | `/usr/share/wallflux/templates/` | the default template examples |
 | `/usr/share/doc/wallflux/config.toml.example` | commented reference, never copied over your config |
@@ -61,7 +62,7 @@ needs only libc/libgcc at runtime (plus a Vulkan loader and driver for GPU
 acceleration; absent Vulkan falls back to CPU in `auto` mode).
 
 ```bash
-cargo build --workspace                     # both binaries, degraded-capable
+cargo build --workspace                     # single executable, degraded-capable
 cargo build -p wallflux --features live     # + live layer-shell and GPU backends
 cargo build -p wallflux --features gpu      # + GPU renderer only (headless)
 cargo test --workspace --all-features       # also compiles the live/GPU backends
@@ -76,8 +77,8 @@ Run the development build from the checkout rather than putting it on `PATH`:
 ./target/release/wallflux set ~/walls/hero.jpg
 ```
 
-`wallflux daemon run` starts the daemon binary that sits next to the CLI, so the
-two always come from the same build. For an unpackaged install of the template
+`wallflux daemon run` starts the daemon from the same executable, so the CLI and
+the daemon always come from the same build. For an unpackaged install of the template
 data, `WALLFLUX_SYSTEM_TEMPLATES_DIR` points the catalog at any directory;
 `/usr/local/share` is already in the default `$XDG_DATA_DIRS`.
 
@@ -111,8 +112,9 @@ systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 or start the daemon from the compositor's own autostart
 (`exec-once = wallflux daemon run`), where those variables are already set.
 `wallflux daemon run` returns once the socket is bound; the unit uses
-`/usr/bin/wallfluxd --foreground` so systemd can supervise it directly. Run one
-or the other, not both: the second instance exits with "another daemon owns …".
+`/usr/bin/wallflux __daemon --foreground` so systemd can supervise the daemon
+process directly. Run one or the other, not both: the second instance exits with
+"another daemon owns …".
 
 A compositor that is not Hyprland still works: assignments, palettes, templates
 and the JSON export are unaffected. Workspace-following and the live pixel

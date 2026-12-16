@@ -154,8 +154,10 @@ fn unique() -> u64 {
 }
 
 fn daemon_command(root: &Path, sock: &Path, foreground: bool) -> Command {
-    // The daemon takes options only: the CLI is its interface.
-    let mut command = Command::new(env!("CARGO_BIN_EXE_wallfluxd"));
+    // The daemon is the main executable in its hidden internal mode; it takes
+    // transport options only and the CLI is its public interface.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wallflux"));
+    command.arg("__daemon");
     if foreground {
         command.arg("--foreground");
     }
@@ -202,7 +204,7 @@ fn spawn_daemon(root: &Path, sock: &Path) -> Child {
             std::fs::File::create(root.join("daemon.log")).unwrap(),
         ))
         .spawn()
-        .expect("spawn wallfluxd");
+        .expect("spawn daemon");
     for _ in 0..200 {
         if ipc::is_live(sock) {
             return child;
@@ -226,9 +228,10 @@ fn fake_bin(dir: &Path, name: &str, script: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A CLI command in the sandbox environment (same roots as the daemon).
-fn cli(root: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_wallflux"))
+/// A sandboxed `wallflux` command builder (same roots as the daemon).
+fn cli_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wallflux"));
+    command
         .args(args)
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("home/.config"))
@@ -247,9 +250,13 @@ fn cli(root: &Path, args: &[&str]) -> std::process::Output {
                 root.join("fakebin").display(),
                 std::env::var("PATH").unwrap_or_default()
             ),
-        )
-        .output()
-        .expect("run wallflux")
+        );
+    command
+}
+
+/// A CLI command in the sandbox environment.
+fn cli(root: &Path, args: &[&str]) -> std::process::Output {
+    cli_command(root, args).output().expect("run wallflux")
 }
 
 /// The wallpaper → palette JSON → templates chain, and the degraded-mode status.
@@ -844,6 +851,108 @@ fn detached_start_returns_after_the_startup_chain() {
         .and_then(|mut client| client.call(methods::DAEMON_QUIT, json!({})));
 }
 
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..150 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// The daemon is the main executable in its hidden internal mode. Public
+/// lifecycle commands spawn an independent process with that same binary, and
+/// `start` is an alias of `run`.
+#[test]
+fn cli_daemon_lifecycle_spawns_the_same_executable() {
+    let mut sb = Sandbox::start();
+    sb.stop();
+    let _ = std::fs::remove_file(&sb.sock);
+    let sock = sb.sock.to_string_lossy().to_string();
+
+    let out = cli(&sb.root, &["--socket", &sock, "daemon", "run"]);
+    assert!(
+        out.status.success(),
+        "detached start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(ipc::is_live(&sb.sock), "daemon socket is not live");
+
+    // The CLI has exited; the daemon keeps running as its own process.
+    let out = cli(&sb.root, &["--socket", &sock, "daemon", "status", "--json"]);
+    assert!(out.status.success());
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["version"], json!(env!("CARGO_PKG_VERSION")));
+
+    let out = cli(&sb.root, &["--socket", &sock, "daemon", "stop"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_until("daemon stop", || !ipc::is_live(&sb.sock));
+
+    let out = cli(&sb.root, &["--socket", &sock, "daemon", "start"]);
+    assert!(
+        out.status.success(),
+        "daemon start alias failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(ipc::is_live(&sb.sock));
+
+    let out = cli(&sb.root, &["--socket", &sock, "daemon", "restart"]);
+    assert!(
+        out.status.success(),
+        "daemon restart failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(ipc::is_live(&sb.sock));
+    let out = cli(&sb.root, &["--socket", &sock, "daemon", "status"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = cli(&sb.root, &["--socket", &sock, "daemon", "stop"]);
+    assert!(out.status.success());
+    wait_until("daemon stop after restart", || !ipc::is_live(&sb.sock));
+}
+
+/// Foreground mode stays attached to the spawning CLI process and shuts down
+/// cleanly when asked through IPC.
+#[test]
+fn cli_daemon_foreground_runs_attached() {
+    let mut sb = Sandbox::start();
+    sb.stop();
+    let _ = std::fs::remove_file(&sb.sock);
+    let sock = sb.sock.to_string_lossy().to_string();
+
+    let mut child = cli_command(
+        &sb.root,
+        &["--socket", &sock, "daemon", "run", "--foreground"],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("spawn foreground daemon");
+    wait_until("foreground daemon socket", || ipc::is_live(&sb.sock));
+
+    let out = cli(&sb.root, &["--socket", &sock, "daemon", "stop"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_until("foreground daemon exit", || {
+        child.try_wait().ok().flatten().is_some()
+    });
+    let status = child.wait().unwrap();
+    assert!(status.success(), "foreground daemon exit: {status}");
+    assert!(!ipc::is_live(&sb.sock));
+}
+
 /// A clean quit removes the socket; SIGTERM is a clean shutdown too; a SIGKILLed
 /// daemon leaves a stale socket that a restart recovers from.
 #[test]
@@ -1156,29 +1265,32 @@ fn cli_config_get_reports_value_and_origin() {
     assert!(value.as_str().unwrap().ends_with("wallflux/config.toml"));
 }
 
-/// `wallfluxd` is a daemon, not a CLI: it takes options only, and the error for
-/// the old `run` verb points at the command that does exist.
+/// The hidden `__daemon` mode takes transport options only: the error for the
+/// old `run` verb points at the public command that does exist.
 #[test]
-fn the_daemon_rejects_a_command_verb() {
-    let out = Command::new(env!("CARGO_BIN_EXE_wallfluxd"))
-        .arg("run")
+fn the_internal_daemon_rejects_a_command_verb() {
+    let out = Command::new(env!("CARGO_BIN_EXE_wallflux"))
+        .args(["__daemon", "run"])
         .output()
-        .expect("run wallfluxd");
+        .expect("run wallflux __daemon");
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("unexpected argument 'run'"), "{stderr}");
     assert!(stderr.contains("wallflux daemon run"), "{stderr}");
 
-    let help = Command::new(env!("CARGO_BIN_EXE_wallfluxd"))
-        .arg("--help")
+    let help = Command::new(env!("CARGO_BIN_EXE_wallflux"))
+        .args(["__daemon", "--help"])
         .output()
-        .expect("wallfluxd --help");
+        .expect("wallflux __daemon --help");
     assert!(help.status.success());
     let usage =
         String::from_utf8_lossy(&help.stderr).to_string() + &String::from_utf8_lossy(&help.stdout);
-    assert!(usage.contains("wallfluxd [--foreground]"), "{usage}");
-    // No verb in the usage line: the daemon has no command surface.
-    assert!(!usage.contains("wallfluxd run"), "{usage}");
+    assert!(
+        usage.contains("wallflux __daemon [--foreground]"),
+        "{usage}"
+    );
+    // No public verb in the usage line: the internal mode is not a CLI.
+    assert!(!usage.contains("wallflux __daemon run"), "{usage}");
 }
 
 /// The daemon commands report an unreachable daemon with exit code 3.

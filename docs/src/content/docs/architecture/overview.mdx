@@ -82,15 +82,17 @@ palette render never blocks the IPC accept loop.
 
 ## Daemon lifecycle
 
-`wallflux daemon run` starts it in the background: the CLI spawns `wallfluxd`
-with `--foreground` and a one-line readiness pipe, then exits with the child's
-real startup outcome. Invalid configuration, an unreadable state file and a
-socket owned by another daemon all reach the caller's exit code and stderr, so
-`wallflux daemon run && wallflux status` cannot race. Readiness is published
-after the startup palette and paint (bounded at 10 s), so a client that starts
-when the command returns cannot paint a fallback before the daemon's first
-paint. `--foreground` stays attached for systemd. The daemon has no commands of
-its own; the CLI is the interface.
+`wallflux daemon run` (alias `start`) starts it in the background: the CLI
+spawns the same `wallflux` executable in its hidden `__daemon --foreground` mode
+with a one-line readiness pipe, then exits with the child's real startup
+outcome. Invalid configuration, an unreadable state file and a socket owned by
+another daemon all reach the caller's exit code and stderr, so `wallflux daemon
+run && wallflux status` cannot race. Readiness is published after the startup
+palette and paint (bounded at 10 s), so a client that starts when the command
+returns cannot paint a fallback before the daemon's first paint. `--foreground`
+stays attached for systemd, which invokes `/usr/bin/wallflux __daemon
+--foreground` directly. The daemon has no public commands of its own; the CLI is
+the interface, and no second executable is installed.
 
 Shutdown is ordered: `daemon.quit` is answered first, then the daemon publishes
 `engine.status_changed{daemon,stopping}`, stops external players (children of

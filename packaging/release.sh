@@ -73,7 +73,7 @@ install -d \
     "$stage/share/licenses/wallflux" \
     "$stage/share/doc/wallflux/docs" \
     "$stage/share/wallflux/templates"
-install -m755 "$work/target/release/wallflux" "$work/target/release/wallfluxd" "$stage/bin/"
+install -m755 "$work/target/release/wallflux" "$stage/bin/"
 install -m644 "$work/packaging/wallflux.service" "$stage/lib/systemd/user/wallflux.service"
 install -m644 "$work/LICENSE-MIT" "$stage/share/licenses/wallflux/LICENSE-MIT"
 install -m644 "$work/README.md" "$work/packaging/config.toml.example" "$stage/share/doc/wallflux/"
@@ -100,7 +100,7 @@ echo "release: packing $asset"
 # worse than a failed script.
 listing=$(tar --zstd -tf "$asset")
 for path in \
-    bin/wallflux bin/wallfluxd \
+    bin/wallflux \
     lib/systemd/user/wallflux.service \
     share/licenses/wallflux/LICENSE-MIT \
     share/doc/wallflux/README.md share/doc/wallflux/config.toml.example \

@@ -2,7 +2,7 @@
 #
 # wallflux-git builds the latest master of the public repository with cargo.
 # It fetches crates from crates.io during the build (normal for a VCS package);
-# wallflux-bin installs the published prebuilt binaries instead.
+# wallflux-bin installs the published prebuilt executable instead.
 #
 # The package installs, but does not enable, a systemd user unit. Start the
 # daemon through the CLI (`wallflux daemon run`) or
@@ -12,7 +12,7 @@ _gh="Ramon-Ariel-ET12"
 _repo="https://github.com/${_gh}/Wallflux"
 
 pkgname=wallflux-git
-pkgver=0.2.3.r0.g0000000
+pkgver=0.2.2.r16.g558d28c
 pkgrel=1
 pkgdesc="Wallpaper painter, palette and template engine for wlroots compositors (git)"
 arch=('x86_64')
@@ -71,7 +71,6 @@ check() {
 package() {
   cd Wallflux
   install -Dm755 target/release/wallflux "$pkgdir/usr/bin/wallflux"
-  install -Dm755 target/release/wallfluxd "$pkgdir/usr/bin/wallfluxd"
 
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/wallflux/LICENSE-MIT"
 

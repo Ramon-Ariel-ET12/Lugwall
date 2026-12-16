@@ -82,6 +82,12 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   `graphics` completo.
 - La extracción de paleta y la decodificación de imágenes estáticas se quedan
   solo en CPU y son compartidas por ambos backends gráficos.
+- Wallflux distribuye ahora un único ejecutable `wallflux`. El demonio sigue
+  siendo un proceso independiente en segundo plano y se ejecuta como el modo
+  oculto `wallflux __daemon` lanzado por `wallflux daemon run` (alias `start`) y
+  `wallflux daemon restart`; el binario separado `wallfluxd` ya no se compila ni
+  se instala. La unidad de usuario ejecuta ahora
+  `/usr/bin/wallflux __daemon --foreground`.
 
 ### Eliminado
 
@@ -124,6 +130,8 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 - Los paquetes de Arch dependen de `vulkan-icd-loader` y listan `vulkan-radeon`,
   `vulkan-intel` y `vulkan-nouveau` como dependencias opcionales para la
   aceleración GPU; `packaging/config.toml.example` documenta `[graphics]`.
+- Los paquetes, recursos de publicación, CI y la unidad de usuario instalan solo
+  `/usr/bin/wallflux`; el ejecutable obsoleto `/usr/bin/wallfluxd` desaparece.
 
 ## [0.2.2] - 2026-12-10
 
@@ -180,8 +188,10 @@ IPC.
 - **Incompatible:** el empaquetado AUR se dividió en `wallflux-bin` (recurso de
   versión precompilado) y `wallflux-git` (compila `master`). Ambos proporcionan y
   entran en conflicto con `wallflux`.
-- `wallfluxd` solo acepta opciones. `wallflux` es dueño del ciclo de vida del
-  demonio: `daemon run`, `daemon restart` (nuevo), `daemon status`, `daemon stop`.
+- El demonio solo aceptaba opciones mientras `wallflux` era dueño del ciclo de
+  vida (`daemon run`, `daemon restart`, `daemon status`, `daemon stop`). Desde el
+  cambio sin publicar del ejecutable único, el demonio se ejecuta como el modo
+  oculto `wallflux __daemon`.
 
 ### Añadido
 

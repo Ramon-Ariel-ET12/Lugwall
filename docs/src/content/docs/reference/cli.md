@@ -9,10 +9,11 @@ template catalog, configuration reads), and **daemon** ones that speak JSON-RPC
 to the daemon (painting, previews, the light/dark override, status, cache and
 events).
 
-`wallflux` is the interface, including the daemon's lifecycle. `wallfluxd` is the
-process behind it — it has no commands of its own, and you never need to call it
-directly: `wallflux daemon run` starts it, `wallflux daemon restart` replaces it,
-`wallflux daemon stop` ends it.
+`wallflux` is the interface, including the daemon's lifecycle. There is no second
+executable: the daemon is `wallflux` running in its hidden `wallflux __daemon`
+mode, as an independent process with no public commands of its own. You never need
+to call that mode directly: `wallflux daemon run` starts it, `wallflux daemon
+restart` replaces it, `wallflux daemon stop` ends it.
 
 Exit codes: `0` success, `1` engine error, `2` usage error, `3` daemon
 unreachable. `--json` prints the raw reply of every command.
@@ -79,6 +80,7 @@ wallflux theme set auto       # back to [theme] variant_mode
 
 ```bash
 wallflux daemon run            # start detached; exits once the socket is bound
+wallflux daemon start          # alias of run
 wallflux daemon run --foreground   # stay attached (the user unit, debugging)
 wallflux daemon restart        # stop if running, then start
 wallflux daemon status
@@ -91,10 +93,12 @@ wallflux events [--event palette.changed]
 Why a separate process at all: the wallpaper has to outlive the command that set
 it, animate its transitions, own one layer-shell surface per output on the thread
 that created them, and keep `mpvpaper` children. Everything else runs in your
-process. `wallfluxd` exists as its own binary so the process is identifiable —
-`pgrep -x wallfluxd`, `killall wallfluxd`, `systemctl --user status wallflux` —
-and it takes options only (`--foreground`, `--socket`, `--config`, `--state`):
-the CLI is the command surface.
+process. There is only one executable: the daemon is `wallflux` running in its
+hidden `__daemon` mode, so the process is still identifiable —
+`pgrep -af 'wallflux __daemon'`, `systemctl --user status wallflux`. That internal
+mode takes transport options only (`--foreground`, `--socket`, `--config`,
+`--state`); the CLI is the command surface, and the user unit invokes
+`/usr/bin/wallflux __daemon --foreground` directly.
 
 ## Cache and configuration (daemon / local)
 

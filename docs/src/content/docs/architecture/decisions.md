@@ -64,19 +64,22 @@ names, base16 slots and their representations must be documented in
 ## The CLI owns the daemon
 
 **Decision.** `wallflux` is the command surface, including
-`daemon run|restart|status|stop`. `wallfluxd` takes options only and never a
-command.
+`daemon run|restart|status|stop`, and it is the only executable. The daemon runs
+as the same executable in a hidden `wallflux __daemon` mode that takes transport
+options only and never a public command.
 
-**Why.** One interface avoids two implementations of the same verb. Keeping a
-distinct process name still makes the long-running process identifiable in `ps`,
+**Why.** One interface avoids two implementations of the same verb. A single
+executable also removes a second binary to build, install and keep in sync,
+while the hidden mode still makes the long-running process identifiable in `ps`,
 `pgrep`, systemd and logs.
 
-**Consequence.** `wallflux daemon run` spawns `wallfluxd --foreground` with a
-readiness pipe and exits with the child's real startup outcome. Readiness is
-published after the startup palette and paint, bounded at 10 seconds, so a
-client can start immediately without repainting over the daemon. The user unit
-runs `wallfluxd --foreground` directly so systemd can supervise it. Run one or
-the other, not both.
+**Consequence.** `wallflux daemon run` (alias `start`) spawns the current
+`wallflux` executable with `__daemon --foreground` and a readiness pipe, and
+exits with the child's real startup outcome. Readiness is published after the
+startup palette and paint, bounded at 10 seconds, so a client can start
+immediately without repainting over the daemon. The user unit runs
+`/usr/bin/wallflux __daemon --foreground` directly so systemd can supervise the
+daemon process. Run one or the other, not both.
 
 ## Surfaces stay on their creating thread
 

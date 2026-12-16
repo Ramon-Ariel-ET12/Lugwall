@@ -22,8 +22,9 @@ theme: ready
 last pipeline seq: 0
 ```
 
-`daemon run` inicia `wallfluxd` en segundo plano. `wallflux status` informa
-`degraded: true` cuando no hay un compositor disponible. La salida de la CLI está
+`daemon run` (alias `start`) inicia el demonio en segundo plano desde el mismo
+ejecutable `wallflux`. `wallflux status` informa `degraded: true` cuando no hay un
+compositor disponible. La salida de la CLI está
 en inglés.
 
 ## 2. Pintar un fondo de pantalla
