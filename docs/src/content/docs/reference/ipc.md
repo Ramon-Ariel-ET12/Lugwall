@@ -42,6 +42,7 @@ stage is reported through the `pipeline.failed` event with `stage:"color"`).
 | Method | Params | Result |
 |---|---|---|
 | `wallpaper.set` | `{path, monitor?, workspace?="1", wallpaper_only?, only_if_missing?}` | `{applied:[{monitor,workspace}], skipped?:[{monitor,workspace,reason}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
+| `wallpaper.set_batch` | `{monitor, assignments:[{workspace,path}], wallpaper_only?, only_if_missing?}` | `{monitor, applied:[{monitor,workspace,path}], skipped:[{monitor,workspace,reason}], rendered:[{monitor,workspace}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
 | `wallpaper.get` | `{monitor?, workspace?}` | `{entries:[{monitor,workspace,path}]}` |
 | `wallpaper.list` | — | `{monitors:[{name,workspaces:{ws:path}}], known_monitors:[…]}` |
 | `wallpaper.transition` | `{name?, easing?}` | `{transition, easing}`; an unknown name or curve is `-32602` |
@@ -93,6 +94,22 @@ the daemon to apply a changed `graphics.backend`.
 palette or rendering templates, and publishes no `palette.changed` /
 `theme.changed`. With `only_if_missing` it is a no-op for a workspace that
 already has an assignment (and says so in `skipped`).
+
+`wallpaper.set_batch` assigns a complete slot set for one monitor-
+(`monitor` is required and must be a valid output name; `assignments` is a
+non-empty array of up to 64 unique workspaces with existing files). The whole
+batch is validated before anything is changed; a missing/invalid path, an
+invalid workspace or monitor, or a duplicate workspace rejects the request with
+`-32602` and leaves assignments untouched. Valid entries are persisted for the
+monitor with one atomic assignment-file write. Only the workspace the
+compositor reports as active on that monitor is painted (at most once, with the
+configured transition) and listed in `rendered`; inactive slots are stored
+without rendering. A batch with `wallpaper_only:false` runs the palette/theme
+chain at most once, for that active workspace. `only_if_missing` skips slots
+that already have an assignment and reports them in `skipped`. Other monitors
+are never modified. All applied/skipped entries share one event sequence and
+one `wallpaper.changed` per slot; `palette.changed`/`theme.changed` follow only
+when the active slot ran the color chain.
 
 ## Events
 

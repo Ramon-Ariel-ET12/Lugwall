@@ -10,6 +10,12 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Added
 
+- `wallpaper.set_batch` IPC method for a single monitor's workspace slot set:
+  validates the monitor, unique workspaces and every path up front, persists all
+  assignments with one atomic write, paints only the active workspace (once) and
+  runs the palette/theme chain at most once when `wallpaper_only` is false. It
+  reports per-assignment `applied`/`skipped` entries and the `rendered` slots,
+  and is backward compatible with existing clients.
 - Compositor DMA-BUF feedback (`zwp_linux_dmabuf_v1` v4+): Wallflux reads the
   compositor's preferred DRM devices, format/modifier table and preference
   tranches, matches the Vulkan physical device through

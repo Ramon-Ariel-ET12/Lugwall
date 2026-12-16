@@ -352,6 +352,166 @@ fn wallpaper_set_publishes_the_palette_and_renders_templates() {
     assert!(info["palette_json"]["bytes"].as_u64().unwrap() > 0);
 }
 
+/// Batch assignment validates the whole monitor slot set, persists it with one
+/// operation, and emits one ordered batch of wallpaper events without running
+/// the palette chain for a wallpaper-only randomization.
+#[test]
+fn wallpaper_set_batch_is_atomic_and_wallpaper_only() {
+    let sb = Sandbox::start();
+    let mut c = sb.client();
+    let a = sb.root.join("walls/a.png");
+    let b = sb.root.join("walls/b.png");
+    if let Some(parent) = a.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 20, 40]))
+        .save(&a)
+        .unwrap();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([20, 40, 200]))
+        .save(&b)
+        .unwrap();
+    let entries = json!([
+        {"workspace": "1", "path": a.display().to_string()},
+        {"workspace": "2", "path": b.display().to_string()},
+        {"workspace": "3", "path": a.display().to_string()},
+    ]);
+    let notes = subscribe_and_collect(&sb, &[], || {
+        let reply: Value = c
+            .call(
+                methods::WALLPAPER_SET_BATCH,
+                json!({"monitor": "TEST-0", "assignments": entries,
+                       "wallpaper_only": true}),
+            )
+            .unwrap();
+        assert_eq!(reply["applied"].as_array().unwrap().len(), 3, "{reply}");
+        assert_eq!(reply["skipped"].as_array().unwrap().len(), 0, "{reply}");
+        assert_eq!(reply["rendered"].as_array().unwrap().len(), 0, "{reply}");
+        assert_eq!(reply["palette"], json!(false), "{reply}");
+        assert_eq!(reply["theme"], json!(false), "{reply}");
+        assert_eq!(reply["wallpaper_only"], json!(true), "{reply}");
+    });
+    assert!(
+        !sb.palette_json().exists(),
+        "batch wallpaper_only exported a palette"
+    );
+    let names: Vec<&str> = notes.iter().filter_map(|n| n["method"].as_str()).collect();
+    assert_eq!(
+        names.iter().filter(|n| **n == "wallpaper.changed").count(),
+        3,
+        "expected one event per assignment: {notes:?}"
+    );
+    assert!(names
+        .iter()
+        .all(|n| *n != "palette.changed" && *n != "theme.changed"));
+    let seqs: std::collections::BTreeSet<u64> = notes
+        .iter()
+        .filter_map(|n| n["params"]["seq"].as_u64())
+        .collect();
+    assert_eq!(
+        seqs.len(),
+        1,
+        "one batch must share one sequence: {notes:?}"
+    );
+
+    let list: Value = c.call(methods::WALLPAPER_LIST, json!({})).unwrap();
+    let workspaces = &list["monitors"][0]["workspaces"];
+    assert_eq!(workspaces["1"], json!(a.display().to_string()));
+    assert_eq!(workspaces["2"], json!(b.display().to_string()));
+    assert_eq!(workspaces["3"], json!(a.display().to_string()));
+
+    // Invalid entries reject the whole batch before mutating assignments.
+    let bad = c.call(
+        methods::WALLPAPER_SET_BATCH,
+        json!({"monitor": "TEST-0", "wallpaper_only": true, "assignments": [
+            {"workspace": "1", "path": b.display().to_string()},
+            {"workspace": "2", "path": sb.root.join("walls/missing.png").display().to_string()},
+        ]}),
+    );
+    assert!(bad.is_err(), "a missing path must reject the batch");
+    let duplicate = c.call(
+        methods::WALLPAPER_SET_BATCH,
+        json!({"monitor": "TEST-0", "wallpaper_only": true, "assignments": [
+            {"workspace": "1", "path": b.display().to_string()},
+            {"workspace": "1", "path": a.display().to_string()},
+        ]}),
+    );
+    assert!(
+        duplicate.is_err(),
+        "duplicate workspaces must reject the batch"
+    );
+    let list: Value = c.call(methods::WALLPAPER_LIST, json!({})).unwrap();
+    assert_eq!(
+        list["monitors"][0]["workspaces"]["1"],
+        json!(a.display().to_string()),
+        "failed batch changed assignments"
+    );
+
+    // only_if_missing preserves existing slots and reports them as skipped.
+    let reply: Value = c
+        .call(
+            methods::WALLPAPER_SET_BATCH,
+            json!({"monitor": "TEST-0", "wallpaper_only": true,
+                   "only_if_missing": true, "assignments": [
+                {"workspace": "1", "path": b.display().to_string()},
+                {"workspace": "4", "path": b.display().to_string()},
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(reply["applied"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(reply["skipped"][0]["workspace"], json!("1"), "{reply}");
+    let list: Value = c.call(methods::WALLPAPER_LIST, json!({})).unwrap();
+    assert_eq!(
+        list["monitors"][0]["workspaces"]["1"],
+        json!(a.display().to_string())
+    );
+    assert_eq!(
+        list["monitors"][0]["workspaces"]["4"],
+        json!(b.display().to_string())
+    );
+}
+
+/// A single-monitor batch must not alter another monitor's isolated
+/// workspace map, even when the workspace numbers overlap.
+#[test]
+fn wallpaper_set_batch_keeps_other_monitors_isolated() {
+    let sb = Sandbox::start();
+    let mut c = sb.client();
+    let reply: Value = c
+        .call(
+            methods::WALLPAPER_SET_BATCH,
+            json!({"monitor": "OTHER-0", "wallpaper_only": true,
+                   "assignments": [{"workspace": "1", "path": sb.wall()}]}),
+        )
+        .unwrap();
+    assert_eq!(reply["applied"].as_array().unwrap().len(), 1, "{reply}");
+    let _: Value = c
+        .call(
+            methods::WALLPAPER_SET_BATCH,
+            json!({"monitor": "TEST-0", "wallpaper_only": true, "assignments": [
+                {"workspace": "1", "path": sb.wall()},
+                {"workspace": "2", "path": sb.wall()}
+            ]}),
+        )
+        .unwrap();
+    let list: Value = c.call(methods::WALLPAPER_LIST, json!({})).unwrap();
+    let monitors = list["monitors"].as_array().unwrap();
+    let by_name = |name: &str| {
+        monitors
+            .iter()
+            .find(|m| m["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing monitor {name}: {list}"))
+    };
+    assert_eq!(
+        by_name("OTHER-0")["workspaces"],
+        json!({"1": sb.wall()}),
+        "batch on TEST-0 touched OTHER-0"
+    );
+    assert_eq!(
+        by_name("TEST-0")["workspaces"].as_object().unwrap().len(),
+        2
+    );
+}
+
 /// `wallpaper_only` assigns and paints but must not publish a palette or
 /// announce one.
 #[test]

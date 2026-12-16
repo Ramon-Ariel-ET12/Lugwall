@@ -166,6 +166,82 @@ impl Assignments {
         Ok(())
     }
 
+    /// Assign and persist several workspaces of one monitor with a single
+    /// atomic file write. Validation happens before any mutation; a failed
+    /// write restores the previous in-memory map for the monitor.
+    pub fn set_many<I>(&mut self, monitor: &str, entries: I) -> Result<(), AssignError>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        if !valid_monitor(monitor) {
+            return Err(AssignError::InvalidMonitor(monitor.to_string()));
+        }
+        let entries: Vec<(String, String)> = entries.into_iter().collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let previous = self.maps.get(monitor).cloned();
+        {
+            let map = self.maps.entry(monitor.to_string()).or_default();
+            for (workspace, path) in &entries {
+                map.insert(workspace.clone(), path.clone());
+            }
+        }
+        if let Err(e) = self.persist(monitor) {
+            match previous {
+                Some(old) => {
+                    self.maps.insert(monitor.to_string(), old);
+                }
+                None => {
+                    self.maps.remove(monitor);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Replace a monitor's entire workspace map (or remove its file when empty)
+    /// atomically relative to the in-memory map. Used to roll back a batch when
+    /// presenting the active slot fails after persistence.
+    pub fn replace_monitor(
+        &mut self,
+        monitor: &str,
+        workspaces: BTreeMap<String, String>,
+    ) -> Result<(), AssignError> {
+        if !valid_monitor(monitor) {
+            return Err(AssignError::InvalidMonitor(monitor.to_string()));
+        }
+        let previous = self.maps.get(monitor).cloned();
+        if workspaces.is_empty() {
+            self.maps.remove(monitor);
+            let path = self.file_path(monitor);
+            return match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(source) => {
+                    if let Some(old) = previous {
+                        self.maps.insert(monitor.to_string(), old);
+                    }
+                    Err(AssignError::Io { path, source })
+                }
+            };
+        }
+        self.maps.insert(monitor.to_string(), workspaces);
+        if let Err(e) = self.persist(monitor) {
+            match previous {
+                Some(old) => {
+                    self.maps.insert(monitor.to_string(), old);
+                }
+                None => {
+                    self.maps.remove(monitor);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn remove(&mut self, monitor: &str, workspace: &str) -> Result<bool, AssignError> {
         let Some(previous) = self
             .maps
@@ -310,6 +386,34 @@ mod tests {
         a.set("HDMI-1", "1", "/x").unwrap();
         a.set("DP-1", "2", "/y").unwrap();
         assert_eq!(a.monitors(), vec!["DP-1", "HDMI-1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_many_persists_once_and_rolls_back_on_error() {
+        let dir = tmpdir("many");
+        let mut a = Assignments::load(&dir).unwrap();
+        a.set("DP-1", "1", "/old.jpg").unwrap();
+        a.set_many(
+            "DP-1",
+            vec![
+                ("1".to_string(), "/new.jpg".to_string()),
+                ("2".to_string(), "/two.jpg".to_string()),
+            ],
+        )
+        .unwrap();
+        let loaded = Assignments::load(&dir).unwrap();
+        assert_eq!(loaded.get("DP-1", "1"), Some("/new.jpg"));
+        assert_eq!(loaded.get("DP-1", "2"), Some("/two.jpg"));
+
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        a.dir = blocker;
+        assert!(a
+            .set_many("DP-1", vec![("1".to_string(), "/bad.jpg".to_string())],)
+            .is_err());
+        assert_eq!(a.get("DP-1", "1"), Some("/new.jpg"));
+        assert_eq!(a.get("DP-1", "2"), Some("/two.jpg"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

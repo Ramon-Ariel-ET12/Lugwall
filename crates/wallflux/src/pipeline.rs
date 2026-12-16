@@ -54,6 +54,28 @@ pub struct ChainReport {
     pub failed_detail: String,
 }
 
+/// Result of one validated batch assignment for a single monitor.
+#[derive(Debug, Clone)]
+pub struct BatchReport {
+    pub monitor: String,
+    pub applied: Vec<(String, String)>,
+    pub skipped: Vec<(String, String)>,
+    pub rendered_workspace: Option<String>,
+    pub wallpaper_only: bool,
+    pub degraded: bool,
+    pub palette_ran: bool,
+    pub palette_ok: bool,
+    pub palette_mode: String,
+    pub palette_cached: bool,
+    pub theme_ok: bool,
+    pub variant: String,
+    pub failed_stage: String,
+    pub failed_detail: String,
+}
+
+type BatchResult = Result<(BatchReport, EventOperation), (String, Option<EventOperation>)>;
+type BatchReply = mpsc::Sender<BatchResult>;
+
 /// Work for the paint thread.
 #[derive(Clone)]
 enum Job {
@@ -66,6 +88,15 @@ enum Job {
         path: String,
         wallpaper_only: bool,
         reply: mpsc::Sender<Result<(ChainReport, EventOperation), String>>,
+    },
+    /// Validate and persist several workspaces of one monitor atomically,
+    /// painting only the active workspace when it is part of the batch.
+    SetBatch {
+        monitor: String,
+        assignments: Vec<(String, String)>,
+        wallpaper_only: bool,
+        only_if_missing: bool,
+        reply: BatchReply,
     },
     /// Repaint the currently active workspace mapping. `switch` carries what the
     /// compositor event already said; when it names a monitor and workspace the
@@ -211,6 +242,28 @@ impl Pipeline {
             })
             .map_err(|e| e.to_string())?;
         rx.recv().map_err(|e| e.to_string())?
+    }
+
+    /// Validate, persist and apply a batch of workspace assignments for one
+    /// monitor. See [`crate::ipc::methods::WALLPAPER_SET_BATCH`].
+    pub fn set_wallpapers_batch(
+        &self,
+        monitor: &str,
+        assignments: Vec<(String, String)>,
+        wallpaper_only: bool,
+        only_if_missing: bool,
+    ) -> BatchResult {
+        let (tx, rx) = mpsc::channel();
+        self.queue
+            .send(Job::SetBatch {
+                monitor: monitor.into(),
+                assignments,
+                wallpaper_only,
+                only_if_missing,
+                reply: tx,
+            })
+            .map_err(|e| (e.to_string(), None))?;
+        rx.recv().map_err(|e| (e.to_string(), None))?
     }
 
     pub fn wallpaper_degraded(&self) -> bool {
@@ -697,6 +750,7 @@ struct SetPlan {
 
 enum PlanOp {
     Set(SetPlan),
+    SetBatch(Job),
     Preview(PreviewJob),
     Repaint { switches: Vec<Switch>, force: bool },
 }
@@ -789,6 +843,9 @@ fn drain(queued: Vec<Job>) -> Drain {
                 }
                 out.set_job = Some(job.clone());
                 out.ops.push(PlanOp::Set(SetPlan { job, superseded }));
+            }
+            Job::SetBatch { .. } => {
+                out.ops.push(PlanOp::SetBatch(job));
             }
             Job::ApplyCurrent { switch } => {
                 out.want_current = true;
@@ -1040,7 +1097,10 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             }
         }
         let mut plan = drain(queued);
-        let has_set = plan.ops.iter().any(|op| matches!(op, PlanOp::Set(_)));
+        let has_set = plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, PlanOp::Set(_) | PlanOp::SetBatch(_)));
         // Priming belongs to the startup batch so the wait for readiness covers
         // palette generation too. A `set` in the same batch already runs the
         // full chain, so priming first would only be overwritten.
@@ -1072,6 +1132,37 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
                     }
                     for w in superseded {
                         let _ = w.send(Err("superseded by a newer wallpaper request".into()));
+                    }
+                    ran_set = true;
+                }
+                PlanOp::SetBatch(job) => {
+                    if let Job::SetBatch {
+                        monitor,
+                        assignments,
+                        ..
+                    } = &job
+                    {
+                        debug_log(&format!(
+                            "set_batch: {monitor} {} assignments",
+                            assignments.len()
+                        ));
+                    }
+                    let op = inner.hub.begin_operation();
+                    let seq = op.seq();
+                    let result = run_batch(&inner, &job, seq);
+                    if let Job::SetBatch { reply, .. } = &job {
+                        match result {
+                            Ok(report) => {
+                                let _ = reply.send(Ok((report, op)));
+                            }
+                            // Keep the operation open for the handler to emit
+                            // pipeline.failed with the same sequence.
+                            Err(e) => {
+                                let _ = reply.send(Err((e, Some(op))));
+                            }
+                        }
+                    } else {
+                        op.finish();
                     }
                     ran_set = true;
                 }
@@ -1226,6 +1317,148 @@ impl Inner {
         }
         self.engine
             .repaint_active(active, force.then_some(Effect::Cut));
+    }
+}
+
+fn run_batch(inner: &Inner, job: &Job, seq: u64) -> Result<BatchReport, String> {
+    let Job::SetBatch {
+        monitor,
+        assignments,
+        wallpaper_only,
+        only_if_missing,
+        ..
+    } = job
+    else {
+        unreachable!("run_batch is only called for SetBatch jobs")
+    };
+    let t0 = Instant::now();
+    // Validate the entire batch before filtering or touching assignments:
+    // one bad workspace/path rejects the whole operation. Skipped entries
+    // are validated here; the engine validates the applied entries before
+    // its single write.
+    let mut seen = std::collections::BTreeSet::new();
+    for (workspace, _) in assignments {
+        if workspace.is_empty() || workspace.chars().any(|c| c.is_control()) {
+            return Err(format!("invalid workspace '{workspace}'"));
+        }
+        if !seen.insert(workspace.as_str()) {
+            return Err(format!("duplicate workspace '{workspace}'"));
+        }
+    }
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    for (workspace, path) in assignments {
+        if *only_if_missing && inner.engine.get(monitor, workspace).is_some() {
+            inner
+                .engine
+                .validate_wallpaper(path)
+                .map_err(|e| format!("{workspace}: {e}"))?;
+            skipped.push((workspace.clone(), "already assigned".to_string()));
+        } else {
+            applied.push((workspace.clone(), path.clone()));
+        }
+    }
+    // Discover the active workspace once so only the visible slot is painted.
+    // In degraded mode (no compositor) there is nothing to paint; assignments
+    // still persist normally.
+    let active_workspace = if inner.engine.degraded() {
+        None
+    } else {
+        let mons = wallflux_wallpaper::monitor::discover()
+            .map_err(|e| format!("cannot discover monitors: {e}"))?;
+        inner.set_known_monitors(&mons.iter().map(|m| m.name.clone()).collect::<Vec<_>>());
+        let monitor_info = mons
+            .iter()
+            .find(|m| m.name == *monitor)
+            .ok_or_else(|| format!("unknown monitor '{monitor}'"))?;
+        Some(monitor_info.workspace.to_string())
+    };
+    let painted = if applied.is_empty() {
+        None
+    } else {
+        inner
+            .engine
+            .set_wallpapers_batch(monitor, &applied, active_workspace.as_deref())
+            .map_err(|e| e.to_string())?
+    };
+    let mut report = BatchReport {
+        monitor: monitor.clone(),
+        applied: applied.clone(),
+        skipped,
+        rendered_workspace: painted.as_ref().map(|outcome| outcome.workspace.clone()),
+        wallpaper_only: *wallpaper_only,
+        degraded: inner.engine.degraded(),
+        palette_ran: false,
+        palette_ok: false,
+        palette_mode: String::new(),
+        palette_cached: false,
+        theme_ok: false,
+        variant: String::new(),
+        failed_stage: String::new(),
+        failed_detail: String::new(),
+    };
+    if let Some(outcome) = painted {
+        let wallpaper_stage = StageOutcome {
+            ok: true,
+            detail: outcome.path.display().to_string(),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        };
+        if *wallpaper_only {
+            persist_pipeline(
+                &inner.state_path,
+                Some(seq),
+                None,
+                wallpaper_stage,
+                failed("skipped"),
+                failed("skipped"),
+            );
+            return Ok(report);
+        }
+        let base = ChainReport {
+            monitor: monitor.clone(),
+            workspace: outcome.workspace.clone(),
+            path: outcome.path.display().to_string(),
+            palette_ran: false,
+            palette_ok: false,
+            palette_mode: String::new(),
+            palette_cached: false,
+            theme_ok: false,
+            variant: String::new(),
+            degraded: inner.engine.degraded(),
+            failed_stage: String::new(),
+            failed_detail: String::new(),
+        };
+        let chain = colors_then_templates(
+            inner,
+            base,
+            &outcome.palette_path,
+            Some(seq),
+            wallpaper_stage,
+        );
+        report.palette_ran = chain.palette_ran;
+        report.palette_ok = chain.palette_ok;
+        report.palette_mode = chain.palette_mode;
+        report.palette_cached = chain.palette_cached;
+        report.theme_ok = chain.theme_ok;
+        report.variant = chain.variant;
+        report.failed_stage = chain.failed_stage;
+        report.failed_detail = chain.failed_detail;
+        report.degraded = chain.degraded;
+        Ok(report)
+    } else {
+        persist_pipeline(
+            &inner.state_path,
+            Some(seq),
+            None,
+            StageOutcome {
+                ok: true,
+                detail: format!("batch: {} assignment(s)", report.applied.len()),
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            },
+            failed("skipped"),
+            failed("skipped"),
+        );
+        Ok(report)
     }
 }
 

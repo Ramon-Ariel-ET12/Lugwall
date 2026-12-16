@@ -43,6 +43,7 @@ pub enum IpcError {
 /// template rendering and configuration reads are local CLI work.
 pub mod methods {
     pub const WALLPAPER_SET: &str = "wallpaper.set";
+    pub const WALLPAPER_SET_BATCH: &str = "wallpaper.set_batch";
     pub const WALLPAPER_GET: &str = "wallpaper.get";
     pub const WALLPAPER_LIST: &str = "wallpaper.list";
     pub const WALLPAPER_TRANSITION: &str = "wallpaper.transition";

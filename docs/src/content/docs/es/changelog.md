@@ -16,6 +16,13 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Añadido
 
+- Método IPC `wallpaper.set_batch` para el conjunto de espacios de un solo
+  monitor: valida de antemano el monitor, espacios únicos y todas las rutas,
+  persiste todas las asignaciones con una única escritura atómica, pinta solo el
+  espacio activo (una vez) y ejecuta la cadena de paleta/plantillas como máximo
+  una vez cuando `wallpaper_only` es falso. Informa entradas `applied`/`skipped`
+  por asignación y los espacios `rendered`, y es compatible con los clientes
+  existentes.
 - Retroalimentación DMA-BUF del compositor (`zwp_linux_dmabuf_v1` v4+): Wallflux
   lee los dispositivos DRM preferidos, la tabla de formatos/modificadores y las
   tranches de preferencia, empareja el dispositivo físico Vulkan mediante

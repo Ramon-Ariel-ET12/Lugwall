@@ -231,6 +231,7 @@ impl Handler for Daemon {
             methods::PING => Ok(json!({"pong": true})),
             methods::STATUS => Ok(self.status()),
             methods::WALLPAPER_SET => self.wallpaper_set(params),
+            methods::WALLPAPER_SET_BATCH => self.wallpaper_set_batch(params),
             methods::WALLPAPER_GET => Ok(self.wallpaper_get(params)),
             methods::WALLPAPER_LIST => Ok(self.wallpaper_list()),
             methods::WALLPAPER_TRANSITION => self.transition(params),
@@ -443,6 +444,201 @@ impl Daemon {
                 let op = self.hub.begin_operation();
                 let seq = op.seq();
                 op.finish();
+                Err(RpcError {
+                    code: Response::ENGINE_FAILED,
+                    message: e,
+                    data: Some(json!({"stage": "wallpaper", "seq": seq})),
+                })
+            }
+        }
+    }
+
+    fn wallpaper_set_batch(&self, params: &Value) -> Result<Value, RpcError> {
+        let monitor = crate::ipc::opt_str(params, "monitor").ok_or_else(|| RpcError {
+            code: Response::INVALID_PARAMS,
+            message: "missing required param 'monitor'".into(),
+            data: Some(json!({"stage": "wallpaper"})),
+        })?;
+        if monitor.is_empty()
+            || monitor == "."
+            || monitor == ".."
+            || monitor.contains(['/', '\\', '\0'])
+        {
+            return Err(RpcError {
+                code: Response::INVALID_PARAMS,
+                message: format!("invalid monitor '{monitor}'"),
+                data: Some(json!({"stage": "wallpaper"})),
+            });
+        }
+        let raw = params
+            .get("assignments")
+            .and_then(Value::as_array)
+            .ok_or_else(|| RpcError {
+                code: Response::INVALID_PARAMS,
+                message: "missing required param 'assignments' (array)".into(),
+                data: Some(json!({"stage": "wallpaper"})),
+            })?;
+        if raw.is_empty() {
+            return Err(RpcError {
+                code: Response::INVALID_PARAMS,
+                message: "assignments must not be empty".into(),
+                data: Some(json!({"stage": "wallpaper"})),
+            });
+        }
+        if raw.len() > 64 {
+            return Err(RpcError {
+                code: Response::INVALID_PARAMS,
+                message: "too many assignments (limit 64)".into(),
+                data: Some(json!({"stage": "wallpaper"})),
+            });
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut assignments = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let workspace = entry
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| RpcError {
+                    code: Response::INVALID_PARAMS,
+                    message: "each assignment needs a string 'workspace'".into(),
+                    data: Some(json!({"stage": "wallpaper"})),
+                })?;
+            if workspace.trim().is_empty()
+                || workspace.len() > 64
+                || workspace.chars().any(|c| c.is_control())
+            {
+                return Err(RpcError {
+                    code: Response::INVALID_PARAMS,
+                    message: format!("invalid workspace '{workspace}'"),
+                    data: Some(json!({"stage": "wallpaper"})),
+                });
+            }
+            if !seen.insert(workspace.clone()) {
+                return Err(RpcError {
+                    code: Response::INVALID_PARAMS,
+                    message: format!("duplicate workspace '{workspace}'"),
+                    data: Some(json!({"stage": "wallpaper"})),
+                });
+            }
+            let path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| RpcError {
+                    code: Response::INVALID_PARAMS,
+                    message: "each assignment needs a string 'path'".into(),
+                    data: Some(json!({"stage": "wallpaper"})),
+                })?;
+            let expanded = paths::expand_home(&path).to_string_lossy().into_owned();
+            if !Path::new(&expanded).is_file() {
+                return Err(RpcError {
+                    code: Response::INVALID_PARAMS,
+                    message: format!("no such file for workspace {workspace}: {expanded}"),
+                    data: Some(json!({"stage": "wallpaper", "workspace": workspace})),
+                });
+            }
+            assignments.push((workspace, expanded));
+        }
+        let wallpaper_only = params
+            .get("wallpaper_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let only_if_missing = params
+            .get("only_if_missing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match self.pipeline.set_wallpapers_batch(
+            &monitor,
+            assignments,
+            wallpaper_only,
+            only_if_missing,
+        ) {
+            Ok((report, mut op)) => {
+                let seq = op.seq();
+                if report.failed_stage == "wallpaper" {
+                    let detail = report.failed_detail.clone();
+                    op.emit(
+                        crate::ipc::events::PIPELINE_FAILED,
+                        json!({"stage": "wallpaper", "detail": detail}),
+                    );
+                    op.finish();
+                    self.persist_seq(seq);
+                    return Err(RpcError {
+                        code: Response::ENGINE_FAILED,
+                        message: detail,
+                        data: Some(json!({"stage": "wallpaper", "seq": seq})),
+                    });
+                }
+                for (workspace, path) in &report.applied {
+                    op.emit(
+                        crate::ipc::events::WALLPAPER_CHANGED,
+                        json!({"monitor": report.monitor, "workspace": workspace, "path": path}),
+                    );
+                }
+                for (workspace, reason) in &report.skipped {
+                    let existing = self.pipeline.wallpaper_for(&report.monitor, workspace);
+                    op.emit(
+                        crate::ipc::events::WALLPAPER_CHANGED,
+                        json!({"monitor": report.monitor, "workspace": workspace,
+                               "path": existing, "skipped": reason}),
+                    );
+                }
+                if report.failed_stage == "color" {
+                    op.emit(
+                        crate::ipc::events::PIPELINE_FAILED,
+                        json!({"stage": "color", "detail": report.failed_detail}),
+                    );
+                } else if report.palette_ran {
+                    if !report.palette_ok {
+                        op.emit(
+                            crate::ipc::events::PIPELINE_FAILED,
+                            json!({"stage": report.failed_stage, "detail": report.failed_detail}),
+                        );
+                    } else {
+                        op.emit(
+                            crate::ipc::events::PALETTE_CHANGED,
+                            json!({"mode": report.palette_mode,
+                                   "from_cache": report.palette_cached}),
+                        );
+                        op.emit(
+                            crate::ipc::events::THEME_CHANGED,
+                            json!({"variant": report.variant,
+                                   "partial": !report.theme_ok}),
+                        );
+                        if !report.theme_ok {
+                            op.emit(
+                                crate::ipc::events::PIPELINE_FAILED,
+                                json!({"stage": "theme", "detail": report.failed_detail}),
+                            );
+                        }
+                    }
+                }
+                op.finish();
+                Ok(json!({
+                    "monitor": report.monitor,
+                    "applied": report.applied.iter().map(|(workspace, path)|
+                        json!({"monitor": report.monitor, "workspace": workspace, "path": path})).collect::<Vec<_>>(),
+                    "skipped": report.skipped.iter().map(|(workspace, reason)|
+                        json!({"monitor": report.monitor, "workspace": workspace, "reason": reason})).collect::<Vec<_>>(),
+                    "rendered": report.rendered_workspace.iter().map(|workspace|
+                        json!({"monitor": report.monitor, "workspace": workspace})).collect::<Vec<_>>(),
+                    "palette": report.palette_ok,
+                    "theme": report.theme_ok,
+                    "wallpaper_only": report.wallpaper_only,
+                    "degraded": report.degraded,
+                    "seq": seq,
+                }))
+            }
+            Err((e, maybe_op)) => {
+                let mut op = maybe_op.unwrap_or_else(|| self.hub.begin_operation());
+                let seq = op.seq();
+                op.emit(
+                    crate::ipc::events::PIPELINE_FAILED,
+                    json!({"stage": "wallpaper", "detail": e}),
+                );
+                op.finish();
+                self.persist_seq(seq);
                 Err(RpcError {
                     code: Response::ENGINE_FAILED,
                     message: e,

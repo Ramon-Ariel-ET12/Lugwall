@@ -876,6 +876,111 @@ impl Engine {
         Ok(outcome)
     }
 
+    /// Validate one wallpaper path without presenting it. Animated files need
+    /// the external player; still files only have their header/dimensions read
+    /// so a large batch does not decode every image up front.
+    pub fn validate_wallpaper(&self, path: &str) -> Result<(), EngineError> {
+        let file = std::fs::File::open(path).map_err(|source| {
+            EngineError::Decode(decode::DecodeError::Read {
+                path: path.to_string(),
+                source,
+            })
+        })?;
+        let meta = file.metadata().map_err(|source| {
+            EngineError::Decode(decode::DecodeError::Read {
+                path: path.to_string(),
+                source,
+            })
+        })?;
+        if !meta.is_file() {
+            return Err(EngineError::Decode(decode::DecodeError::Decode {
+                path: path.to_string(),
+                detail: "not a regular file".into(),
+            }));
+        }
+        if is_animated(path) {
+            if !self.player.available() {
+                return Err(EngineError::Player(player::PlayerError::Missing));
+            }
+            return Ok(());
+        }
+        decode::validate(path)?;
+        Ok(())
+    }
+
+    /// Validate a whole batch first, persist it with one atomic write, and
+    /// paint at most the currently active workspace when it is part of the
+    /// batch. Inactive slots are stored without rendering or changing the
+    /// visible monitor. A failed validation or write leaves assignments
+    /// untouched; if presenting the active slot fails after the write, the
+    /// previous map is restored and the previous active image repainted.
+    pub fn set_wallpapers_batch(
+        &self,
+        monitor: &str,
+        entries: &[(String, String)],
+        active_workspace: Option<&str>,
+    ) -> Result<Option<SetOutcome>, EngineError> {
+        if !crate::assign::valid_monitor(monitor) {
+            return Err(EngineError::Assign(
+                crate::assign::AssignError::InvalidMonitor(monitor.to_string()),
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        for (workspace, path) in entries {
+            if workspace.is_empty() || workspace.chars().any(|c| c.is_control()) {
+                return Err(EngineError::Decode(decode::DecodeError::Decode {
+                    path: path.clone(),
+                    detail: format!("invalid workspace '{workspace}'"),
+                }));
+            }
+            if !seen.insert(workspace.as_str()) {
+                return Err(EngineError::Decode(decode::DecodeError::Decode {
+                    path: path.clone(),
+                    detail: format!("duplicate workspace '{workspace}'"),
+                }));
+            }
+            self.validate_wallpaper(path)?;
+        }
+        let active =
+            active_workspace.and_then(|ws| entries.iter().find(|(workspace, _)| workspace == ws));
+        let previous_active = active_workspace.and_then(|ws| self.get(monitor, ws));
+        let previous_map = locks::lock(&self.assignments).workspaces_for(monitor);
+        // Decode the active still before mutating anything persisted, so a
+        // corrupt image rejects the batch without a write or a paint.
+        if let Some((_, path)) = active {
+            if !is_animated(path) && self.still(path).is_none() {
+                return Err(EngineError::Decode(decode::DecodeError::Decode {
+                    path: path.clone(),
+                    detail: "unsupported or corrupt image".into(),
+                }));
+            }
+        }
+        // Persist once, then present the single active slot. If presenting
+        // fails, restore the previous map and repaint the previous active
+        // image (when one existed).
+        locks::lock(&self.assignments).set_many(monitor, entries.iter().cloned())?;
+        let painted = match active {
+            Some((workspace, path)) => match self.present(monitor, Some(workspace), path) {
+                Ok(outcome) => Some(outcome),
+                Err(e) => {
+                    let rollback =
+                        locks::lock(&self.assignments).replace_monitor(monitor, previous_map);
+                    if let Some(workspace) = active_workspace {
+                        if let Some(previous) = previous_active {
+                            let _ = self.present(monitor, Some(workspace), &previous);
+                        }
+                    }
+                    if let Err(rollback_err) = rollback {
+                        return Err(rollback_err.into());
+                    }
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        Ok(painted)
+    }
+
     /// Present `path` on `monitor` without persisting (preview path included).
     pub fn present(
         &self,
@@ -2310,6 +2415,89 @@ mod tests {
             metrics.total_preparation_and_animation(),
             metrics.preparation_time + metrics.animation_elapsed
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_assigns_all_and_paints_only_the_active_workspace() {
+        let (eng, backend) = engine();
+        let dir = std::env::temp_dir().join(format!("wf-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        let c = dir.join("c.png");
+        png(&a, [200, 40, 40]);
+        png(&b, [40, 200, 40]);
+        png(&c, [40, 40, 200]);
+        let entries = vec![
+            ("1".to_string(), a.to_string_lossy().into_owned()),
+            ("2".to_string(), b.to_string_lossy().into_owned()),
+            ("3".to_string(), c.to_string_lossy().into_owned()),
+        ];
+        let painted = eng
+            .set_wallpapers_batch("DP-1", &entries, Some("2"))
+            .unwrap()
+            .expect("active workspace was painted");
+        assert_eq!(painted.workspace, "2");
+        for (ws, path) in &entries {
+            assert_eq!(eng.get("DP-1", ws).as_deref(), Some(path.as_str()));
+        }
+        assert!(eng.shows("DP-1", 2));
+        assert!(!eng.shows("DP-1", 1));
+        assert!(!eng.shows("DP-1", 3));
+        let (_, _, frame) = backend.last("DP-1").expect("active frame");
+        assert_eq!(&frame[0..4], &[40, 200, 40, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_rejects_invalid_entries_without_mutating_assignments() {
+        let (eng, _) = engine();
+        let dir = std::env::temp_dir().join(format!("wf-batchbad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ok = dir.join("ok.png");
+        let bad = dir.join("bad.png");
+        png(&ok, [1, 2, 3]);
+        std::fs::write(&bad, b"not an image").unwrap();
+        let first = vec![("1".to_string(), ok.to_string_lossy().into_owned())];
+        eng.set_wallpapers_batch("DP-1", &first, None).unwrap();
+        let bad_batch = vec![
+            ("1".to_string(), ok.to_string_lossy().into_owned()),
+            ("2".to_string(), bad.to_string_lossy().into_owned()),
+        ];
+        assert!(eng.set_wallpapers_batch("DP-1", &bad_batch, None).is_err());
+        assert_eq!(
+            eng.get("DP-1", "1"),
+            Some(ok.to_string_lossy().into_owned())
+        );
+        assert_eq!(eng.get("DP-1", "2"), None);
+        let dup = vec![
+            ("1".to_string(), ok.to_string_lossy().into_owned()),
+            ("1".to_string(), ok.to_string_lossy().into_owned()),
+        ];
+        assert!(eng.set_wallpapers_batch("DP-1", &dup, None).is_err());
+        let missing = vec![(
+            "1".to_string(),
+            dir.join("missing.png").to_string_lossy().into_owned(),
+        )];
+        assert!(eng.set_wallpapers_batch("DP-1", &missing, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_without_active_entry_does_not_paint() {
+        let (eng, backend) = engine();
+        let dir = std::env::temp_dir().join(format!("wf-batchoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a.png");
+        png(&a, [9, 8, 7]);
+        let entries = vec![("2".to_string(), a.to_string_lossy().into_owned())];
+        let painted = eng
+            .set_wallpapers_batch("DP-1", &entries, Some("1"))
+            .unwrap();
+        assert!(painted.is_none());
+        assert_eq!(eng.get("DP-1", "2"), Some(a.to_string_lossy().into_owned()));
+        assert!(backend.last("DP-1").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -44,6 +44,7 @@ fallo de la etapa de color se informa con el evento `pipeline.failed` con
 | Método | Parámetros | Resultado |
 |---|---|---|
 | `wallpaper.set` | `{path, monitor?, workspace?="1", wallpaper_only?, only_if_missing?}` | `{applied:[{monitor,workspace}], skipped?:[{monitor,workspace,reason}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
+| `wallpaper.set_batch` | `{monitor, assignments:[{workspace,path}], wallpaper_only?, only_if_missing?}` | `{monitor, applied:[{monitor,workspace,path}], skipped:[{monitor,workspace,reason}], rendered:[{monitor,workspace}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
 | `wallpaper.get` | `{monitor?, workspace?}` | `{entries:[{monitor,workspace,path}]}` |
 | `wallpaper.list` | — | `{monitors:[{name,workspaces:{ws:path}}], known_monitors:[…]}` |
 | `wallpaper.transition` | `{name?, easing?}` | `{transition, easing}`; un nombre o curva desconocidos son `-32602` |
@@ -95,6 +96,23 @@ demonio para aplicar un `graphics.backend` modificado.
 renderizar plantillas, y no publica `palette.changed` / `theme.changed`. Con
 `only_if_missing` no hace nada para un espacio que ya tiene asignación (y lo dice
 en `skipped`).
+
+`wallpaper.set_batch` asigna un conjunto completo de espacios para un solo
+monitor: `monitor` es obligatorio y debe ser un nombre de salida válido;
+`assignments` es un arreglo no vacío de hasta 64 espacios únicos con archivos
+existentes. Todo el lote se valida antes de cambiar nada; una ruta ausente o
+inválida, un espacio o monitor inválido o un espacio duplicado rechaza la
+solicitud con `-32602` y deja las asignaciones intactas. Las entradas válidas se
+persisten para el monitor con una única escritura atómica del archivo de
+asignaciones. Solo se pinta el espacio que el compositor informa como activo en
+esa salida (como máximo una vez, con la transición configurada) y aparece en
+`rendered`; los espacios inactivos se guardan sin renderizar. Un lote con
+`wallpaper_only:false` ejecuta la cadena de paleta/plantillas como máximo una vez,
+para ese espacio activo. `only_if_missing` omite los espacios que ya tienen
+asignación y los informa en `skipped`. Los demás monitores nunca se modifican.
+Todas las entradas aplicadas/omitidas comparten una secuencia de eventos y un
+`wallpaper.changed` por espacio; `palette.changed`/`theme.changed` solo siguen
+cuando el espacio activo ejecutó la cadena de color.
 
 ## Eventos
 

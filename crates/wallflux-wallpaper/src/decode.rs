@@ -68,6 +68,56 @@ pub(crate) fn checked_frame_bytes(width: u32, height: u32) -> Result<usize, Stri
     .map_err(|_| "frame bytes do not fit in memory".to_string())
 }
 
+/// Validate a still image without decoding its pixels: the file must be
+/// readable, within the encoded-size cap, have a supported format and be
+/// within the pixel limits. Used by batch assignment so an invalid entry
+/// rejects the whole batch before anything is persisted or painted.
+pub fn validate(path: &str) -> Result<(), DecodeError> {
+    let file = std::fs::File::open(path).map_err(|source| DecodeError::Read {
+        path: path.to_string(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| DecodeError::Read {
+        path: path.to_string(),
+        source,
+    })?;
+    if meta.len() > MAX_ENCODED_BYTES {
+        return Err(DecodeError::Read {
+            path: path.to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "encoded image is {} bytes (limit {MAX_ENCODED_BYTES})",
+                    meta.len()
+                ),
+            ),
+        });
+    }
+    let (width, height) = image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|e| DecodeError::Decode {
+            path: path.to_string(),
+            detail: e.to_string(),
+        })?
+        .into_dimensions()
+        .map_err(|e| DecodeError::Decode {
+            path: path.to_string(),
+            detail: e.to_string(),
+        })?;
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| DecodeError::Decode {
+            path: path.to_string(),
+            detail: "image dimensions overflow".into(),
+        })?;
+    check_pixels(pixels, path)?;
+    checked_frame_bytes(width, height).map_err(|detail| DecodeError::Decode {
+        path: path.to_string(),
+        detail,
+    })?;
+    Ok(())
+}
+
 /// Decode a still image file into RGBA.
 pub fn load(path: &str) -> Result<Arc<Decoded>, DecodeError> {
     let file = std::fs::File::open(path).map_err(|source| DecodeError::Read {
