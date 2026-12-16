@@ -152,12 +152,18 @@ impl Palette {
         })
     }
 
-    /// Write the palette JSON atomically. Returns whether the file changed.
-    pub fn export(&self, path: &Path) -> std::io::Result<bool> {
+    /// The exported palette JSON document, newline-terminated.
+    pub fn export_bytes(&self) -> std::io::Result<Vec<u8>> {
         let text = serde_json::to_string_pretty(&self.to_json()).map_err(std::io::Error::other)?;
         let mut body = text;
         body.push('\n');
-        crate::template::fs::write_if_changed(path, body.as_bytes(), false)
+        Ok(body.into_bytes())
+    }
+
+    /// Write the palette JSON atomically. Returns whether the file changed.
+    pub fn export(&self, path: &Path) -> std::io::Result<bool> {
+        let body = self.export_bytes()?;
+        crate::template::fs::write_if_changed(path, &body, false)
     }
 }
 

@@ -106,7 +106,8 @@ already has an assignment (and says so in `skipped`).
 
 A full chain emits `wallpaper.changed`, then `palette.changed`, then
 `theme.changed` (`partial:true` when a template failed). `engine.status_changed`
-reports real transitions: `{daemon, ready}` after the socket is bound,
+reports real transitions: `{daemon, ready}` after the startup palette and paint
+complete (bounded at 10 s),
 `{daemon, reloaded}` after a successful reload, `{daemon, stopping}` once before
 exit, and `{wallpaper, ready|degraded}` when compositor availability changes.
 

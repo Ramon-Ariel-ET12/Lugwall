@@ -10,7 +10,7 @@ Wayland. Los píxeles en vivo necesitan Hyprland (u otro compositor wlroots con
 ## 1. Iniciar el demonio
 
 ```bash
-wallflux daemon run     # vuelve cuando el socket está enlazado
+wallflux daemon run     # vuelve cuando el demonio informa de que está listo
 wallflux status
 ```
 

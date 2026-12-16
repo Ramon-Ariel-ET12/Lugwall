@@ -34,7 +34,6 @@ Latest changes across releases and the unreleased tree, newest first.
   releases={[
     {
       version: '0.2.3',
-      date: '2026-12-11',
       unreleased: true,
       categories: [
         { label: 'Added', tone: 'added' },
@@ -113,7 +112,7 @@ wallpaper engine → color palette → palette.json → your templates
 
 ```bash
 paru -S wallflux-bin                 # or wallflux-git
-wallflux daemon run                  # returns once the socket is bound
+wallflux daemon run                  # returns once the daemon reports ready
 wallflux set ~/walls/hero.jpg        # paint + palette + JSON + templates
 wallflux status
 ```

@@ -103,10 +103,10 @@ SIGTERM/SIGINT take the same path; no worker thread calls `process::exit`.
 
 - A wallpaper failure aborts the chain: nothing is written.
 - A palette failure keeps the wallpaper: `pipeline.failed{stage:"color"}`.
-- A template failure keeps the palette JSON and the other templates: the render
-  component reports which entries failed
-  (`pipeline.failed{stage:"theme"}`).
-- A failing or timed-out hook is reported, never fatal: it is a user side effect
-  (reload a bar), not part of producing the theme.
-- Every chain gets a monotonic `seq`, persisted with the last summary and carried
-  by every event, so clients can order notifications across a restart.
+- A template or hook failure aborts the transactional theme publish and rolls
+  back every output file (including `palette.json`); the failed entry and hooks
+  are reported (`pipeline.failed{stage:"theme"}`). Hooks already executed cannot
+  have their external side effects undone.
+- Every operation gets a monotonic `seq`, persisted so clients can order
+  notifications across a restart; events belonging to one operation share its
+  sequence and batches are delivered in sequence order.

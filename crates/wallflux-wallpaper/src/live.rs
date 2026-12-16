@@ -23,15 +23,19 @@
 
 use std::collections::HashMap;
 use std::os::unix::io::{AsFd, AsRawFd};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wayland_client::{
-    protocol::{wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool,
+        wl_surface,
+    },
     Connection, Dispatch, Proxy, QueueHandle,
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
-    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 #[cfg(feature = "gpu")]
 use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
@@ -47,6 +51,9 @@ struct Output {
     /// Stable identity across registry churn (used by buffer-release tags, which
     /// must not follow a Vec index after an output is removed).
     id: u64,
+    /// Monotonic buffer-generation epoch per output. Never reset by surface
+    /// destruction/Closed, so graveyard and live pools can never collide.
+    next_generation: u64,
     /// Registry name, so `global_remove` can find this output.
     global_name: u32,
     wl: wl_output::WlOutput,
@@ -122,6 +129,27 @@ fn destroy_gpu_slots(mut old: GpuSlots) {
 }
 
 #[cfg(feature = "gpu")]
+fn gpu_slots_free(old: &GpuSlots) -> bool {
+    match &old.sync {
+        Some(shared) => old.slots.iter().enumerate().all(|(slot_idx, slot)| {
+            match shared.release.get(slot_idx) {
+                Some(timeline) => slot_reusable(slot.released, slot.release_point, true, |p| {
+                    shared
+                        .drm
+                        .signaled(timeline.handle, p)
+                        .map_err(|e| format!("drm syncobj wait: {e}"))
+                })
+                .unwrap_or(false),
+                None => false,
+            }
+        }),
+        None => old.slots.iter().all(|slot| {
+            slot_reusable(slot.released, slot.release_point, false, |_| Ok(false)).unwrap_or(false)
+        }),
+    }
+}
+
+#[cfg(feature = "gpu")]
 fn slot_reusable(
     released: bool,
     release_point: Option<u64>,
@@ -149,7 +177,7 @@ fn create_explicit_sync(
     qh: &QueueHandle<State>,
 ) -> Result<ExplicitSync, String> {
     let mut handles = Vec::new();
-    let mut make_timeline = |next_point: u64| -> Result<SyncTimeline, String> {
+    let mut make_timeline = || -> Result<SyncTimeline, String> {
         let handle = drm
             .create(false)
             .map_err(|e| format!("drm syncobj create: {e}"))?;
@@ -162,33 +190,35 @@ fn create_explicit_sync(
         Ok(SyncTimeline {
             handle,
             proxy,
-            next_point,
+            next_point: AtomicU64::new(1),
         })
     };
     let mut proxies: Vec<wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1> =
         Vec::new();
     let mut surface_sync = None;
     let result = (|| -> Result<ExplicitSync, String> {
-        let acquire = make_timeline(1)?;
+        let acquire = make_timeline()?;
         proxies.push(acquire.proxy.clone());
         let surface_obj = manager.get_surface(surface, qh, ());
         surface_sync = Some(surface_obj.clone());
         let mut release = Vec::with_capacity(SLOTS);
         for _ in 0..SLOTS {
-            let timeline = make_timeline(1)?;
+            let timeline = make_timeline()?;
             proxies.push(timeline.proxy.clone());
             release.push(timeline);
         }
         Ok(ExplicitSync {
-            drm: std::sync::Arc::clone(drm),
             surface_sync: surface_obj,
-            acquire,
-            release,
+            shared: Arc::new(SyncShared {
+                drm: Arc::clone(drm),
+                acquire,
+                release,
+            }),
         })
     })();
     if result.is_err() {
-        // Reverse-order rollback mirrors `ExplicitSync::drop`: destroy the
-        // surface sync first, then timeline proxies, then DRM handles.
+        // Reverse-order rollback mirrors `ExplicitSync`/`SyncShared` drop:
+        // destroy the surface sync first, then timeline proxies, then DRM handles.
         if let Some(obj) = surface_sync.take() {
             obj.destroy();
         }
@@ -222,28 +252,73 @@ fn surface_damage(surface: &wl_surface::WlSurface, x: i32, y: i32, width: i32, h
 
 #[cfg(feature = "gpu")]
 fn open_drm_device(preferred: Option<&std::path::Path>) -> Result<drm_syncobj::Device, String> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(path) = preferred {
-        candidates.push(path.to_path_buf());
+    let path = preferred.ok_or("no Vulkan DRM render node")?;
+    drm_syncobj::Device::open(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[derive(Clone, Debug, Default)]
+struct DmabufTranche {
+    device: Option<u64>,
+    /// Format + modifier pairs in compositor preference order.
+    formats: Vec<(u32, u64)>,
+}
+
+fn dmabuf_modifiers_for_devices(
+    state: &State,
+    format: u32,
+    device_filter: Option<&[u64]>,
+) -> Vec<u64> {
+    // `create_immed` is only available from v2; advertising DMA-BUF for a v1
+    // compositor would select GPU only to fail slot creation on first paint.
+    if state.dmabuf_version < 2 {
+        return Vec::new();
     }
-    for entry in std::fs::read_dir("/dev/dri")
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("renderD") {
-            candidates.push(entry.path());
+    let mut result: Vec<u64> = Vec::new();
+    let push_modifier = |result: &mut Vec<u64>, modifier: u64| {
+        // DRM_FORMAT_MOD_INVALID means implicit/linear allocation, not an
+        // explicit modifier token.
+        let modifier = if modifier == u64::MAX { 0 } else { modifier };
+        if !result.contains(&modifier) {
+            result.push(modifier);
+        }
+    };
+    let collect = |filter: Option<&[u64]>, result: &mut Vec<u64>| {
+        for tranche in &state.feedback_tranches {
+            if let (Some(filter), Some(device)) = (filter, tranche.device) {
+                if !filter.is_empty() && !filter.contains(&device) {
+                    continue;
+                }
+            }
+            for (fmt, modifier) in &tranche.formats {
+                if *fmt == format {
+                    push_modifier(result, *modifier);
+                }
+            }
+        }
+    };
+    collect(device_filter, &mut result);
+    if result.is_empty() && device_filter.is_some_and(|filter| !filter.is_empty()) {
+        // The compositor may advertise only a device-less or main-device
+        // tranche; fall back to the unrestricted order rather than losing all
+        // DMA-BUF support.
+        collect(None, &mut result);
+    }
+    if let Some(legacy) = state.dmabuf_formats.get(&format) {
+        if legacy.is_empty() {
+            // A v2/v3 compositor advertising only the format supports the
+            // implicit modifier; try linear tiling if the GPU exports it.
+            push_modifier(&mut result, 0);
+        } else {
+            for modifier in legacy {
+                push_modifier(&mut result, *modifier);
+            }
         }
     }
-    let mut last = String::from("no DRM render node found");
-    for path in candidates {
-        match drm_syncobj::Device::open(&path) {
-            Ok(device) => return Ok(device),
-            Err(e) => last = format!("{}: {e}", path.display()),
-        }
-    }
-    Err(last)
+    result
+}
+
+fn dmabuf_modifiers_for(state: &State, format: u32) -> Vec<u64> {
+    dmabuf_modifiers_for_devices(state, format, None)
 }
 
 /// One DMA-BUF buffer slot attached to a wl_buffer.
@@ -256,6 +331,11 @@ struct GpuSlot {
 }
 
 /// Persistent triple-buffered DMA-BUF store, analogous to [`ShmSlots`].
+///
+/// Each generation pins the explicit-sync timeline session it was committed
+/// with. When a resize or surface reset retires these slots, their release
+/// points stay attached to this session's release timelines; they are never
+/// compared against a freshly created session that restarts its points at 1.
 #[cfg(feature = "gpu")]
 struct GpuSlots {
     slots: Vec<GpuSlot>,
@@ -263,6 +343,7 @@ struct GpuSlots {
     width: u32,
     height: u32,
     generation: u64,
+    sync: Option<Arc<SyncShared>>,
 }
 
 /// Negotiated GPU presentation state on this connection.
@@ -283,13 +364,15 @@ use drm_syncobj::Device as DrmDevice;
 struct SyncTimeline {
     handle: u32,
     proxy: wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
-    next_point: u64,
+    next_point: AtomicU64,
 }
 
+/// Timeline session shared by the current surface sync and every retired slot
+/// committed under it. The refcount keeps release timelines alive until the
+/// last buffer referencing them has been released or reaped.
 #[cfg(feature = "gpu")]
-struct ExplicitSync {
-    drm: std::sync::Arc<DrmDevice>,
-    surface_sync: wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+struct SyncShared {
+    drm: Arc<DrmDevice>,
     /// Timeline for acquire points; never doubles as a release timeline.
     acquire: SyncTimeline,
     /// One separate release timeline per buffer slot: signaling a point on one
@@ -298,15 +381,27 @@ struct ExplicitSync {
 }
 
 #[cfg(feature = "gpu")]
-impl Drop for ExplicitSync {
+impl Drop for SyncShared {
     fn drop(&mut self) {
-        self.surface_sync.destroy();
         self.acquire.proxy.destroy();
         let _ = self.drm.destroy(self.acquire.handle);
         for timeline in &self.release {
             timeline.proxy.destroy();
             let _ = self.drm.destroy(timeline.handle);
         }
+    }
+}
+
+#[cfg(feature = "gpu")]
+struct ExplicitSync {
+    surface_sync: wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+    shared: Arc<SyncShared>,
+}
+
+#[cfg(feature = "gpu")]
+impl Drop for ExplicitSync {
+    fn drop(&mut self) {
+        self.surface_sync.destroy();
     }
 }
 
@@ -449,6 +544,20 @@ mod drm_syncobj {
                 point: 0,
             };
             ioctl(self.raw(), DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &mut req)?;
+            if req.fd < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "drm syncobj handle_to_fd returned a negative fd",
+                ));
+            }
+            // Vulkan/DRM do not guarantee FD_CLOEXEC on returned descriptors;
+            // child hooks/ffmpeg/mpvpaper must not inherit the syncobj fd.
+            let rc = unsafe { libc::fcntl(req.fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            if rc < 0 {
+                let err = last_error();
+                unsafe { libc::close(req.fd) };
+                return Err(err);
+            }
             use std::os::fd::FromRawFd;
             Ok(unsafe { OwnedFd::from_raw_fd(req.fd) })
         }
@@ -497,8 +606,18 @@ struct State {
     xdg_mgr: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
     dmabuf_version: u32,
-    /// Advertised DRM format modifiers per DRM fourcc.
+    /// Legacy advertised DRM format modifiers per DRM fourcc (v1–v3).
     dmabuf_formats: HashMap<u32, Vec<u64>>,
+    /// Default DMA-BUF feedback object (v4+) and its parsed state.
+    dmabuf_feedback: Option<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>,
+    feedback_table: Vec<(u32, u64)>,
+    feedback_main_device: Option<u64>,
+    feedback_tranches: Vec<DmabufTranche>,
+    feedback_staging_main: Option<u64>,
+    feedback_staging_tranches: Vec<DmabufTranche>,
+    feedback_current: Option<DmabufTranche>,
+    feedback_done: bool,
+    roundtrip_done: bool,
     /// Formats advertised by wl_shm (ARGB8888 is required for our pools).
     shm_formats: Vec<u32>,
     #[cfg(feature = "gpu")]
@@ -508,6 +627,12 @@ struct State {
     gpu_import_failed: bool,
     outputs: Vec<Output>,
     next_output_id: u64,
+    /// Detached buffer generations kept alive until the compositor releases
+    /// them (global removal / layer-surface Closed). Dropping a wl_buffer does
+    /// not prove the compositor stopped sampling its backing storage.
+    graveyard_shm: Vec<(u64, ShmSlots)>,
+    #[cfg(feature = "gpu")]
+    graveyard_gpu: Vec<(u64, GpuSlots)>,
 }
 
 pub struct WaylandBackend {
@@ -537,6 +662,15 @@ impl WaylandBackend {
             dmabuf: None,
             dmabuf_version: 0,
             dmabuf_formats: HashMap::new(),
+            dmabuf_feedback: None,
+            feedback_table: Vec::new(),
+            feedback_main_device: None,
+            feedback_tranches: Vec::new(),
+            feedback_staging_main: None,
+            feedback_staging_tranches: Vec::new(),
+            feedback_current: None,
+            feedback_done: false,
+            roundtrip_done: false,
             shm_formats: Vec::new(),
             #[cfg(feature = "gpu")]
             syncobj_mgr: None,
@@ -544,6 +678,9 @@ impl WaylandBackend {
             gpu_import_failed: false,
             outputs: Vec::new(),
             next_output_id: 1,
+            graveyard_shm: Vec::new(),
+            #[cfg(feature = "gpu")]
+            graveyard_gpu: Vec::new(),
         };
         let display = conn.display();
         display.get_registry(&qh, ());
@@ -593,19 +730,44 @@ impl WaylandBackend {
 }
 
 impl WaylandBackend {
-    /// DRM format modifiers the compositor accepts for `format`.
+    /// DRM format modifiers the compositor accepts for `format`, ordered by
+    /// preference (feedback tranches first, then legacy format/modifier events).
     pub fn dmabuf_modifiers(&self, format: u32) -> Vec<u64> {
         let mut live = crate::locks::lock(&self.inner);
         live.pump();
-        let mut list = live
-            .state
-            .dmabuf_formats
-            .get(&format)
-            .cloned()
-            .unwrap_or_default();
-        list.sort_unstable();
-        list.dedup();
-        list
+        dmabuf_modifiers_for(&live.state, format)
+    }
+
+    /// Preferred DRM device identifiers (`dev_t`) advertised by the compositor
+    /// (main device first, then feedback tranches).
+    pub fn dmabuf_preferred_devices(&self) -> Vec<u64> {
+        let mut live = crate::locks::lock(&self.inner);
+        live.pump();
+        let state = &live.state;
+        let mut devices = Vec::new();
+        if let Some(main) = state.feedback_main_device.or(state.feedback_staging_main) {
+            devices.push(main);
+        }
+        for tranche in state
+            .feedback_tranches
+            .iter()
+            .chain(state.feedback_staging_tranches.iter())
+        {
+            if let Some(device) = tranche.device {
+                if !devices.contains(&device) {
+                    devices.push(device);
+                }
+            }
+        }
+        devices
+    }
+
+    /// Compositor modifier order filtered to tranches targeting one of
+    /// `gpu_devices` (empty/device-less entries stay eligible).
+    pub fn dmabuf_modifiers_for_gpu(&self, format: u32, gpu_devices: &[u64]) -> Vec<u64> {
+        let mut live = crate::locks::lock(&self.inner);
+        live.pump();
+        dmabuf_modifiers_for_devices(&live.state, format, Some(gpu_devices))
     }
 
     /// True when the compositor advertises explicit synchronization
@@ -638,12 +800,8 @@ impl WaylandBackend {
         if live.state.dmabuf.is_none() {
             return Err("compositor lacks zwp_linux_dmabuf_v1".into());
         }
-        let supported = live
-            .state
-            .dmabuf_formats
-            .get(&wallflux_gpu::DRM_FORMAT_ARGB8888)
-            .map(|mods| mods.contains(&modifier))
-            .unwrap_or(false);
+        let supported = dmabuf_modifiers_for(&live.state, wallflux_gpu::DRM_FORMAT_ARGB8888)
+            .contains(&modifier);
         if !supported {
             return Err(format!(
                 "compositor does not accept DRM format modifier {modifier:#x} for ARGB8888"
@@ -652,16 +810,27 @@ impl WaylandBackend {
         let mut explicit = false;
         let mut drm = None;
         if want_explicit && live.state.syncobj_mgr.is_some() {
-            match open_drm_device(gpu.info().render_node.as_deref()) {
-                Ok(device) => {
-                    drm = Some(std::sync::Arc::new(device));
-                    explicit = true;
-                }
-                Err(e) => {
-                    eprintln!(
-                        "wallflux: explicit sync unavailable ({e}); using implicit DMA-BUF synchronization"
-                    );
-                }
+            // Only open the render node that the Vulkan physical device reports
+            // via VK_EXT_physical_device_drm. Guessing another /dev/dri/renderD*
+            // can bind explicit-sync timelines to a different GPU and trigger a
+            // fatal `invalid_timeline` Wayland protocol error on multi-GPU systems.
+            let preferred = gpu.info().render_node.clone();
+            match preferred {
+                Some(path) => match open_drm_device(Some(&path)) {
+                    Ok(device) => {
+                        drm = Some(std::sync::Arc::new(device));
+                        explicit = true;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "wallflux: explicit sync unavailable for {} ({e}); using implicit DMA-BUF synchronization",
+                            path.display()
+                        );
+                    }
+                },
+                None => eprintln!(
+                    "wallflux: explicit sync unavailable (GPU has no DRM render-node identity); using implicit DMA-BUF synchronization"
+                ),
             }
         }
         live.gpu = Some(GpuIntegration {
@@ -709,6 +878,11 @@ impl SurfaceBackend for WaylandBackend {
         // a newly added output stayed invisible until some unrelated frame
         // release happened to be read, and a removed one stayed in the list.
         live.pump();
+        // CPU byte frames use wl_shm; dropping any GPU/explicit-sync state
+        // first prevents a stale surface-sync object from being attached to an
+        // SHM commit.
+        #[cfg(feature = "gpu")]
+        live.detach_gpu();
         let _ = live.show_frame(monitor, frame, width, height);
     }
 
@@ -819,44 +993,32 @@ impl Live {
                 let mut keep = Vec::new();
                 let old_gpu = std::mem::take(&mut self.state.outputs[idx].retired_gpu);
                 for old in old_gpu {
-                    let free = {
-                        let sync = self.state.outputs[idx].sync.as_ref();
-                        old.slots
-                            .iter()
-                            .enumerate()
-                            .all(|(slot_idx, slot)| match sync {
-                                Some(sync) => sync
-                                    .release
-                                    .get(slot_idx)
-                                    .map(|timeline| {
-                                        slot_reusable(
-                                            slot.released,
-                                            slot.release_point,
-                                            true,
-                                            |p| {
-                                                sync.drm
-                                                    .signaled(timeline.handle, p)
-                                                    .map_err(|e| format!("drm syncobj wait: {e}"))
-                                            },
-                                        )
-                                        .unwrap_or(false)
-                                    })
-                                    .unwrap_or(false),
-                                None => {
-                                    slot_reusable(slot.released, slot.release_point, false, |_| {
-                                        Ok(false)
-                                    })
-                                    .unwrap_or(false)
-                                }
-                            })
-                    };
-                    if free {
+                    if gpu_slots_free(&old) {
                         destroy_gpu_slots(old);
                     } else {
                         keep.push(old);
                     }
                 }
                 self.state.outputs[idx].retired_gpu = keep;
+            }
+        }
+        let old_shm = std::mem::take(&mut self.state.graveyard_shm);
+        for (id, old) in old_shm {
+            if old.released.iter().all(|released| *released) {
+                destroy_shm_slots(old);
+            } else {
+                self.state.graveyard_shm.push((id, old));
+            }
+        }
+        #[cfg(feature = "gpu")]
+        {
+            let old_gpu = std::mem::take(&mut self.state.graveyard_gpu);
+            for (id, old) in old_gpu {
+                if gpu_slots_free(&old) {
+                    destroy_gpu_slots(old);
+                } else {
+                    self.state.graveyard_gpu.push((id, old));
+                }
             }
         }
     }
@@ -1012,25 +1174,38 @@ impl Live {
         // For explicit sync, the GPU copy has completed (copy_into waited its
         // fence), so the acquire point can be signaled immediately. The
         // compositor will signal the release point on that slot's own release
-        // timeline when it stops reading the buffer.
+        // timeline when it stops reading the buffer. The slots' timeline
+        // session must match the current surface sync: a slot from a retired
+        // reset session must never be attached to the new surface sync.
         let mut release_point = None;
-        if let Some(sync) = self.state.outputs[idx].sync.as_mut() {
-            let acquire = sync.acquire.next_point;
-            sync.acquire.next_point += 1;
-            sync.drm
-                .signal(sync.acquire.handle, acquire)
+        let active_shared = self.state.outputs[idx]
+            .gpu_slots
+            .as_ref()
+            .and_then(|slots| slots.sync.clone());
+        if let Some(sync) = self.state.outputs[idx].sync.as_ref() {
+            let shared = active_shared
+                .as_ref()
+                .filter(|shared| Arc::ptr_eq(shared, &sync.shared))
+                .ok_or("GPU slots do not belong to the active explicit-sync session")?;
+            let acquire = sync
+                .shared
+                .acquire
+                .next_point
+                .fetch_add(1, Ordering::SeqCst);
+            sync.shared
+                .drm
+                .signal(sync.shared.acquire.handle, acquire)
                 .map_err(|e| format!("drm syncobj timeline signal: {e}"))?;
             sync.surface_sync.set_acquire_point(
-                &sync.acquire.proxy,
+                &sync.shared.acquire.proxy,
                 (acquire >> 32) as u32,
                 acquire as u32,
             );
-            let release_timeline = sync
+            let release_timeline = shared
                 .release
-                .get_mut(slot)
+                .get(slot)
                 .ok_or("missing per-slot release timeline")?;
-            let release = release_timeline.next_point;
-            release_timeline.next_point += 1;
+            let release = release_timeline.next_point.fetch_add(1, Ordering::SeqCst);
             sync.surface_sync.set_release_point(
                 &release_timeline.proxy,
                 (release >> 32) as u32,
@@ -1069,18 +1244,21 @@ impl Live {
                     .gpu_slots
                     .as_ref()
                     .ok_or("no GPU slots")?;
-                let sync = self.state.outputs[idx].sync.as_ref();
                 for k in 0..slots.slots.len() {
                     let s = (slots.next + k) % slots.slots.len();
                     let slot = &slots.slots[s];
-                    let free = match sync {
-                        Some(sync) => {
-                            slot_reusable(slot.released, slot.release_point, true, |point| {
-                                sync.drm
-                                    .signaled(sync.release[s].handle, point)
-                                    .map_err(|e| format!("drm syncobj wait: {e}"))
-                            })?
-                        }
+                    let free = match &slots.sync {
+                        Some(shared) => match shared.release.get(s) {
+                            Some(timeline) => {
+                                slot_reusable(slot.released, slot.release_point, true, |point| {
+                                    shared
+                                        .drm
+                                        .signaled(timeline.handle, point)
+                                        .map_err(|e| format!("drm syncobj wait: {e}"))
+                                })?
+                            }
+                            None => false,
+                        },
                         None => {
                             slot_reusable(slot.released, slot.release_point, false, |_| Ok(false))?
                         }
@@ -1117,20 +1295,19 @@ impl Live {
         let idx = self
             .index_of(output_id)
             .ok_or("output removed while resizing GPU slots")?;
-        let generation = self.state.outputs[idx]
-            .gpu_slots
-            .as_ref()
-            .map(|s| s.generation)
-            .into_iter()
-            .chain(
-                self.state.outputs[idx]
-                    .retired_gpu
-                    .iter()
-                    .map(|s| s.generation),
-            )
-            .max()
-            .map(|g| g + 1)
-            .unwrap_or(0);
+        let generation = self.state.outputs[idx].next_generation;
+        self.state.outputs[idx].next_generation = generation.saturating_add(1);
+        // Release timelines are per slot and their points must not be reused
+        // across buffer generations (a newer point on the same timeline makes
+        // an older release point appear signaled). Start a fresh explicit-sync
+        // session for every resized slot generation; old slots keep their old
+        // SyncShared Arc alive until their own release points complete.
+        if self.state.outputs[idx].sync.is_some() {
+            if let Some(old) = self.state.outputs[idx].gpu_slots.take() {
+                self.state.outputs[idx].retired_gpu.push(old);
+            }
+            self.state.outputs[idx].sync = None;
+        }
         let (gpu, modifier) = {
             let integration = self.gpu.as_ref().ok_or("no GPU integration")?;
             (integration.gpu.clone(), integration.modifier)
@@ -1160,9 +1337,23 @@ impl Live {
                 .surface
                 .clone()
                 .ok_or("no surface for explicit sync")?;
-            let sync = create_explicit_sync(&drm, &manager, &surface, &qh)?;
-            self.state.outputs[idx].sync = Some(sync);
-            created_sync = true;
+            match create_explicit_sync(&drm, &manager, &surface, &qh) {
+                Ok(sync) => {
+                    self.state.outputs[idx].sync = Some(sync);
+                    created_sync = true;
+                }
+                Err(e) => {
+                    // Explicit sync is an optimization; never throw away the
+                    // whole DMA-BUF path because its setup failed. Fall back to
+                    // implicit synchronization for this connection.
+                    eprintln!(
+                        "wallflux: explicit sync setup failed ({e}); falling back to implicit DMA-BUF synchronization"
+                    );
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.explicit = false;
+                    }
+                }
+            }
         }
         let mut slots: Vec<GpuSlot> = Vec::with_capacity(SLOTS);
         let mut pending_params = Vec::with_capacity(SLOTS);
@@ -1212,8 +1403,8 @@ impl Live {
         // buffers: this surfaces fatal protocol errors and lets any `failed`
         // event be dispatched (params stay alive until after the roundtrip).
         if build_error.is_none() {
-            let failed = match self.queue.roundtrip(&mut self.state) {
-                Ok(_) => self.state.gpu_import_failed,
+            let failed = match self.roundtrip_until(Instant::now() + Duration::from_secs(3)) {
+                Ok(()) => self.state.gpu_import_failed,
                 Err(e) => {
                     self.ready = false;
                     build_error = Some(format!("dmabuf import roundtrip: {e}"));
@@ -1244,6 +1435,10 @@ impl Live {
             }
             return Err("output removed during DMA-BUF import".into());
         };
+        let slots_sync = self.state.outputs[idx]
+            .sync
+            .as_ref()
+            .map(|sync| Arc::clone(&sync.shared));
         if let Some(old) = self.state.outputs[idx].gpu_slots.take() {
             self.state.outputs[idx].retired_gpu.push(old);
         }
@@ -1253,6 +1448,7 @@ impl Live {
             width,
             height,
             generation,
+            sync: slots_sync,
         });
         self.reap_retired();
         Ok(())
@@ -1268,6 +1464,69 @@ impl Live {
                 // ready. There is no reconnect; a restart re-creates the backend.
                 self.ready = false;
                 Err(format!("flush: {e}"))
+            }
+        }
+    }
+
+    /// Bounded wayland roundtrip: equivalent to `EventQueue::roundtrip` but
+    /// uses `wl_display.sync` plus a poll deadline, so a wedged compositor
+    /// cannot block the paint thread indefinitely.
+    fn roundtrip_until(&mut self, deadline: Instant) -> Result<(), String> {
+        self.state.roundtrip_done = false;
+        let _callback = self.conn.display().sync(&self.qh, ());
+        loop {
+            if let Err(e) = self.conn.flush() {
+                self.ready = false;
+                return Err(format!("roundtrip flush: {e}"));
+            }
+            if self.state.roundtrip_done {
+                return Ok(());
+            }
+            match self.queue.dispatch_pending(&mut self.state) {
+                Ok(_) => {}
+                Err(e) => {
+                    self.ready = false;
+                    return Err(format!("roundtrip dispatch: {e}"));
+                }
+            }
+            if self.state.roundtrip_done {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("timed out waiting for Wayland roundtrip".into());
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if let Some(guard) = self.conn.prepare_read() {
+                let mut pfd = libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let timeout_ms = remaining.as_millis().clamp(1, 50) as i32;
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        self.ready = false;
+                        return Err(format!("roundtrip poll: {err}"));
+                    }
+                } else if rc > 0 {
+                    if let Err(e) = guard.read() {
+                        if !matches!(&e, wayland_client::backend::WaylandError::Io(io)
+                            if io.kind() == std::io::ErrorKind::WouldBlock)
+                        {
+                            self.ready = false;
+                            return Err(format!("roundtrip read: {e}"));
+                        }
+                    }
+                }
+            } else {
+                self.queue.dispatch_pending(&mut self.state).map_err(|e| {
+                    self.ready = false;
+                    format!("roundtrip dispatch: {e}")
+                })?;
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -1421,6 +1680,10 @@ impl Live {
             if self.state.outputs[idx].configured {
                 return Ok(());
             }
+            if self.state.outputs[idx].closed {
+                self.reset_surface(output_id);
+                return Err("layer surface closed while waiting for configure".into());
+            }
             if Instant::now() >= deadline {
                 self.reset_surface(output_id);
                 return Err("timed out waiting for layer-surface configure".into());
@@ -1543,20 +1806,8 @@ impl Live {
         let idx = self
             .index_of(output_id)
             .ok_or("output removed while resizing SHM pool")?;
-        let generation = self.state.outputs[idx]
-            .shm
-            .as_ref()
-            .map(|s| s.generation)
-            .into_iter()
-            .chain(
-                self.state.outputs[idx]
-                    .retired_shm
-                    .iter()
-                    .map(|s| s.generation),
-            )
-            .max()
-            .map(|g| g + 1)
-            .unwrap_or(0);
+        let generation = self.state.outputs[idx].next_generation;
+        self.state.outputs[idx].next_generation = generation.saturating_add(1);
         let shm_global = self.state.shm.clone().ok_or("no wl_shm")?;
         let file = tempfile::tempfile().map_err(|e| format!("shm file: {e}"))?;
         file.set_len(total as u64)
@@ -1672,6 +1923,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         .map(|mgr| mgr.get_xdg_output(&wl, qh, ()));
                     state.outputs.push(Output {
                         id,
+                        next_generation: 0,
                         global_name: name,
                         wl,
                         xdg,
@@ -1735,18 +1987,23 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     );
                 }
                 "zwp_linux_dmabuf_v1" => {
-                    // Version 3 still delivers the legacy format/modifier
-                    // capability events and supports create_immed.
-                    let bound = version.clamp(1, 3);
+                    // v4+ replaces legacy format/modifier events with default
+                    // feedback (preferred device + tranche-ordered formats and
+                    // modifiers). Binding v4 keeps the widely supported
+                    // main_device/tranche semantics even against v5/v6 servers.
+                    let bound = version.clamp(1, 4);
                     state.dmabuf_version = bound;
-                    state.dmabuf = Some(
-                        registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
-                            name,
-                            bound,
-                            qh,
-                            (),
-                        ),
+                    let proxy = registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
+                        name,
+                        bound,
+                        qh,
+                        (),
                     );
+                    if bound >= 4 {
+                        let feedback = proxy.get_default_feedback(qh, ());
+                        state.dmabuf_feedback = Some(feedback);
+                    }
+                    state.dmabuf = Some(proxy);
                 }
                 _ => {}
             }
@@ -1755,25 +2012,28 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
 }
 
 /// Destroy an output's protocol objects and forget it (global removed).
+/// Buffers that may still be sampled are moved to the connection graveyard and
+/// destroyed only after release (explicit timeline or wl_buffer.release).
 fn drop_output(state: &mut State, position: usize) {
     let mut out = state.outputs.remove(position);
-    // Destroy the explicit-sync surface/timelines before the wl_surface they
-    // extend, then buffers, then the layer surface/surface.
-    #[cfg(feature = "gpu")]
-    let _ = out.sync.take();
-    #[cfg(feature = "gpu")]
-    if let Some(old) = out.gpu_slots.take() {
-        destroy_gpu_slots(old);
-    }
-    #[cfg(feature = "gpu")]
-    for old in out.retired_gpu.drain(..) {
-        destroy_gpu_slots(old);
-    }
+    let id = out.id;
     if let Some(old) = out.shm.take() {
-        destroy_shm_slots(old);
+        state.graveyard_shm.push((id, old));
     }
     for old in out.retired_shm.drain(..) {
-        destroy_shm_slots(old);
+        state.graveyard_shm.push((id, old));
+    }
+    // Destroy the surface-sync object before the wl_surface it extends. The
+    // shared sync timelines stay alive through GpuSlots::sync in the graveyard.
+    #[cfg(feature = "gpu")]
+    {
+        let _ = out.sync.take();
+        if let Some(old) = out.gpu_slots.take() {
+            state.graveyard_gpu.push((id, old));
+        }
+        for old in out.retired_gpu.drain(..) {
+            state.graveyard_gpu.push((id, old));
+        }
     }
     if let Some(layer) = out.layer.take() {
         layer.destroy();
@@ -1788,6 +2048,113 @@ fn drop_output(state: &mut State, position: usize) {
     if out.wl.version() >= 3 {
         out.wl.release();
     }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.roundtrip_done = true;
+        }
+    }
+}
+
+impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
+                // Table entries are 16 bytes: u32 format, u32 padding, u64
+                // modifier, native endian. Bound the read so a broken server
+                // cannot force a huge allocation.
+                const MAX_TABLE: u32 = 4 * 1024 * 1024;
+                if size == 0 || size > MAX_TABLE || size % 16 != 0 {
+                    state.feedback_table.clear();
+                    return;
+                }
+                let file = std::fs::File::from(fd);
+                let mut bytes = vec![0u8; size as usize];
+                // The compositor may have populated the memfd with write() and
+                // left the shared file offset at the end; always read from 0.
+                use std::os::unix::fs::FileExt;
+                if file.read_exact_at(&mut bytes, 0).is_err() {
+                    state.feedback_table.clear();
+                    return;
+                }
+                state.feedback_table = parse_format_table(&bytes);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                state.feedback_staging_main = parse_dev_t(&device);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                let tranche = state
+                    .feedback_current
+                    .get_or_insert_with(DmabufTranche::default);
+                tranche.device = parse_dev_t(&device);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                let table = &state.feedback_table;
+                let tranche = state
+                    .feedback_current
+                    .get_or_insert_with(DmabufTranche::default);
+                for pair in indices.as_chunks::<2>().0 {
+                    let index = u16::from_ne_bytes([pair[0], pair[1]]) as usize;
+                    if let Some((format, modifier)) = table.get(index) {
+                        tranche.formats.push((*format, *modifier));
+                    }
+                }
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                if let Some(tranche) = state.feedback_current.take() {
+                    state.feedback_staging_tranches.push(tranche);
+                }
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { .. } => {}
+            zwp_linux_dmabuf_feedback_v1::Event::Done => {
+                state.feedback_main_device = state.feedback_staging_main.take();
+                state.feedback_tranches = std::mem::take(&mut state.feedback_staging_tranches);
+                state.feedback_current = None;
+                state.feedback_done = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_dev_t(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() != 8 {
+        return None;
+    }
+    Some(u64::from_ne_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn parse_format_table(bytes: &[u8]) -> Vec<(u32, u64)> {
+    if !bytes.len().is_multiple_of(16) {
+        return Vec::new();
+    }
+    let mut table = Vec::with_capacity(bytes.len() / 16);
+    for chunk in bytes.as_chunks::<16>().0 {
+        let format = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let modifier = u64::from_ne_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        table.push((format, modifier));
+    }
+    table
 }
 
 impl Dispatch<wl_compositor::WlCompositor, ()> for State {
@@ -1928,14 +2295,22 @@ impl Dispatch<wl_buffer::WlBuffer, SlotTag> for State {
             if let Some(output) = state.outputs.iter_mut().find(|o| o.id == tag.output_id) {
                 if tag.gpu {
                     #[cfg(feature = "gpu")]
-                    if output.sync.is_none() {
+                    {
+                        // Explicit-sync slots ignore wl_buffer.release; implicit
+                        // slots use the release flag per slots generation.
                         if let Some(slots) = output.gpu_slots.as_mut() {
-                            if slots.generation == tag.generation && tag.slot < slots.slots.len() {
+                            if slots.sync.is_none()
+                                && slots.generation == tag.generation
+                                && tag.slot < slots.slots.len()
+                            {
                                 slots.slots[tag.slot].released = true;
                             }
                         }
                         for old in &mut output.retired_gpu {
-                            if old.generation == tag.generation && tag.slot < old.slots.len() {
+                            if old.sync.is_none()
+                                && old.generation == tag.generation
+                                && tag.slot < old.slots.len()
+                            {
                                 old.slots[tag.slot].released = true;
                             }
                         }
@@ -1950,6 +2325,27 @@ impl Dispatch<wl_buffer::WlBuffer, SlotTag> for State {
                         if old.generation == tag.generation && tag.slot < SLOTS {
                             old.released[tag.slot] = true;
                         }
+                    }
+                }
+            }
+            // Detached generations (output removed or surface Closed) still
+            // receive release events for their wl_buffers.
+            if tag.gpu {
+                #[cfg(feature = "gpu")]
+                for (id, slots) in &mut state.graveyard_gpu {
+                    if *id == tag.output_id
+                        && slots.sync.is_none()
+                        && slots.generation == tag.generation
+                        && tag.slot < slots.slots.len()
+                    {
+                        slots.slots[tag.slot].released = true;
+                    }
+                }
+            } else {
+                for (id, shm) in &mut state.graveyard_shm {
+                    if *id == tag.output_id && shm.generation == tag.generation && tag.slot < SLOTS
+                    {
+                        shm.released[tag.slot] = true;
                     }
                 }
             }
@@ -2062,40 +2458,45 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                if let Some(out) = state
+                let Some(idx) = state
                     .outputs
-                    .iter_mut()
-                    .find(|o| o.layer.as_ref().map(|l| l == proxy).unwrap_or(false))
+                    .iter()
+                    .position(|o| o.layer.as_ref().map(|l| l == proxy).unwrap_or(false))
+                else {
+                    return;
+                };
+                // The compositor closed the surface (output unplugged, mode
+                // change, protocol error). Move every in-flight buffer
+                // generation to the graveyard so backing storage is not freed
+                // while the compositor may still sample it; reaping happens on
+                // `pump` after release/timeline completion.
+                let output_id = state.outputs[idx].id;
+                state.outputs[idx].closed = true;
+                state.outputs[idx].configured = false;
+                #[cfg(feature = "gpu")]
                 {
-                    // The compositor closed the surface (output unplugged, mode
-                    // change, protocol error). Destroy its objects so the next
-                    // paint recreates them instead of committing to a dead
-                    // surface or leaking protocol objects.
-                    out.closed = true;
-                    out.configured = false;
-                    #[cfg(feature = "gpu")]
-                    {
-                        out.sync = None;
-                        out.gpu_disabled = false;
-                        if let Some(old) = out.gpu_slots.take() {
-                            destroy_gpu_slots(old);
-                        }
-                        for old in out.retired_gpu.drain(..) {
-                            destroy_gpu_slots(old);
-                        }
+                    state.outputs[idx].sync = None;
+                    state.outputs[idx].gpu_disabled = false;
+                    if let Some(old) = state.outputs[idx].gpu_slots.take() {
+                        state.graveyard_gpu.push((output_id, old));
                     }
-                    if let Some(old) = out.shm.take() {
-                        destroy_shm_slots(old);
+                    while let Some(old) = state.outputs[idx].retired_gpu.pop() {
+                        state.graveyard_gpu.push((output_id, old));
                     }
-                    for old in out.retired_shm.drain(..) {
-                        destroy_shm_slots(old);
-                    }
-                    if let Some(layer) = out.layer.take() {
-                        layer.destroy();
-                    }
-                    if let Some(surface) = out.surface.take() {
-                        surface.destroy();
-                    }
+                }
+                if let Some(old) = state.outputs[idx].shm.take() {
+                    state.graveyard_shm.push((output_id, old));
+                }
+                while let Some(old) = state.outputs[idx].retired_shm.pop() {
+                    state.graveyard_shm.push((output_id, old));
+                }
+                let layer = state.outputs[idx].layer.take();
+                let surface = state.outputs[idx].surface.take();
+                if let Some(layer) = layer {
+                    layer.destroy();
+                }
+                if let Some(surface) = surface {
+                    surface.destroy();
                 }
             }
             _ => {}
@@ -2148,6 +2549,28 @@ mod tests {
         .unwrap());
         // Errors propagate instead of being treated as "busy" fallback.
         assert!(slot_reusable(false, Some(3), true, |_| Err("ioctl".into())).is_err());
+    }
+
+    #[test]
+    fn dev_t_and_feedback_table_parsing() {
+        assert_eq!(
+            parse_dev_t(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            Some(u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8]))
+        );
+        assert_eq!(parse_dev_t(&[1, 2, 3]), None);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x3432_5241u32.to_ne_bytes());
+        bytes.extend_from_slice(&0u32.to_ne_bytes());
+        bytes.extend_from_slice(&0x0102_0304_0506_0708u64.to_ne_bytes());
+        bytes.extend_from_slice(&0x3432_4241u32.to_ne_bytes());
+        bytes.extend_from_slice(&0u32.to_ne_bytes());
+        bytes.extend_from_slice(&0u64.to_ne_bytes());
+        let table = parse_format_table(&bytes);
+        assert_eq!(
+            table,
+            vec![(0x3432_5241, 0x0102_0304_0506_0708), (0x3432_4241, 0),]
+        );
+        assert!(parse_format_table(&bytes[..15]).is_empty());
     }
 
     #[test]

@@ -31,20 +31,84 @@ fn expand_hook_sentinel(rendered: &str, sentinel: &str) -> Option<String> {
         Single,
         Double,
     }
+    // A frame remembers the outer quoting state and the character that closes
+    // a nested command substitution (`$(...)` or backticks). Inside it the
+    // shell starts a fresh unquoted command context.
+    struct Frame {
+        outer: Quote,
+        close: char,
+        paren_depth: usize,
+    }
+    struct Heredoc {
+        delimiter: String,
+        quoted: bool,
+        strip_tabs: bool,
+    }
     let mut out = String::with_capacity(rendered.len() + 64);
     let mut state = Quote::Unquoted;
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut pending_heredocs: std::collections::VecDeque<Heredoc> =
+        std::collections::VecDeque::new();
+    let mut heredoc: Option<Heredoc> = None;
     let mut i = 0usize;
+
     while i < rendered.len() {
+        if let Some(doc) = heredoc.as_ref() {
+            // Here-document bodies are line-oriented: quotes are literal; only
+            // an unquoted delimiter expands parameters.
+            let end = rendered[i..]
+                .find('\n')
+                .map(|n| i + n + 1)
+                .unwrap_or(rendered.len());
+            let line = &rendered[i..end];
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            let mut body = body.strip_suffix('\r').unwrap_or(body);
+            if doc.strip_tabs {
+                body = body.trim_start_matches('\t');
+            }
+            if body == doc.delimiter {
+                out.push_str(line);
+                i = end;
+                heredoc = pending_heredocs.pop_front();
+                continue;
+            }
+            if line.contains(sentinel) {
+                if doc.quoted {
+                    return None;
+                }
+                // No quoting is added in a heredoc; parameter expansion there
+                // is not word-split or re-parsed.
+                out.push_str(&line.replace(sentinel, var));
+            } else {
+                out.push_str(line);
+            }
+            i = end;
+            continue;
+        }
+        // Skip shell comments so a `<<` inside one is not taken as a heredoc.
+        if matches!(state, Quote::Unquoted) && rendered[i..].starts_with('#') {
+            let at_word_start = i == 0
+                || rendered[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'));
+            if at_word_start {
+                let end = rendered[i..]
+                    .find('\n')
+                    .map(|n| i + n + 1)
+                    .unwrap_or(rendered.len());
+                out.push_str(&rendered[i..end]);
+                i = end;
+                continue;
+            }
+        }
         if rendered[i..].starts_with(sentinel) {
             match state {
-                // A double-quoted variable expansion is one safe word with no
-                // word splitting/globbing and no re-evaluation of the value.
                 Quote::Unquoted => {
                     out.push('"');
                     out.push_str(var);
                     out.push('"');
                 }
-                // Inside single quotes we must close, expand, then reopen.
                 Quote::Single => {
                     out.push('\'');
                     out.push('"');
@@ -52,10 +116,91 @@ fn expand_hook_sentinel(rendered: &str, sentinel: &str) -> Option<String> {
                     out.push('"');
                     out.push('\'');
                 }
-                // Already inside double quotes, expansion is safe as-is.
                 Quote::Double => out.push_str(var),
             }
             i += sentinel.len();
+            continue;
+        }
+        // Detect a here-document introducer (`<<EOF`, `<<-EOF`, `<<'EOF'`)
+        // while in unquoted shell context, outside command substitutions.
+        if matches!(state, Quote::Unquoted)
+            && frames.is_empty()
+            && rendered[i..].starts_with("<<")
+            && !rendered[i..].starts_with("<<<")
+        {
+            let start = i;
+            i += 2;
+            let mut strip_tabs = false;
+            if rendered[i..].starts_with('-') {
+                strip_tabs = true;
+                i += 1;
+            }
+            while i < rendered.len() {
+                let ch = rendered[i..].chars().next()?;
+                if ch == ' ' || ch == '\t' {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mut delimiter = String::new();
+            let mut quoted = false;
+            while i < rendered.len() {
+                let ch = rendered[i..].chars().next()?;
+                if matches!(
+                    ch,
+                    ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')'
+                ) {
+                    break;
+                }
+                match ch {
+                    '\'' | '"' => {
+                        quoted = true;
+                        let close = ch;
+                        i += ch.len_utf8();
+                        while i < rendered.len() {
+                            let inner = rendered[i..].chars().next()?;
+                            if inner == close {
+                                i += inner.len_utf8();
+                                break;
+                            }
+                            if close == '"' && inner == '\\' {
+                                out.push(inner);
+                                i += inner.len_utf8();
+                                if i < rendered.len() {
+                                    let escaped = rendered[i..].chars().next()?;
+                                    delimiter.push(escaped);
+                                    i += escaped.len_utf8();
+                                }
+                                continue;
+                            }
+                            delimiter.push(inner);
+                            i += inner.len_utf8();
+                        }
+                    }
+                    '\\' => {
+                        quoted = true;
+                        i += ch.len_utf8();
+                        if i < rendered.len() {
+                            let escaped = rendered[i..].chars().next()?;
+                            delimiter.push(escaped);
+                            i += escaped.len_utf8();
+                        }
+                    }
+                    _ => {
+                        delimiter.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            out.push_str(&rendered[start..i]);
+            if !delimiter.is_empty() {
+                pending_heredocs.push_back(Heredoc {
+                    delimiter,
+                    quoted,
+                    strip_tabs,
+                });
+            }
             continue;
         }
         let ch = rendered[i..].chars().next()?;
@@ -72,6 +217,46 @@ fn expand_hook_sentinel(rendered: &str, sentinel: &str) -> Option<String> {
                         i += next.len_utf8();
                     }
                     continue;
+                }
+                '`' => {
+                    if frames.last().is_some_and(|f| f.close == '`') {
+                        if let Some(frame) = frames.pop() {
+                            state = frame.outer;
+                        }
+                    } else {
+                        frames.push(Frame {
+                            outer: state,
+                            close: '`',
+                            paren_depth: 0,
+                        });
+                        state = Quote::Unquoted;
+                    }
+                }
+                '$' if rendered[i + 1..].starts_with('(') => {
+                    out.push('$');
+                    out.push('(');
+                    i += 2;
+                    frames.push(Frame {
+                        outer: state,
+                        close: ')',
+                        paren_depth: 0,
+                    });
+                    state = Quote::Unquoted;
+                    continue;
+                }
+                '(' if frames.last().is_some_and(|f| f.close == ')') => {
+                    if let Some(frame) = frames.last_mut() {
+                        frame.paren_depth += 1;
+                    }
+                }
+                ')' if frames.last().is_some_and(|f| f.close == ')') => {
+                    if frames.last().is_some_and(|f| f.paren_depth > 0) {
+                        if let Some(frame) = frames.last_mut() {
+                            frame.paren_depth -= 1;
+                        }
+                    } else if let Some(frame) = frames.pop() {
+                        state = frame.outer;
+                    }
                 }
                 _ => {}
             },
@@ -92,11 +277,34 @@ fn expand_hook_sentinel(rendered: &str, sentinel: &str) -> Option<String> {
                     }
                     continue;
                 }
+                '`' => {
+                    frames.push(Frame {
+                        outer: state,
+                        close: '`',
+                        paren_depth: 0,
+                    });
+                    state = Quote::Unquoted;
+                }
+                '$' if rendered[i + 1..].starts_with('(') => {
+                    out.push('$');
+                    out.push('(');
+                    i += 2;
+                    frames.push(Frame {
+                        outer: state,
+                        close: ')',
+                        paren_depth: 0,
+                    });
+                    state = Quote::Unquoted;
+                    continue;
+                }
                 _ => {}
             },
         }
         out.push(ch);
         i += ch.len_utf8();
+        if ch == '\n' && !pending_heredocs.is_empty() {
+            heredoc = pending_heredocs.pop_front();
+        }
     }
     Some(out)
 }

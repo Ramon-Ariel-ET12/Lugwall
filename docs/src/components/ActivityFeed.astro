@@ -6,7 +6,7 @@ interface Category {
 
 interface Release {
   version: string;
-  date: string;
+  date?: string;
   categories: Category[];
   summary: string;
   href: string;
@@ -38,7 +38,9 @@ const formatDate = (date: string) =>
           {release.unreleased && (
             <span class="release-state">{es ? 'sin publicar' : 'unreleased'}</span>
           )}
-          <time datetime={release.date}>{formatDate(release.date)}</time>
+          {release.date && (
+            <time datetime={release.date}>{formatDate(release.date)}</time>
+          )}
           {release.categories.map((category) => (
             <span class:list={['release-category', category.tone]}>{category.label}</span>
           ))}

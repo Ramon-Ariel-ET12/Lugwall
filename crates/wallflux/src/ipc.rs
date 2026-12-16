@@ -9,6 +9,7 @@
 //! are documented in `docs/src/content/docs/reference/ipc.md`. The transport
 //! here only frames them.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -263,15 +264,73 @@ struct Subscriber {
 struct HubInner {
     next_id: u64,
     subscribers: Vec<Subscriber>,
+    /// Next operation sequence number handed out by [`EventHub::begin_operation`].
+    next_seq: u64,
+    /// Next sequence number whose events may be delivered.
+    next_flush: u64,
+    /// Completed operations waiting for an earlier sequence to finish.
+    pending: BTreeMap<u64, Vec<(String, Value)>>,
+    /// Once sealed, no event can be delivered after the final shutdown notice.
+    closed: bool,
 }
 
 /// In-process fan-out for event subscribers.
 ///
 /// Each subscriber may carry a filter: `events --event wallpaper.changed` used
 /// to be accepted and ignored, so the client received everything.
-#[derive(Default)]
+///
+/// Sequenced operations must use [`EventHub::begin_operation`]: sequence
+/// allocation is ordered under the same lock that serialises the delivery
+/// queue, so a later operation cannot overtake an earlier one even when its
+/// worker finishes first. Direct [`EventHub::publish`] remains for unsequenced
+/// notices (readiness, backend availability, tests).
 pub struct EventHub {
     inner: Mutex<HubInner>,
+}
+
+/// One logically ordered operation that emits zero or more events.
+///
+/// Dropping the value finishes the operation (publishing any emitted events in
+/// sequence order), so error paths still advance the delivery barrier.
+pub struct EventOperation {
+    hub: Arc<EventHub>,
+    seq: u64,
+    events: Vec<(String, Value)>,
+    finished: bool,
+}
+
+impl EventOperation {
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Queue an event for this operation. The `seq` field is set automatically
+    /// so every subscriber observes the operation's real sequence number.
+    pub fn emit(&mut self, event: &str, mut params: Value) {
+        if let Some(object) = params.as_object_mut() {
+            object.insert("seq".into(), Value::from(self.seq));
+        }
+        self.events.push((event.to_string(), params));
+    }
+
+    pub fn finish(mut self) {
+        self.finish_inner();
+    }
+
+    fn finish_inner(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let events = std::mem::take(&mut self.events);
+        self.hub.commit_operation(self.seq, events);
+    }
+}
+
+impl Drop for EventOperation {
+    fn drop(&mut self) {
+        self.finish_inner();
+    }
 }
 
 /// Removes a subscriber from the hub when its connection ends (including EOF
@@ -302,27 +361,101 @@ fn event_filter(params: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn dispatch_event(inner: &mut HubInner, event: &str, params: Value) {
+    let line = serde_json::to_string(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": event,
+        "params": params,
+    }))
+    .expect("event serializable");
+    inner.subscribers.retain(|sub| {
+        if !sub.filter.is_empty() && !sub.filter.iter().any(|f| f == event) {
+            return true; // subscribed to other events
+        }
+        // A subscriber that cannot keep up is dropped instead of growing the
+        // queue without bound; its connection then ends and it can resubscribe.
+        sub.tx.try_send(line.clone()).is_ok()
+    });
+}
+
 impl EventHub {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+        Self::new_at(1)
+    }
+
+    /// Create a hub whose first operation sequence number is `next_seq`
+    /// (continuing after the last sequence persisted in state).
+    pub fn new_at(next_seq: u64) -> Arc<Self> {
+        let start = next_seq.max(1);
+        Arc::new(Self {
+            inner: Mutex::new(HubInner {
+                next_seq: start,
+                next_flush: start,
+                ..HubInner::default()
+            }),
+        })
     }
 
     pub fn publish(self: &Arc<Self>, event: &str, params: Value) {
-        let line = serde_json::to_string(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": event,
-            "params": params,
-        }))
-        .expect("event serializable");
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.subscribers.retain(|sub| {
-            if !sub.filter.is_empty() && !sub.filter.iter().any(|f| f == event) {
-                return true; // subscribed to other events
+        if !inner.closed {
+            dispatch_event(&mut inner, event, params);
+        }
+    }
+
+    /// Deliver the final shutdown notice and reject every later event, so a
+    /// detached request handler cannot publish after `stopping`.
+    pub fn seal_with_event(self: &Arc<Self>, event: &str, params: Value) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return;
+        }
+        dispatch_event(&mut inner, event, params);
+        inner.closed = true;
+    }
+
+    /// Reserve the next sequence number for a logical operation. The returned
+    /// operation's events are held until every earlier operation has finished.
+    pub fn begin_operation(self: &Arc<Self>) -> EventOperation {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = inner.next_seq;
+        inner.next_seq = inner.next_seq.saturating_add(1);
+        EventOperation {
+            hub: Arc::clone(self),
+            seq,
+            events: Vec::new(),
+            finished: false,
+        }
+    }
+
+    fn commit_operation(&self, seq: u64, events: Vec<(String, Value)>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return;
+        }
+        inner.pending.insert(seq, events);
+        loop {
+            let flush = inner.next_flush;
+            let Some(batch) = inner.pending.remove(&flush) else {
+                break;
+            };
+            for (event, params) in batch {
+                dispatch_event(&mut inner, &event, params);
             }
-            // A subscriber that cannot keep up is dropped instead of growing the
-            // queue without bound; its connection then ends and it can resubscribe.
-            sub.tx.try_send(line.clone()).is_ok()
-        });
+            inner.next_flush = inner.next_flush.saturating_add(1);
+        }
+        // Defensive: discard stale entries if a sequence was already passed
+        // (only possible if the persisted state and hub start ever diverge).
+        let flush = inner.next_flush;
+        inner.pending.retain(|&queued, _| queued >= flush);
+    }
+
+    #[cfg(test)]
+    fn next_sequence(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
     }
 
     fn subscribe(
@@ -377,6 +510,106 @@ pub trait Handler: Send + Sync + 'static {
     fn wait_for_shutdown(&self) {}
 }
 
+/// Exclusive per-socket startup lock. Acquire this before loading config,
+/// opening engines or starting threads so a losing second instance fails
+/// without touching the running daemon's state; pass it to [`Server::bind_with_lock`].
+pub struct StartupLock {
+    file: std::fs::File,
+}
+
+pub fn acquire_startup_lock(path: &Path) -> Result<StartupLock, IpcError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut lock_name = path.file_name().unwrap_or_default().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = path.with_file_name(lock_name);
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let lock = lock_opts.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        // A shutting-down daemon may hold the flock for a brief moment while
+        // its worker/players finish, then a new process (or `daemon restart`)
+        // races in immediately. Retry a short bounded window instead of
+        // reporting failure to a legitimate start; a truly running daemon still
+        // makes the start fail after this ≤500 ms probe.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            let busy = err.kind() == std::io::ErrorKind::WouldBlock
+                || matches!(err.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR));
+            if !busy || std::time::Instant::now() >= deadline {
+                return Err(IpcError::Protocol(format!(
+                    "another daemon is starting or running for {}",
+                    path.display()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Ok(StartupLock { file: lock })
+}
+
+/// Non-blocking probe used by `daemon restart` to wait for the old process to
+/// finish its shutdown side effects and release the exclusive startup lock.
+pub fn startup_lock_busy(path: &Path) -> bool {
+    let mut lock_name = path.file_name().unwrap_or_default().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = path.with_file_name(lock_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let Ok(lock) = opts.open(&lock_path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            unsafe {
+                libc::flock(lock.as_raw_fd(), libc::LOCK_UN);
+            }
+            false
+        } else {
+            let err = std::io::Error::last_os_error();
+            err.kind() == std::io::ErrorKind::WouldBlock
+                || matches!(err.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lock;
+        false
+    }
+}
+
 struct ConnectionGuard(Arc<AtomicUsize>);
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
@@ -391,50 +624,21 @@ pub struct Server {
     listener: UnixListener,
     active: Arc<AtomicUsize>,
     socket_path: PathBuf,
-    /// Held until after `listener` is dropped (stable lock inode; never unlinked
-    /// to avoid the flock-unlink race).
-    _lock: std::fs::File,
+    /// Held until after the socket is unlinked (stable lock inode; never
+    /// unlinked to avoid the flock-unlink race). Released explicitly before the
+    /// remaining handler/engine teardown so a restart can bind promptly.
+    _lock: Option<std::fs::File>,
 }
 
 impl Server {
     pub fn bind(path: &Path) -> Result<Self, IpcError> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if !parent.exists() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    std::fs::DirBuilder::new()
-                        .recursive(true)
-                        .mode(0o700)
-                        .create(parent)?;
-                }
-                #[cfg(not(unix))]
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let mut lock_name = path.file_name().unwrap_or_default().to_os_string();
-        lock_name.push(".lock");
-        let lock_path = path.with_file_name(lock_name);
-        let mut lock_opts = std::fs::OpenOptions::new();
-        lock_opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            lock_opts
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        }
-        let lock = lock_opts.open(&lock_path)?;
-        #[cfg(unix)]
-        {
-            let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
-                return Err(IpcError::Protocol(format!(
-                    "another daemon is starting or running for {}",
-                    path.display()
-                )));
-            }
-        }
+        let lock = acquire_startup_lock(path)?;
+        Self::bind_with_lock(path, lock)
+    }
+
+    /// Bind using an already acquired startup lock (so the caller could acquire
+    /// ownership before loading config or initializing engines/threads).
+    pub fn bind_with_lock(path: &Path, lock: StartupLock) -> Result<Self, IpcError> {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             #[cfg(unix)]
             let is_socket = {
@@ -480,11 +684,11 @@ impl Server {
             listener,
             active: Arc::new(AtomicUsize::new(0)),
             socket_path: path.to_path_buf(),
-            _lock: lock,
+            _lock: Some(lock.file),
         })
     }
 
-    pub fn run<H: Handler>(self, handler: Arc<H>, hub: Arc<EventHub>) -> Result<(), IpcError> {
+    pub fn run<H: Handler>(mut self, handler: Arc<H>, hub: Arc<EventHub>) -> Result<(), IpcError> {
         loop {
             // A shutdown request wakes this loop with a throw-away connection
             // (see `Daemon::on_shutdown`), then this check leaves cleanly.
@@ -521,8 +725,11 @@ impl Server {
         // thread finished `on_shutdown`; wait for players/hooks to be reaped.
         handler.wait_for_shutdown();
         // Unlink the socket while the startup lock is still held so a new
-        // daemon cannot bind a replacement that we then remove.
+        // daemon cannot bind a replacement that we then remove. Release the
+        // lock immediately afterwards instead of waiting for the remaining
+        // handler/engine drops, so `daemon restart` can bind without a race.
         let _ = std::fs::remove_file(&self.socket_path);
+        drop(self._lock.take());
         Ok(())
     }
 }
@@ -815,6 +1022,98 @@ mod tests {
         assert!(rx.try_iter().count() <= EVENT_QUEUE);
         // A later publish has nobody left to talk to and must not panic.
         hub.publish(events::WALLPAPER_CHANGED, serde_json::json!({"i": 99}));
+    }
+
+    #[test]
+    fn sequenced_operations_publish_in_logical_order_even_when_completing_out_of_order() {
+        let hub = EventHub::new();
+        let (_sub, rx) = hub.subscribe(Vec::new()).expect("subscription");
+        let mut first = hub.begin_operation();
+        let mut second = hub.begin_operation();
+        assert_eq!(first.seq(), 1);
+        assert_eq!(second.seq(), 2);
+        second.emit(
+            events::WALLPAPER_CHANGED,
+            serde_json::json!({"which": "second"}),
+        );
+        second.finish();
+        assert!(
+            rx.try_recv().is_err(),
+            "a later operation must not overtake an unfinished earlier one"
+        );
+        first.emit(
+            events::WALLPAPER_CHANGED,
+            serde_json::json!({"which": "first"}),
+        );
+        first.finish();
+        assert_eq!(hub.next_sequence(), 3);
+        let one: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let two: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(one["params"]["which"], "first");
+        assert_eq!(one["params"]["seq"], 1);
+        assert_eq!(two["params"]["which"], "second");
+        assert_eq!(two["params"]["seq"], 2);
+    }
+
+    #[test]
+    fn concurrent_operations_deliver_monotonic_sequences() {
+        let hub = EventHub::new();
+        let (_sub, rx) = hub.subscribe(Vec::new()).expect("subscription");
+        let total = 16usize;
+        let mut handles = Vec::new();
+        for index in 0..total {
+            let mut op = hub.begin_operation();
+            let seq = op.seq();
+            assert_eq!(seq as usize, index + 1);
+            handles.push(std::thread::spawn(move || {
+                // Reverse finish delays make later operations complete first.
+                std::thread::sleep(Duration::from_millis((total - index) as u64));
+                op.emit(events::PALETTE_CHANGED, serde_json::json!({"i": index}));
+                op.finish();
+            }));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..total {
+            let line = rx.recv_timeout(Duration::from_secs(5)).expect("event");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            seen.push(value["params"]["seq"].as_u64().unwrap());
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(seen, (1..=total as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sealed_hub_drops_events_after_the_final_shutdown_notice() {
+        let hub = EventHub::new();
+        let (_sub, rx) = hub.subscribe(Vec::new()).expect("subscription");
+        hub.seal_with_event(
+            events::ENGINE_STATUS_CHANGED,
+            serde_json::json!({"status": "stopping"}),
+        );
+        hub.publish(events::PALETTE_CHANGED, serde_json::json!({"late": true}));
+        let mut op = hub.begin_operation();
+        op.emit(events::THEME_CHANGED, serde_json::json!({"late": true}));
+        op.finish();
+        let first: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(first["params"]["status"], "stopping");
+        assert!(
+            rx.try_recv().is_err(),
+            "no event may be delivered after the final shutdown notice"
+        );
+    }
+
+    #[test]
+    fn startup_lock_probe_tracks_ownership() {
+        let path = test_sock("lockprobe");
+        let _ = std::fs::remove_file(&path);
+        assert!(!startup_lock_busy(&path));
+        let lock = acquire_startup_lock(&path).unwrap();
+        assert!(startup_lock_busy(&path));
+        drop(lock);
+        assert!(!startup_lock_busy(&path));
+        let _ = std::fs::remove_file(path.with_extension("sock.lock"));
     }
 
     #[test]

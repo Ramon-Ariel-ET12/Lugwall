@@ -38,12 +38,14 @@ plan; es la frontera actual.
   dispositivo o cargador de Vulkan, `auto` vuelve a CPU (con un motivo) y `gpu`
   falla el arranque con un error claro.
 - **La presentación DMA-BUF depende del soporte del compositor.** La ruta GPU
-  negocia formatos `zwp_linux_dmabuf_v1` y modificadores de formato DRM; un
-  compositor sin el protocolo o sin un modificador común recibe una lectura de
-  vuelta `wl_shm` (`gpu` explícito, más lento) o el backend CPU (`auto`). La
-  sincronización explícita requiere `linux-drm-syncobj-v1` y soporte de timeline
-  syncobj DRM; en caso contrario se usa la sincronización DMA-BUF implícita con
-  `wl_buffer.release`.
+  negocia la retroalimentación DMA-BUF v4+ por defecto de `zwp_linux_dmabuf_v1`
+  (dispositivo DRM preferido y pares formato/modificador ordenados por tranches)
+  o eventos heredados v1–v3; un compositor sin el protocolo o sin un modificador
+  común recibe una lectura de vuelta `wl_shm` (`gpu` explícito, más lento) o el
+  backend CPU (`auto`). La sincronización explícita requiere
+  `linux-drm-syncobj-v1`, soporte de timeline syncobj DRM y una GPU Vulkan con
+  `VK_EXT_physical_device_drm`; en caso contrario (o si falla la configuración
+  explícita) se usa la sincronización DMA-BUF implícita con `wl_buffer.release`.
 - **La decodificación y la extracción de paleta son solo CPU.** El backend GPU
   acelera el ajuste cover-fit, el renderizado de transiciones, la preparación del
   desenfoque y la presentación DMA-BUF; la decodificación PNG/JPEG/GIF y la
@@ -58,11 +60,13 @@ plan; es la frontera actual.
 - **Hardware verificado frente a teórico.** La presentación GPU en vivo, todos los
   efectos de transición y la sincronización explícita se verificaron en Hyprland
   0.57.2 con una iGPU AMD Radeon Vega (RADV RENOIR, Mesa 26.3.2, Vulkan 1.4.363,
-  con modificadores `linux-dmabuf` v3 y `linux-drm-syncobj` anunciados). Otros controladores Vulkan
-  de Mesa o del fabricante y compositores wlroots están soportados por las mismas
-  rutas negociadas pero no se ejercieron manualmente aquí; las pruebas de
-  corrección GPU se ejecutan contra el hardware local y se omiten si no hay GPU
-  física (la CI no tiene cabecera gráfica).
+  con retroalimentación `linux-dmabuf` v4 y `linux-drm-syncobj` anunciados), y las
+  pruebas GPU se ejecutaron con `VK_LAYER_KHRONOS_validation` y validación de
+  sincronización activadas. Otros controladores Vulkan de Mesa o del fabricante,
+  el emparejamiento de dispositivos híbridos/multi-GPU y compositores wlroots
+  están soportados por las mismas rutas negociadas pero no se ejercieron
+  manualmente aquí; las pruebas de corrección GPU se ejecutan contra el hardware
+  local y se omiten si no hay GPU física (la CI no tiene cabecera gráfica).
 
 ## Color y temas
 
@@ -101,7 +105,8 @@ plan; es la frontera actual.
   siga trabajando.
 - **El apagado detiene primero el hilo de pintado.** Un `daemon.quit`/SIGTERM
   activa una señal de parada, cancela los hooks y ffmpeg activos, espera hasta
-  3 s a un pintado en curso y después detiene los reproductores externos; un
+  6 s a un pintado en curso (el tiempo de espera del fence Vulkan es 5 s) y
+  después detiene los reproductores externos; un
   pintado bloqueado se omite, así que no queda ningún reproductor huérfano. El socket se enlaza antes del primer
   pintado, pero `wallflux daemon run` publica la disponibilidad solo después de que
   terminen la paleta y el pintado iniciales (con un límite de 10 s); una cadena más

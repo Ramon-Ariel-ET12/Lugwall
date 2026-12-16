@@ -554,7 +554,11 @@ fn dispatch(cli: &Cli) -> Outcome {
             // Answered locally: it is a property of the caller's environment.
             ConfigSub::Path => Ok((
                 "config.path",
-                json!(Config::default_path().display().to_string()),
+                json!(config_override
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(Config::default_path)
+                    .display()
+                    .to_string()),
             )),
         },
         Command::Events(a) => events(&sock, a),
@@ -776,12 +780,19 @@ fn render_human(method: &str, value: &Value) -> String {
                 .and_then(Value::as_str)
                 .map(|name| format!(" ({name})"))
                 .unwrap_or_default();
+            let wallpaper_state = engines
+                .and_then(|e| e.get("wallpaper"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let wallpaper_backend = engines
+                .and_then(|e| e.get("wallpaper_backend"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
             format!(
-                "wallflux {} · daemon up {}s · degraded: {}\nwallpaper: {}\ngraphics: {renderer}{device} · presentation: {presentation}\ncolor: {}\ntheme: {}\nlast pipeline seq: {}",
+                "wallflux {} · daemon up {}s · degraded: {}\nwallpaper: {wallpaper_state} ({wallpaper_backend})\ngraphics: {renderer}{device} · presentation: {presentation}\ncolor: {}\ntheme: {}\nlast pipeline seq: {}",
                 value.get("version").and_then(Value::as_str).unwrap_or("?"),
                 up,
                 value.get("degraded").and_then(Value::as_bool).unwrap_or(false),
-                engines.and_then(|e| e.get("wallpaper")).and_then(Value::as_str).unwrap_or("?"),
                 engines.and_then(|e| e.get("color")).and_then(Value::as_str).unwrap_or("?"),
                 engines.and_then(|e| e.get("theme")).and_then(Value::as_str).unwrap_or("?"),
                 value.pointer("/last_pipeline/seq").and_then(Value::as_u64).unwrap_or(0),
@@ -1138,10 +1149,13 @@ fn events(socket: &Path, args: &EventsArgs) -> Outcome {
 fn daemon_restart(args: &DaemonRunArgs, socket: Option<PathBuf>, config: Option<PathBuf>) -> i32 {
     let sock = socket.clone().unwrap_or_else(crate::ipc::socket_path);
     let _ = call(&sock, crate::ipc::methods::DAEMON_QUIT, json!({}));
-    // Give the old process a moment to release the socket (it stops its
-    // players before replying, so this is not just the reply latency).
-    for _ in 0..50 {
-        if !crate::ipc::is_live(&sock) {
+    // Give the old process time to stop its worker/players and release the
+    // exclusive startup lock; `is_live` becomes false as soon as the accept
+    // loop stops, so wait on the lock that actually guards the next bind.
+    // Shutdown can legitimately wait for a bounded 5 s GPU fence plus the 6 s
+    // worker join window.
+    for _ in 0..750 {
+        if !crate::ipc::startup_lock_busy(&sock) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

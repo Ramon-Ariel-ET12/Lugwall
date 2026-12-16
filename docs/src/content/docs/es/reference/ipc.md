@@ -109,7 +109,8 @@ en `skipped`).
 Una cadena completa emite `wallpaper.changed`, después `palette.changed` y
 después `theme.changed` (`partial:true` cuando falla una plantilla).
 `engine.status_changed` informa transiciones reales: `{daemon, ready}` después de
-enlazar el socket, `{daemon, reloaded}` después de una recarga correcta,
+la paleta y el pintado iniciales (con un límite de 10 s), `{daemon, reloaded}`
+después de una recarga correcta,
 `{daemon, stopping}` una vez antes de salir, y `{wallpaper, ready|degraded}`
 cuando cambia la disponibilidad del compositor.
 

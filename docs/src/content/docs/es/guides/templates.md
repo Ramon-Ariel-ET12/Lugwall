@@ -159,8 +159,18 @@ confiables usa el filtro `shell_quote`, por ejemplo `{{ value | shell_quote }}`.
 :::note
 Los hooks se ejecutan solo cuando cambian los bytes renderizados, así que un hook
 de recarga no cuesta nada si el fondo no cambia. Un hook que falla se informa
-(componente `hooks`) pero nunca hace fallar el renderizado.
+(componente `hooks`, `ok: false`) y hace fallar la pasada de tema.
 :::
+
+La publicación del tema es transaccional. Wallflux renderiza y resuelve todas las
+entradas primero, prepara los archivos cambiados (incluido `palette.json`) en sus
+directorios de destino y después los publica en orden con los hooks pre/post. Un
+error de renderizado, un hook fallido o un error de publicación revierte todos
+los archivos que el lote ya reemplazó e informa la etapa de tema como fallida,
+así que una plantilla rota no puede dejar medio tema actualizado. La atomicidad
+entre sistemas de archivos independientes no es posible con `rename`: un cierre
+abrupto del proceso entre renombres puede dejar salidas completadas y copias
+`.tmp.<pid>`, que la limpieza de temporales antiguos retira después.
 
 :::caution
 Los hooks agotan su tiempo a los 10 segundos y al agotarse se mata su grupo de
@@ -210,8 +220,8 @@ un error claro que nombra cada directorio probado
 - Borrar tu copia es seguro: el siguiente renderizado vuelve al ejemplo del
   sistema.
 - `wallflux template restore <file>` devuelve un ejemplo por defecto sobre tu copia.
-- Un archivo ausente falla solo en su propia entrada; las demás plantillas siguen
-  renderizándose.
+- Un archivo ausente hace fallar toda la pasada de publicación: no se escribe
+  nada y los archivos ya preparados para reemplazo se revierten.
 
 `wallflux template list` muestra cada entrada configurada, el archivo al que se
 resolvió, de dónde vino (`explicit`, `user`, `system`) y por qué una entrada no

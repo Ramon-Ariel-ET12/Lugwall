@@ -155,14 +155,22 @@ marcha; reinicia el demonio tras cambiar `graphics.backend` o `[wallpaper] dir`
   texturas GPU a un destino GPU.
 - Presentación: cuando el compositor admite `zwp_linux_dmabuf_v1`, la textura
   renderizada se copia a un DMA-BUF con triple búfer (exportado con un
-  modificador de formato DRM negociado con los formatos anunciados por el
-  compositor) y se adjunta a la superficie layer-shell existente. Los fotogramas
-  nunca vuelven a memoria CPU.
+  modificador de formato DRM negociado a partir de la retroalimentación DMA-BUF
+  v4+ por defecto y sus tranches de dispositivo, o de los eventos heredados de
+  formato/modificador) y se adjunta a la superficie layer-shell existente. Los
+  fotogramas nunca vuelven a memoria CPU. El dispositivo físico Vulkan se empareja
+  con los dispositivos DRM preferidos del compositor cuando
+  `VK_EXT_physical_device_drm` los informa, en lugar de tomar siempre la primera
+  GPU enumerada.
 - Sincronización: si se anuncia `wp_linux_drm_syncobj_manager_v1` y se puede
-  abrir una línea temporal syncobj DRM en el nodo de render de la GPU, el cliente
-  usa puntos de timeline explícitos de adquisición/liberación; en caso contrario
-  usa la sincronización DMA-BUF implícita con seguimiento de ranuras por
-  `wl_buffer.release`.
+  abrir una línea temporal syncobj DRM en el nodo de render exacto que informa
+  Vulkan, el cliente usa puntos de timeline explícitos de
+  adquisición/liberación; en caso contrario (incluido un fallo al configurar la
+  sincronización explícita) usa la sincronización DMA-BUF implícita con
+  seguimiento de ranuras por `wl_buffer.release`. Las ranuras retiradas quedan
+  asociadas a la sesión de líneas temporales con la que se confirmaron y se
+  recuperan según los puntos de liberación de esa sesión, incluso tras reiniciar
+  la superficie.
 - La decodificación de imágenes y la extracción de paleta se quedan en la CPU:
   la decodificación es la etapa de entrada compartida y el trabajo de paleta
   corre sobre una miniatura de 160 px, donde una transferencia a GPU costaría más
@@ -210,8 +218,11 @@ Si un renderizado GPU falla después del arranque (por ejemplo, pérdida del
 dispositivo), el motor registra el error, limpia sus fotogramas GPU en caché y
 repinta con el renderizador CPU; `graphics.selected` pasa a `cpu` y
 `fallback_reason` guarda el error. Si la presentación DMA-BUF falla en una
-salida, esa salida pasa a lectura de vuelta `wl_shm` y se queda ahí. Los fallos
-de asignación y los modificadores no soportados nunca abortan un pintado.
+salida, esa salida pasa a lectura de vuelta `wl_shm` y se queda ahí. Si la
+configuración de sincronización explícita falla antes de confirmar nada, la
+conexión reintenta DMA-BUF implícito en lugar de descartar toda la ruta DMA-BUF.
+Los fallos de asignación y los modificadores no soportados nunca abortan un
+pintado.
 
 ### Requisitos y solución de problemas
 
@@ -219,10 +230,12 @@ de asignación y los modificadores no soportados nunca abortan un pintado.
   funcional (Mesa RADV/ANV o el controlador del fabricante). Los rasterizadores
   por software `llvmpipe`/`lavapipe` de Mesa se rechazan.
 - Un compositor wlroots que exponga `zwlr_layer_shell_v1`, opcionalmente
-  `zwp_linux_dmabuf_v1` versión 3 (modificadores de formato DRM) para DMA-BUF en
-  GPU; servidores antiguos vuelven al backend CPU en `auto` o a lectura `wl_shm`
-  en `gpu`. La sincronización explícita necesita además `linux-drm-syncobj-v1` y
-  soporte de timeline syncobj DRM.
+  `zwp_linux_dmabuf_v1` (se prefiere la retroalimentación DMA-BUF v4+ por
+  defecto; también se manejan los eventos heredados de formato/modificador
+  v1–v3) para DMA-BUF en GPU; servidores sin modificador común vuelven al backend
+  CPU en `auto` o a lectura `wl_shm` en `gpu`. La sincronización explícita
+  necesita además `linux-drm-syncobj-v1`, soporte de timeline syncobj DRM y un
+  nodo de render DRM coincidente de `VK_EXT_physical_device_drm`.
 - `graphics.backend = "gpu"` falla al arrancar si no hay una GPU física
   utilizable; usa `auto` o `cpu` para seguir en CPU.
 - Si `status` muestra `selected: "cpu"` inesperadamente, lee
@@ -233,10 +246,11 @@ de asignación y los modificadores no soportados nunca abortan un pintado.
 
 :::note
 Medido en la máquina de desarrollo (Ryzen 5 5600G, Radeon Vega/RADV, Hyprland
-0.57.2): el ajuste cover-fit es aproximadamente 3,7–14,4× más rápido en GPU
-incluyendo la subida de la fuente, las transiciones hasta ~10× más rápidas a 4K y
-en desenfoque, el pintado de extremo a extremo ~1,1×/1,7×/1,7× más rápido a
-1080p/1440p/4K, y un cambio dual 1440p+1080p ~1,35× más rápido. Los fotogramas
+0.57.2): el ajuste cover-fit es aproximadamente 3,9–15,4× más rápido en GPU
+incluyendo la subida de la fuente, las transiciones van de ~1,9× para
+slide/wipe/split simples a 4K hasta ~10× para zoom/blur, el pintado de extremo a
+extremo ~1,1×/1,6×/1,8× más rápido a
+1080p/1440p/4K, y un cambio dual 1440p+1080p ~1,2× más rápido. Los fotogramas
 simples de `slide`/`wipe`/`split` a 1080p son
 ligeramente más lentos por fotograma en GPU (unos 0,7–0,9×) por la sobrecarga de
 envío/sincronización; `auto` se basa en capacidades (disponibilidad de DMA-BUF),

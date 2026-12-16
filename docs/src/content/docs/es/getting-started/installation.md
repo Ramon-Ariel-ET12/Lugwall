@@ -29,10 +29,12 @@ Ambos proporcionan y entran en conflicto con `wallflux`. Cualquiera de los dos i
 :::note
 Dependencias opcionales: `mpvpaper` (fondos animados), `ffmpeg` (primer fotograma
 de un vídeo para la paleta), `hyprland` (repintados al cambiar de espacio de
-trabajo) y un controlador Vulkan como `vulkan-radeon`, `vulkan-intel` o
-`vulkan-nouveau` (aceleración por hardware; la dependencia `vulkan-icd-loader` se
-instala automáticamente). Si falta una herramienta solo se desactiva ese paso o
-se vuelve a CPU; se informa, nunca es fatal.
+trabajo) y el cargador Vulkan más un controlador como `vulkan-radeon`,
+`vulkan-intel` o `vulkan-nouveau` (aceleración por hardware, en `optdepends`).
+Si falta una herramienta solo se desactiva ese paso o se vuelve a CPU y se
+informa; las excepciones son una selección explícita
+`graphics.backend = "gpu"`, que falla al arrancar si Vulkan no está disponible, y
+una asignación animada, que requiere `mpvpaper`.
 :::
 
 :::caution
@@ -112,7 +114,8 @@ systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 
 o inicia el demonio desde el autostart del propio compositor
 (`exec-once = wallflux daemon run`), donde esas variables ya están definidas.
-`wallflux daemon run` vuelve cuando el socket está enlazado; la unidad usa
+`wallflux daemon run` vuelve cuando el demonio informa de que está listo (tras
+la paleta inicial y el primer pintado, con un límite de 10 s); la unidad usa
 `/usr/bin/wallflux __daemon --foreground` para que systemd supervise directamente
 el proceso demonio. Ejecuta uno u otro, no ambos: la segunda instancia termina con
 «another daemon owns …».

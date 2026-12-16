@@ -15,7 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -68,7 +68,6 @@ pub struct Daemon {
     pipeline: Pipeline,
     hub: Arc<EventHub>,
     start_ms: u64,
-    seq: Arc<AtomicU64>,
     /// A shutdown was requested (quit RPC or a termination signal). The accept
     /// loop and connection threads observe this and leave cleanly.
     stopping: AtomicBool,
@@ -90,16 +89,12 @@ impl Daemon {
         // The sequence number is persisted with the last summary; restarting at
         // 1 would make events go backwards for a client that orders by `seq`.
         let state = AppliedState::load(&state_path).map_err(|e| e.to_string())?;
-        let hub = EventHub::new();
-        let seq = Arc::new(AtomicU64::new(
-            state.last_pipeline.seq.saturating_add(1).max(1),
-        ));
+        let hub = EventHub::new_at(state.last_pipeline.seq.saturating_add(1).max(1));
         let pipeline = Pipeline::new(
             &config,
             state_path.clone(),
             Arc::clone(&hub),
             state.variant_override.clone(),
-            Arc::clone(&seq),
         )?;
         Ok(Arc::new(Self {
             config_path,
@@ -108,7 +103,6 @@ impl Daemon {
             pipeline,
             hub,
             start_ms: now_ms(),
-            seq,
             stopping: AtomicBool::new(false),
             shutdown_lock: Mutex::new(()),
             shutdown_cv: Condvar::new(),
@@ -141,26 +135,12 @@ impl Daemon {
                 data: None,
             });
         }
-        let published = self.pipeline.reload_config(&config).map_err(|e| RpcError {
+        let _ = self.pipeline.reload_config(&config).map_err(|e| RpcError {
             code: Response::ENGINE_FAILED,
             message: format!("reload failed: {e}"),
             data: None,
         })?;
         self.pipeline.apply_current();
-        if let Some(applied) = &published {
-            if !applied.all_ok() {
-                let detail = applied.failure_summary();
-                self.hub.publish(
-                    crate::ipc::events::PIPELINE_FAILED,
-                    json!({"stage": "theme", "detail": detail}),
-                );
-                return Err(RpcError {
-                    code: Response::ENGINE_FAILED,
-                    message: format!("reload rendered with failures: {detail}"),
-                    data: None,
-                });
-            }
-        }
         self.pipeline.note_backend_change();
         self.hub.publish(
             crate::ipc::events::ENGINE_STATUS_CHANGED,
@@ -190,13 +170,14 @@ impl Daemon {
         if self.shutdown_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.hub.publish(
+        // Stop owned rendering work and players first; only then publish the
+        // final shutdown notice and seal the hub so detached request handlers
+        // cannot emit events after `stopping`.
+        self.pipeline.stop_players();
+        self.hub.seal_with_event(
             crate::ipc::events::ENGINE_STATUS_CHANGED,
             json!({"engine": "daemon", "status": "stopping"}),
         );
-        // External players are children of this process; without this they are
-        // re-parented and keep painting after the daemon is gone.
-        self.pipeline.stop_players();
         // Wake the accept loop: it checks `stopping()` after every accept.
         if let Some(path) = wallflux_wallpaper::locks::lock(&self.socket_path).clone() {
             let _ = std::os::unix::net::UnixStream::connect(path);
@@ -207,8 +188,14 @@ impl Daemon {
         drop(guard);
     }
 
-    fn next_seq(&self) -> u64 {
-        self.seq.fetch_add(1, Ordering::SeqCst)
+    /// Keep the persisted sequence counter above every emitted operation, even
+    /// for operations (theme/only_if_missing) that do not run a pipeline chain.
+    fn persist_seq(&self, seq: u64) {
+        if let Err(e) = AppliedState::update(&self.state_path, |state| {
+            state.last_pipeline.seq = state.last_pipeline.seq.max(seq);
+        }) {
+            eprintln!("wallflux: cannot persist sequence {seq}: {e}");
+        }
     }
 }
 
@@ -344,6 +331,13 @@ impl Daemon {
                 data: Some(json!({"stage": "wallpaper"})),
             })?;
         let workspace = crate::ipc::opt_str(params, "workspace").unwrap_or_else(|| "1".into());
+        // `wallpaper_only`: assign and paint, but leave the palette and templates
+        // alone (seeding touches every workspace; ten chains on startup is both
+        // slow and pointless).
+        let wallpaper_only = params
+            .get("wallpaper_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         // Seeding calls pass this so a workspace that already has an assignment
         // (for example a video) is never overwritten with the default wallpaper.
         if params
@@ -352,88 +346,86 @@ impl Daemon {
             .unwrap_or(false)
             && self.pipeline.wallpaper_for(&monitor, &workspace).is_some()
         {
-            let seq = self.next_seq();
+            let mut op = self.hub.begin_operation();
+            let seq = op.seq();
             let existing = self.pipeline.wallpaper_for(&monitor, &workspace);
-            self.hub.publish(
+            op.emit(
                 crate::ipc::events::WALLPAPER_CHANGED,
                 json!({"monitor": monitor, "workspace": workspace,
-                       "path": existing, "skipped": "assigned", "seq": seq}),
+                       "path": existing, "skipped": "assigned"}),
             );
+            op.finish();
+            self.persist_seq(seq);
             return Ok(json!({
                 "applied": [],
                 "skipped": [{"monitor": monitor, "workspace": workspace, "reason": "already assigned"}],
+                "palette": false,
+                "theme": false,
+                "wallpaper_only": wallpaper_only,
+                "degraded": self.pipeline.wallpaper_degraded(),
                 "seq": seq,
             }));
         }
-        // `wallpaper_only`: assign and paint, but leave the palette and templates
-        // alone (seeding touches every workspace; ten chains on startup is both
-        // slow and pointless).
-        let wallpaper_only = params
-            .get("wallpaper_only")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let seq = self.next_seq();
         match self
             .pipeline
-            .set_wallpaper_with(&monitor, &workspace, &expanded, seq, wallpaper_only)
+            .set_wallpaper_with(&monitor, &workspace, &expanded, wallpaper_only)
         {
-            Ok(report) => {
+            Ok((report, mut op)) => {
+                let seq = op.seq();
                 // A failed wallpaper stage is not a success: nothing was
                 // painted and nothing was assigned (the engine validates and
                 // presents before persisting). Report it as an engine failure
                 // instead of a reply that only lacks `palette`/`theme`.
                 if report.failed_stage == "wallpaper" {
-                    self.hub.publish(
+                    op.emit(
                         crate::ipc::events::PIPELINE_FAILED,
-                        json!({"stage": "wallpaper", "seq": seq,
-                               "detail": report.failed_detail}),
+                        json!({"stage": "wallpaper", "detail": report.failed_detail}),
                     );
+                    op.finish();
                     return Err(RpcError {
                         code: Response::ENGINE_FAILED,
                         message: report.failed_detail,
                         data: Some(json!({"stage": "wallpaper", "seq": seq})),
                     });
                 }
-                self.hub.publish(
+                op.emit(
                     crate::ipc::events::WALLPAPER_CHANGED,
                     json!({"monitor": report.monitor, "workspace": report.workspace,
-                           "path": report.path, "seq": seq}),
+                           "path": report.path}),
                 );
                 if report.failed_stage == "color" {
                     // Wallpaper succeeded but palette extraction failed: report
                     // the failed stage instead of silently dropping it.
-                    self.hub.publish(
+                    op.emit(
                         crate::ipc::events::PIPELINE_FAILED,
-                        json!({"stage": "color", "seq": seq,
-                               "detail": report.failed_detail}),
+                        json!({"stage": "color", "detail": report.failed_detail}),
                     );
                 } else if !report.palette_ran {
                     // Nothing was generated, so nothing may be announced (a bogus
                     // `palette.changed` made bars re-read a palette that had not
                     // been written).
                 } else if !report.palette_ok {
-                    self.hub.publish(
+                    op.emit(
                         crate::ipc::events::PIPELINE_FAILED,
-                        json!({"stage": report.failed_stage, "seq": seq,
-                               "detail": report.failed_detail}),
+                        json!({"stage": report.failed_stage, "detail": report.failed_detail}),
                     );
                 } else {
-                    self.hub.publish(
+                    op.emit(
                         crate::ipc::events::PALETTE_CHANGED,
-                        json!({"mode": report.palette_mode, "from_cache": report.palette_cached,
-                               "seq": seq}),
+                        json!({"mode": report.palette_mode, "from_cache": report.palette_cached}),
                     );
-                    self.hub.publish(
+                    op.emit(
                         crate::ipc::events::THEME_CHANGED,
-                        json!({"variant": report.variant, "partial": !report.theme_ok, "seq": seq}),
+                        json!({"variant": report.variant, "partial": !report.theme_ok}),
                     );
                     if !report.theme_ok {
-                        self.hub.publish(
+                        op.emit(
                             crate::ipc::events::PIPELINE_FAILED,
-                            json!({"stage": "theme", "seq": seq, "detail": report.failed_detail}),
+                            json!({"stage": "theme", "detail": report.failed_detail}),
                         );
                     }
                 }
+                op.finish();
                 Ok(json!({
                     "applied": [{"monitor": report.monitor, "workspace": report.workspace}],
                     "palette": report.palette_ok,
@@ -445,11 +437,18 @@ impl Daemon {
                     "seq": seq,
                 }))
             }
-            Err(e) => Err(RpcError {
-                code: Response::ENGINE_FAILED,
-                message: e,
-                data: Some(json!({"stage": "wallpaper", "seq": seq})),
-            }),
+            Err(e) => {
+                // No worker operation ran (queue failure or superseded); use a
+                // fresh sequence for consistent error metadata without events.
+                let op = self.hub.begin_operation();
+                let seq = op.seq();
+                op.finish();
+                Err(RpcError {
+                    code: Response::ENGINE_FAILED,
+                    message: e,
+                    data: Some(json!({"stage": "wallpaper", "seq": seq})),
+                })
+            }
         }
     }
 
@@ -556,17 +555,20 @@ impl Daemon {
         // `set_variant` regenerates and publishes the palette first and persists
         // the override itself (`auto` clears it), so a failed apply cannot leave
         // the state claiming a variant that was never written.
+        let mut op = self.hub.begin_operation();
         let applied = self.pipeline.set_variant(&variant).map_err(|e| RpcError {
             code: Response::ENGINE_FAILED,
             message: e,
             data: Some(json!({"stage": "theme"})),
         })?;
         let report = self.theme_get();
-        self.hub.publish(
+        let seq = op.seq();
+        op.emit(
             crate::ipc::events::THEME_CHANGED,
-            json!({"variant": report["variant"], "partial": !applied,
-                   "seq": self.next_seq()}),
+            json!({"variant": report["variant"], "partial": !applied}),
         );
+        op.finish();
+        self.persist_seq(seq);
         Ok(json!({"variant": variant, "applied": applied,
                   "resolved": report["variant"], "override": report["override"]}))
     }
@@ -861,8 +863,14 @@ fn serve(
     ready: &mut Ready,
 ) -> Result<(), String> {
     let socket_path = socket.unwrap_or_else(crate::ipc::socket_path);
-    // Fail fast, before opening engines/caches or starting threads: a losing
-    // second instance should not touch the running daemon's state.
+    // Acquire the exclusive startup lock before opening engines/caches or
+    // starting threads: a losing second instance must fail before touching the
+    // running daemon's state, and a restart cannot race the old process's
+    // shutdown cleanup.
+    let startup_lock = crate::ipc::acquire_startup_lock(&socket_path)
+        .map_err(|e| format!("{e} (is another daemon running?)"))?;
+    // Fail fast if an older daemon (or a live listener) already owns the
+    // socket. The lock above is authoritative for new daemons.
     if crate::ipc::is_live(&socket_path) {
         return Err(format!(
             "another daemon owns {} (is another daemon running?)",
@@ -920,10 +928,11 @@ fn serve(
         wallflux_wallpaper::watch::watch(move |switch| daemon.pipeline.request_switch(switch));
     }
 
-    let server = crate::ipc::Server::bind(&socket_path).map_err(|e| match e {
-        crate::ipc::IpcError::Protocol(msg) => format!("{msg} (is another daemon running?)"),
-        other => other.to_string(),
-    })?;
+    let server =
+        crate::ipc::Server::bind_with_lock(&socket_path, startup_lock).map_err(|e| match e {
+            crate::ipc::IpcError::Protocol(msg) => format!("{msg} (is another daemon running?)"),
+            other => other.to_string(),
+        })?;
     // Restrict socket permissions to the owner.
     #[cfg(unix)]
     {

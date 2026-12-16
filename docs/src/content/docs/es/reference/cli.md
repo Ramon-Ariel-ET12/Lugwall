@@ -79,7 +79,7 @@ wallflux theme set auto       # vuelve a [theme] variant_mode
 ## Demonio
 
 ```bash
-wallflux daemon run            # inicia separado; termina cuando el socket está listo
+wallflux daemon run            # inicia separado; termina cuando el demonio está listo
 wallflux daemon start          # alias de run
 wallflux daemon run --foreground   # se queda adjunto (unidad de usuario, depuración)
 wallflux daemon restart        # detiene si está en marcha y vuelve a iniciar
@@ -110,7 +110,8 @@ wallflux config get palette.scheme
 wallflux config path           # el archivo de configuración en uso
 ```
 
-`wallflux status` también imprime una línea `graphics:` con el renderizador
+`wallflux status` también imprime el backend del fondo (`wayland` o `null`) y una
+línea `graphics:` con el renderizador
 seleccionado, el dispositivo y el método de presentación; `--json` devuelve el
 objeto `graphics` completo documentado en la
 [referencia IPC](../../reference/ipc/#métodos).

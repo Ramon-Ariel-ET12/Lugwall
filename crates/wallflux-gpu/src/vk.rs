@@ -62,9 +62,74 @@ pub struct GpuInfo {
     pub api_version: String,
     pub driver_version: String,
     pub render_node: Option<PathBuf>,
+    /// `dev_t` identifiers of the DRM primary/render nodes reported by
+    /// `VK_EXT_physical_device_drm` (used to match compositor DMA-BUF feedback).
+    pub drm_devices: Vec<u64>,
     pub dmabuf_export: bool,
     /// DRM format modifiers this device can render/export for ARGB8888.
     pub dmabuf_modifiers: Vec<u64>,
+}
+
+fn make_dev_t(major: u32, minor: u32) -> u64 {
+    let major = major as u64;
+    let minor = minor as u64;
+    ((major & 0xfff) << 8) | (minor & 0xff) | ((major & !0xfff) << 32) | ((minor & !0xff) << 12)
+}
+
+fn dev_major(dev: u64) -> u32 {
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
+}
+
+fn dev_minor(dev: u64) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
+}
+
+#[cfg(unix)]
+fn drm_node_for(major: u32, minor: u32, prefer_render: bool) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let expected = make_dev_t(major, minor);
+    let mut candidates = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let is_render = name.starts_with("renderD");
+            let is_card = name.starts_with("card");
+            if !is_render && !is_card {
+                continue;
+            }
+            if make_dev_t(dev_major(meta.rdev()), dev_minor(meta.rdev())) == expected {
+                candidates.push((is_render, path));
+            }
+        }
+    }
+    candidates.sort_by_key(|(is_render, _)| (*is_render != prefer_render) as u8);
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+
+#[cfg(not(unix))]
+fn drm_node_for(_major: u32, _minor: u32, _prefer_render: bool) -> Option<PathBuf> {
+    None
+}
+
+fn owned_fd(raw: i32, context: &str) -> Result<OwnedFd, GpuError> {
+    if raw < 0 {
+        return Err(GpuError::Operation(format!("{context}: negative fd")));
+    }
+    let rc = unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(raw) };
+        return Err(GpuError::Operation(format!("{context}: FD_CLOEXEC: {err}")));
+    }
+    use std::os::fd::FromRawFd;
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,6 +161,9 @@ pub(crate) struct State {
     shader: vk::ShaderModule,
     render_passes: HashMap<vk::Format, vk::RenderPass>,
     pipelines: HashMap<(vk::Format, &'static CStr), vk::Pipeline>,
+    /// Render passes are one-attachment; cache per (pass, target view) so a
+    /// draw does not allocate/destroy a framebuffer every frame.
+    framebuffers: HashMap<(vk::RenderPass, vk::ImageView), vk::Framebuffer>,
 }
 
 pub(crate) struct Inner {
@@ -209,11 +277,14 @@ impl Drop for Inner {
             if self.initialized && !lost {
                 let mut state = lock(&self.state);
                 let device = &self.device;
-                for (_, pass) in state.render_passes.drain() {
-                    device.destroy_render_pass(pass, None);
+                for (_, framebuffer) in state.framebuffers.drain() {
+                    device.destroy_framebuffer(framebuffer, None);
                 }
                 for (_, pipeline) in state.pipelines.drain() {
                     device.destroy_pipeline(pipeline, None);
+                }
+                for (_, pass) in state.render_passes.drain() {
+                    device.destroy_render_pass(pass, None);
                 }
                 device.destroy_pipeline_layout(state.pipeline_layout, None);
                 device.destroy_descriptor_pool(state.descriptor_pool, None);
@@ -236,7 +307,7 @@ impl Drop for TextureInner {
         // Check lost only after taking the device lock: a concurrent submit may
         // mark the device lost and release the lock while its timed-out command
         // still references this image.
-        let _state = lock(&self.gpu.state);
+        let mut state = lock(&self.gpu.state);
         if self.gpu.lost.load(Ordering::SeqCst) {
             // A lost device may still reference the image; leaking the handle
             // until `Inner::drop` destroys the device is safer than a destroy
@@ -247,6 +318,17 @@ impl Drop for TextureInner {
         // flight or concentrated by any other Texture clone (last strong ref).
         unsafe {
             let device = self.gpu.device();
+            let stale: Vec<(vk::RenderPass, vk::ImageView)> = state
+                .framebuffers
+                .keys()
+                .filter(|(_, view)| *view == self.view)
+                .copied()
+                .collect();
+            for key in stale {
+                if let Some(framebuffer) = state.framebuffers.remove(&key) {
+                    device.destroy_framebuffer(framebuffer, None);
+                }
+            }
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
@@ -344,7 +426,14 @@ impl Gpu {
     /// Software rasterizers are rejected: callers get an error instead of a
     /// silently slow CPU implementation labelled as GPU acceleration.
     pub fn new() -> Result<Self, GpuError> {
-        unsafe { Self::init() }
+        unsafe { Self::init(&[]) }
+    }
+
+    /// Initialize using the compositor's preferred DRM devices when the GPU
+    /// reports `VK_EXT_physical_device_drm`; falls back to the first suitable
+    /// hardware device when none of `preferred_devices` matches.
+    pub fn new_with_preferred_devices(preferred_devices: &[u64]) -> Result<Self, GpuError> {
+        unsafe { Self::init(preferred_devices) }
     }
 
     pub fn info(&self) -> &GpuInfo {
@@ -358,7 +447,7 @@ impl Gpu {
     // SAFETY: loads Vulkan dynamically, queries devices/formats, and creates
     // the device only with extensions/reports checked in `probe_device`. All
     // returned handles are owned by `Inner` and destroyed in `Drop`.
-    unsafe fn init() -> Result<Self, GpuError> {
+    unsafe fn init(preferred_devices: &[u64]) -> Result<Self, GpuError> {
         let entry = ash::Entry::load().map_err(|e| GpuError::VulkanUnavailable(e.to_string()))?;
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"wallflux")
@@ -379,17 +468,32 @@ impl Gpu {
         };
 
         let mut last_reason = String::from("no Vulkan physical devices");
-        let mut chosen = None;
+        let mut fallback: Option<Probe> = None;
+        let mut preferred: Option<(usize, Probe)> = None;
         for physical_device in devices {
             match Self::probe_device(&instance, physical_device) {
                 Ok(probe) => {
-                    chosen = Some(probe);
-                    break;
+                    let rank = if preferred_devices.is_empty() {
+                        None
+                    } else {
+                        // Rank by the compositor's preference order, not by the
+                        // probe's internal [render, primary] order.
+                        preferred_devices
+                            .iter()
+                            .position(|dev| probe.info.drm_devices.contains(dev))
+                    };
+                    if let Some(rank) = rank {
+                        if preferred.as_ref().is_none_or(|(best, _)| rank < *best) {
+                            preferred = Some((rank, probe));
+                        }
+                    } else if fallback.is_none() {
+                        fallback = Some(probe);
+                    }
                 }
                 Err(reason) => last_reason = reason,
             }
         }
-        let Some(probe) = chosen else {
+        let Some(probe) = preferred.map(|(_, probe)| probe).or(fallback) else {
             instance.destroy_instance(None);
             return Err(GpuError::NoHardwareGpu(last_reason));
         };
@@ -432,6 +536,7 @@ impl Gpu {
             api_version: probe.info.api_version,
             driver_version: probe.info.driver_version,
             render_node: probe.info.render_node,
+            drm_devices: probe.info.drm_devices.clone(),
             dmabuf_export: probe.dmabuf_export,
             dmabuf_modifiers: probe.dmabuf_modifiers.clone(),
         };
@@ -468,9 +573,15 @@ impl Gpu {
         physical_device: vk::PhysicalDevice,
     ) -> Result<Probe, String> {
         let properties = instance.get_physical_device_properties(physical_device);
-        let name = CStr::from_ptr(properties.device_name.as_ptr())
-            .to_string_lossy()
-            .into_owned();
+        let raw_name = unsafe {
+            std::slice::from_raw_parts(
+                properties.device_name.as_ptr().cast::<u8>(),
+                properties.device_name.len(),
+            )
+        };
+        let name = CStr::from_bytes_until_nul(raw_name)
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let device_type = match properties.device_type {
             vk::PhysicalDeviceType::DISCRETE_GPU => "discrete_gpu",
             vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated_gpu",
@@ -519,13 +630,23 @@ impl Gpu {
             .enumerate_device_extension_properties(physical_device)
             .map_err(|e| format!("{name}: extension query failed: {e}"))?;
         let has_ext = |wanted: &CStr| {
-            extensions
-                .iter()
-                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_bytes() == wanted.to_bytes())
+            extensions.iter().any(|e| {
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        e.extension_name.as_ptr().cast::<u8>(),
+                        e.extension_name.len(),
+                    )
+                };
+                CStr::from_bytes_until_nul(raw).is_ok_and(|value| value == wanted)
+            })
         };
         let has_external_memory_fd = has_ext(external_memory_fd::NAME);
         let has_dma_buf = has_ext(ash::ext::external_memory_dma_buf::NAME);
         let has_drm_modifier = has_ext(ash::ext::image_drm_format_modifier::NAME);
+        // VK_EXT_image_drm_format_modifier requires VK_KHR_image_format_list
+        // to be enabled on the same device (VUID-vkCreateDevice-ppEnabledExtensionNames-01387).
+        let has_image_format_list = has_ext(ash::khr::image_format_list::NAME);
+        let drm_modifier_supported = has_drm_modifier && has_image_format_list;
 
         let mut enabled: Vec<&'static CStr> = Vec::new();
         if has_external_memory_fd {
@@ -533,7 +654,8 @@ impl Gpu {
             if has_dma_buf {
                 enabled.push(ash::ext::external_memory_dma_buf::NAME);
             }
-            if has_drm_modifier {
+            if drm_modifier_supported {
+                enabled.push(ash::khr::image_format_list::NAME);
                 enabled.push(ash::ext::image_drm_format_modifier::NAME);
             }
         }
@@ -542,7 +664,7 @@ impl Gpu {
         // external images created with DRM format modifier tiling, so query
         // the modifier list instead of testing LINEAR tiling.
         let mut dmabuf_modifiers = Vec::new();
-        if has_external_memory_fd && has_dma_buf && has_drm_modifier {
+        if has_external_memory_fd && has_dma_buf && drm_modifier_supported {
             let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
             let mut props2 = vk::FormatProperties2::default().push_next(&mut list);
             instance.get_physical_device_format_properties2(
@@ -575,19 +697,32 @@ impl Gpu {
         }
         let dmabuf_export = !dmabuf_modifiers.is_empty();
 
-        // Render node from VK_EXT_physical_device_drm when present.
+        // DRM node identity from VK_EXT_physical_device_drm when present. Both
+        // primary and render dev_t values are recorded so compositor DMA-BUF
+        // feedback can be matched to the exact GPU, and the node path is found
+        // by verifying st_rdev rather than assuming a minor-number filename.
         let mut render_node = None;
+        let mut drm_devices = Vec::new();
         if has_ext(ash::ext::physical_device_drm::NAME) {
             let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
             let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
             instance.get_physical_device_properties2(physical_device, &mut props2);
             if drm.has_render != 0 {
-                render_node = Some(PathBuf::from(format!(
-                    "/dev/dri/renderD{}",
-                    drm.render_minor
-                )));
-            } else if drm.has_primary != 0 {
-                render_node = Some(PathBuf::from(format!("/dev/dri/card{}", drm.primary_minor)));
+                let major = drm.render_major as u32;
+                let minor = drm.render_minor as u32;
+                drm_devices.push(make_dev_t(major, minor));
+                render_node = drm_node_for(major, minor, true);
+            }
+            if drm.has_primary != 0 {
+                let major = drm.primary_major as u32;
+                let minor = drm.primary_minor as u32;
+                let dev = make_dev_t(major, minor);
+                if !drm_devices.contains(&dev) {
+                    drm_devices.push(dev);
+                }
+                if render_node.is_none() {
+                    render_node = drm_node_for(major, minor, false);
+                }
             }
         }
 
@@ -619,6 +754,7 @@ impl Gpu {
                 api_version,
                 driver_version,
                 render_node,
+                drm_devices,
             },
         })
     }
@@ -752,6 +888,7 @@ impl Gpu {
             shader,
             render_passes: HashMap::new(),
             pipelines: HashMap::new(),
+            framebuffers: HashMap::new(),
         })
     }
 
@@ -987,11 +1124,17 @@ impl Gpu {
             let cmd = [state.command_buffer];
             let submit = vk::SubmitInfo::default().command_buffers(&cmd);
             if let Err(e) = device.queue_submit(self.inner.queue, &[submit], state.fence) {
-                // Submission state is uncertain on error: never free objects
-                // that the driver may still reference. Mark lost and let the
-                // device teardown reclaim them.
-                self.inner.mark_lost();
-                return Err(self.inner.vk_error("queue_submit", e));
+                if e == vk::Result::ERROR_DEVICE_LOST {
+                    // Device lost: the driver may still reference submitted
+                    // resources; mark lost and leak them until teardown.
+                    self.inner.mark_lost();
+                    return Err(GpuError::DeviceLost);
+                }
+                // A rejected submit did not enqueue the command buffer, so
+                // staged/transient objects captured by `cleanup` are safe to
+                // free and their memory reservation must be released.
+                cleanup(device);
+                return Err(vk("queue_submit", e));
             }
             match device.wait_for_fences(&[state.fence], true, WAIT_TIMEOUT_NS) {
                 Ok(()) => Ok(()),
@@ -1499,7 +1642,7 @@ impl Gpu {
             let raw_fd = external
                 .get_memory_fd(&get_info)
                 .map_err(|e| self.inner.vk_error("get_memory_fd", e))?;
-            let fd = <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd);
+            let fd = owned_fd(raw_fd, "get_memory_fd")?;
             // DRM-modifier images must be queried by memory-plane aspect
             // (VUID-vkGetImageSubresourceLayout-tiling-09433), not COLOR.
             let subresource = vk::ImageSubresource {
@@ -1559,6 +1702,11 @@ impl Gpu {
 
     pub(crate) fn readback_inner(&self, texture: &TextureInner) -> Result<Vec<u8>, GpuError> {
         self.inner.check_lost()?;
+        if texture.format != TextureFormat::Unorm8 {
+            return Err(GpuError::InvalidInput(
+                "readback is only implemented for UNORM8 textures".into(),
+            ));
+        }
         let width = texture.width;
         let height = texture.height;
         let bytes = u64::from(width)
@@ -1749,17 +1897,25 @@ impl Gpu {
             ];
             device.update_descriptor_sets(&writes, &[]);
 
-            let attachments = [target.inner.view];
-            let framebuffer_info = vk::FramebufferCreateInfo::default()
-                .render_pass(render_pass)
-                .attachment_count(1)
-                .attachments(&attachments)
-                .width(target.inner.width)
-                .height(target.inner.height)
-                .layers(1);
-            let framebuffer = device
-                .create_framebuffer(&framebuffer_info, None)
-                .map_err(|e| self.inner.vk_error("create_framebuffer", e))?;
+            let fb_key = (render_pass, target.inner.view);
+            let framebuffer = match state.framebuffers.get(&fb_key).copied() {
+                Some(framebuffer) => framebuffer,
+                None => {
+                    let attachments = [target.inner.view];
+                    let framebuffer_info = vk::FramebufferCreateInfo::default()
+                        .render_pass(render_pass)
+                        .attachment_count(1)
+                        .attachments(&attachments)
+                        .width(target.inner.width)
+                        .height(target.inner.height)
+                        .layers(1);
+                    let framebuffer = device
+                        .create_framebuffer(&framebuffer_info, None)
+                        .map_err(|e| self.inner.vk_error("create_framebuffer", e))?;
+                    state.framebuffers.insert(fb_key, framebuffer);
+                    framebuffer
+                }
+            };
             let old_layout = target.inner.layout();
             let target_image = target.inner.image;
             let width = target.inner.width;
@@ -1829,11 +1985,10 @@ impl Gpu {
                     );
                     Ok(())
                 },
-                |device| device.destroy_framebuffer(framebuffer, None),
+                |_device| {},
             );
             match result {
                 Ok(()) => {
-                    device.destroy_framebuffer(framebuffer, None);
                     target
                         .inner
                         .set_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -1964,6 +2119,7 @@ impl Gpu {
                 self.inner.max_image_dimension
             )));
         }
+        self.inner.check_lost()?;
         let (sw, sh) = (src.width() as f64, src.height() as f64);
         if src.width() == dst_w && src.height() == dst_h {
             return Ok(src.clone());
@@ -2250,6 +2406,7 @@ struct ProbeInfo {
     api_version: String,
     driver_version: String,
     render_node: Option<PathBuf>,
+    drm_devices: Vec<u64>,
 }
 
 impl Default for State {
@@ -2270,6 +2427,7 @@ impl Default for State {
             shader: vk::ShaderModule::null(),
             render_passes: HashMap::new(),
             pipelines: HashMap::new(),
+            framebuffers: HashMap::new(),
         }
     }
 }
@@ -2451,5 +2609,28 @@ mod tests {
         let Some(gpu) = gpu_or_skip() else { return };
         let tex = gpu.blank(4, 4).unwrap();
         assert_eq!(tex.readback().unwrap().len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn repeated_allocations_release_budget_without_growth() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let pixels = vec![7u8; 32 * 32 * 4];
+        for i in 0..200u32 {
+            let a = gpu.upload(32, 32, &pixels).unwrap();
+            let b = gpu.upload(32, 32, &pixels).unwrap();
+            let target = gpu.create_target(32, 32).unwrap();
+            gpu.blit(&a, &target).unwrap();
+            let back = target.readback().unwrap();
+            assert_eq!(back.len(), pixels.len());
+            drop((a, b, target, back));
+            if i % 50 == 0 && gpu.inner.lost.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        let outstanding = gpu.inner.allocated_bytes.load(Ordering::SeqCst);
+        assert!(
+            outstanding <= 1024 * 1024,
+            "GPU budget not released after repeated allocations: {outstanding} bytes"
+        );
     }
 }

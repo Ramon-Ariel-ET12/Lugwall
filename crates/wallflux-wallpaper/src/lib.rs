@@ -531,6 +531,13 @@ impl Engine {
         }
     }
 
+    /// Stop only the external player owned for `monitor` (preview clear when
+    /// the monitor has no assignment to restore).
+    pub fn stop_monitor_player(&self, monitor: &str) {
+        locks::lock(&self.playing).remove(monitor);
+        self.player.stop(monitor);
+    }
+
     /// Stop every external player (daemon shutdown). Child processes are reaped
     /// so no `mpvpaper` is left painting after the daemon is gone.
     pub fn stop_all_players(&self) {

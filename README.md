@@ -77,7 +77,9 @@ and GPU backends and installs the default templates to
 dependencies (`mpvpaper`, `ffmpeg`, `hyprland`, and a Vulkan driver such as
 `vulkan-radeon`/`vulkan-intel`/`vulkan-nouveau`) enable animated wallpapers,
 video palettes, workspace-following and hardware acceleration; a missing one is
-reported, never fatal (the CPU backend remains available).
+reported and falls back to CPU; an explicit `graphics.backend = "gpu"` selection
+fails at startup if Vulkan is unavailable, and animated assignments require
+`mpvpaper`.
 
 See [Installation](https://ramon-ariel-et12.github.io/Wallflux/getting-started/installation/) for building from source and the
 systemd user unit.
@@ -207,7 +209,8 @@ A pull request that touches the documentation runs the same build; pushes to
 
 `wallflux` is the only executable. It contains the CLI and a hidden `__daemon`
 mode that runs the daemon as a separate process. `wallflux daemon run` (alias
-`start`) starts it detached and returns once the socket is bound; `--foreground`
+`start`) starts it detached and returns once the daemon reports ready (after the
+startup palette and first paint, bounded at 10 s); `--foreground`
 stays attached for systemd. `wallflux` is the whole interface — `daemon
 run|restart|status|stop`, `status`, `reload` — and the daemon process is the same
 executable running in its internal mode. The daemon owns the layer-shell

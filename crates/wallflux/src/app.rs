@@ -101,26 +101,40 @@ pub fn publish(config: &Config, palette: &Palette) -> Published {
 
 /// [`publish`] with an explicit JSON destination (used by tests and by callers
 /// that keep their own palette document).
+///
+/// The palette JSON and every changed template output are staged and published
+/// as one transaction: a template render error, hook failure or publication
+/// failure rolls back all files instead of leaving a partial theme.
 pub fn publish_to(json: &Path, config: &Config, palette: &Palette) -> Published {
     let json = json.to_path_buf();
-    let mut components = Vec::new();
-    match palette.export(&json) {
-        Ok(_) => components.push(Component {
-            name: "palette-json".into(),
-            ok: true,
-            detail: json.display().to_string(),
-        }),
-        Err(e) => components.push(Component {
-            name: "palette-json".into(),
-            ok: false,
-            detail: format!("{}: {e}", json.display()),
-        }),
-    }
-    let applied = render(config, palette);
-    components.extend(applied.components);
+    let extra = match palette.export_bytes() {
+        Ok(bytes) => vec![wallflux_colors::ExtraOutput {
+            path: json.clone(),
+            bytes,
+            component: "palette-json".into(),
+        }],
+        Err(e) => {
+            return Published {
+                json: json.clone(),
+                components: vec![Component {
+                    name: "palette-json".into(),
+                    ok: false,
+                    detail: format!("{}: {e}", json.display()),
+                }],
+                outputs: Vec::new(),
+            };
+        }
+    };
+    let applied = wallflux_colors::template::apply_in_with_extra(
+        &template_entries(config),
+        &catalog(config),
+        palette,
+        Some(&config.config_dir()),
+        &extra,
+    );
     Published {
         json,
-        components,
+        components: applied.components,
         outputs: applied.outputs,
     }
 }

@@ -158,9 +158,18 @@ in hooks. For other untrusted values use the `shell_quote` filter, e.g.
 
 :::note
 Hooks run only when the rendered bytes changed, so a reload hook is free on an
-unchanged wallpaper. A failing hook is reported (`hooks` component) but never
-fails the render.
+unchanged wallpaper. A failing hook is reported (`hooks` component, `ok: false`)
+and fails the theme pass.
 :::
+
+Theme publishing is transactional. Wallflux renders and resolves every entry
+first, stages changed outputs (including `palette.json`) in their destination
+directories, then publishes them in order with pre-/post-hooks. A render error,
+hook failure or publication error rolls back every file the batch already
+replaced and reports the theme stage as failed, so a broken template cannot leave
+half of the theme updated. Cross-filesystem atomicity is not possible with
+ordinary rename: a process crash between renames can leave completed outputs
+plus `.tmp.<pid>` backups, which are cleaned up later by the stale-temp sweep.
 
 :::caution
 Hooks time out after 10 seconds and a timed-out hook's process group is killed.
@@ -206,7 +215,8 @@ a clear error naming every directory that was tried
   yet, so a fresh install has something to customize.
 - Deleting your copy is safe: the next render falls back to the system default.
 - `wallflux template restore <file>` puts one default back over your copy.
-- A missing file fails only its own entry; the other templates still render.
+- A missing file fails the whole publish pass: nothing is written and files
+  already staged for replacement are rolled back.
 
 `wallflux template list` shows every configured entry, the file it resolved to,
 where that file came from (`explicit`, `user`, `system`) and why an entry cannot

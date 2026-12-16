@@ -108,11 +108,10 @@ SIGTERM/SIGINT siguen el mismo camino; ningún hilo trabajador llama a
 
 - Un fallo del fondo aborta la cadena: no se escribe nada.
 - Un fallo de la paleta conserva el fondo: `pipeline.failed{stage:"color"}`.
-- Un fallo de una plantilla conserva el JSON de paleta y las demás plantillas: el
-  componente de renderizado informa qué entradas fallaron
-  (`pipeline.failed{stage:"theme"}`).
-- Un hook que falla o agota su tiempo se informa, nunca es fatal: es un efecto
-  secundario del usuario (recargar una barra), no parte de producir el tema.
-- Cada cadena recibe un `seq` monotónico, persistido con el último resumen y
-  transportado por cada evento, para que los clientes puedan ordenar
-  notificaciones entre reinicios.
+- Un fallo de plantilla o hook aborta la publicación transaccional del tema y
+  revierte todas las salidas (incluido `palette.json`); la entrada fallida y los
+  hooks se informan (`pipeline.failed{stage:"theme"}`). Los efectos externos de
+  hooks ya ejecutados no se pueden deshacer.
+- Cada operación recibe un `seq` monotónico, persistido para que los clientes
+  ordenen notificaciones entre reinicios; los eventos de una operación comparten
+  su secuencia y los lotes se entregan en orden de secuencia.

@@ -278,7 +278,7 @@ pub fn ensure_poster(cache_dir: &Path, video: &Path) -> Result<PathBuf, PlayerEr
     std::fs::create_dir_all(cache_dir)
         .map_err(|e| PlayerError::Poster(format!("cannot create poster dir: {e}")))?;
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (tmp, _file) = (0..64)
+    let (tmp, poster_file) = (0..64)
         .find_map(|_| {
             let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut name = out.file_name().unwrap_or_default().to_os_string();
@@ -300,11 +300,25 @@ pub fn ensure_poster(cache_dir: &Path, video: &Path) -> Result<PathBuf, PlayerEr
         })
         .ok_or_else(|| PlayerError::Poster("cannot allocate poster temp file".into()))
         .and_then(|r| r.map_err(|e| PlayerError::Poster(e.to_string())))?;
+    // Write through the already-open file description via /proc/self/fd so an
+    // attacker able to churn names in the cache directory cannot swap the temp
+    // path for a symlink between creation and ffmpeg's open. The child inherits
+    // this single descriptor (FD_CLOEXEC cleared only for it) and the parent
+    // closes its copy immediately after spawn.
+    #[cfg(target_os = "linux")]
+    let output_arg = {
+        use std::os::fd::AsRawFd;
+        format!("/proc/self/fd/{}", poster_file.as_raw_fd())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let output_arg = tmp.to_string_lossy().into_owned();
     let mut cmd = std::process::Command::new("ffmpeg");
     cmd.args(["-y", "-loglevel", "error", "-ss", "1", "-i"])
         .arg(video)
-        .args(["-vframes", "1", "-q:v", "3"])
-        .arg(&tmp)
+        .args([
+            "-vframes", "1", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2",
+        ])
+        .arg(&output_arg)
         // A detached daemon's stdout may be a readiness pipe or /dev/null;
         // never let ffmpeg inherit (and write into) it.
         .stdin(std::process::Stdio::null())
@@ -312,9 +326,33 @@ pub fn ensure_poster(cache_dir: &Path, video: &Path) -> Result<PathBuf, PlayerEr
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // Clear FD_CLOEXEC only in the forked child immediately before exec, so a
+    // concurrent spawn on another daemon thread cannot inherit this descriptor
+    // during the window between clearing and spawning.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = poster_file.as_raw_fd();
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = match cmd.spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            drop(poster_file);
+            child
+        }
         Err(e) => {
+            drop(poster_file);
             let _ = std::fs::remove_file(&tmp);
             return Err(PlayerError::Poster(e.to_string()));
         }

@@ -46,8 +46,10 @@ variable desconocida hace fallar la entrada con
 **Por qué.** Una cadena vacía silenciosa produce un tema que parece roto sin
 ningún error. Una errata debe fallar antes de sobrescribir un archivo que funciona.
 
-**Consecuencia.** Una plantilla mala falla solo en su propia entrada; el JSON de
-paleta y las demás entradas se conservan.
+**Consecuencia.** La publicación del tema es transaccional: todas las entradas
+y `palette.json` se renderizan y preparan primero, y un fallo de análisis,
+renderizado, hook o publicación aborta el lote y revierte los archivos ya
+reemplazados.
 
 ## `palette.json` es el contrato
 
@@ -93,9 +95,10 @@ creada y pintada en el mismo hilo. Cada pintado se encola a ese hilo.
 Por eso el observador de espacios de trabajo y el trabajador del flujo solo envían
 señales; nunca pintan directamente.
 
-**Consecuencia.** El apagado detiene primero el hilo de pintado y después los
-reproductores externos, así que ningún reproductor queda huérfano. Un pintado
-bloqueado en un hook se omite tras el breve tiempo de parada.
+**Consecuencia.** El apagado cancela los ayudantes activos y espera hasta 6
+segundos al hilo de pintado (cubre el fence Vulkan de 5 s), después detiene los
+reproductores externos y sella el hub de eventos tras el último aviso
+`stopping`.
 
 ## Una animación por cambio de espacio de trabajo
 

@@ -16,6 +16,20 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Añadido
 
+- Retroalimentación DMA-BUF del compositor (`zwp_linux_dmabuf_v1` v4+): Wallflux
+  lee los dispositivos DRM preferidos, la tabla de formatos/modificadores y las
+  tranches de preferencia, empareja el dispositivo físico Vulkan mediante
+  `VK_EXT_physical_device_drm`, respeta el orden de tranches al elegir un
+  modificador y conserva la negociación heredada v1–v3 como respaldo.
+- Publicación transaccional del tema: todas las salidas de plantillas y
+  `palette.json` se renderizan, preparan en sus directorios de destino y publican
+  como un lote; los fallos de renderizado, hook o publicación revierten los
+  archivos ya reemplazados. Un hook fallido ahora hace fallar la etapa de tema.
+- Publicación de eventos secuenciada en el hub IPC: las operaciones reservan una
+  secuencia y emiten su lote por un despachador serializado, así los suscriptores
+  observan valores `seq` monótonos y ordenados por lote aunque solicitudes
+  concurrentes terminen en otro orden (los eventos de una operación comparten su
+  secuencia).
 - Cinco transiciones nuevas de fondo: `zoom`, `blur`, `wipe`, `circle` y
   `split`, junto a `slide`, `fade` y `none`.
 - Una curva de suavizado independiente para las transiciones: `[wallpaper] easing`
@@ -61,6 +75,11 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Cambiado
 
+- `wallflux daemon start`/`restart` reintentan el bloqueo de arranque durante una
+  ventana acotada si el demonio anterior está terminando; `wallflux config path`
+  respeta `--config`; `wallflux status` imprime el backend del fondo; el apagado
+  espera hasta 6 s para unir el hilo de pintado (cubre el fence Vulkan de 5 s) y
+  sella el hub de eventos tras el último aviso `stopping`.
 - Los resúmenes de animación con `WALLFLUX_DEBUG=1` ahora informan fotogramas
   renderizados, llamadas completadas al backend, ranuras omitidas, lateness al
   iniciar el renderizado y tiempos separados de preparación, renderizado,
@@ -96,12 +115,14 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Seguridad
 
-- Los hooks de plantilla ya no interpolan literalmente `{{ image }}`/`{{ wallpaper }}`
-  en `sh -c`: el renderizado de hooks entrecomilla para la shell la ruta según el
-  contexto de entrecomillado que la rodea, y hay un filtro `shell_quote`
-  disponible para entrecomillado explícito. La salida estándar de los hooks se
-  drena y descarta con captura acotada de errores, y los hooks que dejan
-  descendientes ya no bloquean el hilo de pintado.
+- Los hooks de plantilla ya no insertan `{{ image }}`/`{{ wallpaper }}` sin
+  procesar en `sh -c`: el renderizado expande esas variables mediante
+  `WALLFLUX_IMAGE`/`WALLFLUX_WALLPAPER` con manejo consciente del contexto de
+  shell (incluidos heredocs y sustituciones de comandos anidadas), y hay un
+  filtro `shell_quote` disponible. La salida estándar se drena y descarta con
+  captura acotada de errores, los grupos de procesos se cancelan al agotar el
+  tiempo o al apagar, y los hooks con descendientes ya no bloquean el hilo de
+  pintado.
 - Las conexiones IPC y los suscriptores de eventos están acotados
   (`MAX_CONNECTIONS`, `MAX_SUBSCRIBERS`), las escrituras del servidor tienen
   tiempo límite y los suscriptores desconectados se liberan sin esperar a un
@@ -115,6 +136,29 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Corregido
 
+- Las ranuras de sincronización explícita conservan la sesión de líneas
+  temporales con la que se confirmaron tras reiniciar la superficie o retirar
+  ranuras GPU; las ranuras antiguas nunca se comparan con una línea temporal
+  nueva cuyos puntos vuelven a empezar en 1. Un fallo al configurar la
+  sincronización explícita vuelve a DMA-BUF implícito en lugar de desactivar la
+  presentación GPU, y los descriptores exportados de Vulkan/DRM se validan y
+  marcan `FD_CLOEXEC`.
+- La creación del dispositivo Vulkan habilita `VK_KHR_image_format_list` antes
+  de `VK_EXT_image_drm_format_modifier`
+  (VUID-vkCreateDevice-ppEnabledExtensionNames-01387), deriva las rutas de nodo
+  DRM de los valores major/minor de `VK_EXT_physical_device_drm`, limita la
+  validación de shaders de Naga a capacidades Vulkan 1.1 y cachea framebuffers
+  por destino para evitar asignaciones por fotograma.
+- La retirada de salidas Wayland y las superficies layer cerradas mueven los
+  búferes SHM/GPU en vuelo a un cementerio de conexión que se libera tras la
+  liberación/el timeline; las vueltas DMA-BUF de importación tienen tiempo límite
+  en lugar de bloquear el hilo de pintado.
+- Publicación de tema, estado de recarga/variante y orden de eventos: un fallo de
+  plantilla o hook aborta y revierte todas las salidas, la recarga restaura la
+  configuración viva anterior si falla, `set_variant` propaga los errores de
+  persistencia de estado, y un `wallpaper.set` en cola superado recibe un error
+  explícito en lugar del informe de otra solicitud. Los lotes de eventos se
+  publican en orden de secuencia.
 - La presentación SHM de Wayland nunca reutiliza un búfer sin liberar (descarta
   el fotograma con contrapresión); `ensure_surface` usa un tiempo límite real
   con `poll`, las salidas se vuelven a buscar por id estable tras despachar
@@ -153,6 +197,15 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Empaquetado
 
+- La unidad de usuario systemd ya no borra el socket vivo en `ExecStartPre`; la
+  limpieza de sockets obsoletos permanece dentro del bloqueo de arranque del
+  demonio.
+- Las GitHub Actions fijan SHAs completos de commit (y el contenedor de
+  compilación Arch un digest), el despliegue de docs se limita a empujes a
+  `master`, los checkouts desactivan la persistencia de credenciales y la CI
+  ejecuta `spirv-val --target-env vulkan1.1` sobre el shader generado.
+- El archivo de bloqueo actualiza `serde`, `serde_core` y `serde_derive` de
+  1.0.229 (yanked) a 1.0.230.
 - Las sumas de comprobación de `wallflux-bin` vuelven a `SKIP` para un árbol sin
   publicar, y el trabajo de recursos de publicación nombra ese error en lugar de
   fallar por una descarga ausente.

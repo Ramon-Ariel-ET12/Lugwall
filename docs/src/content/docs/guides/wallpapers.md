@@ -147,12 +147,19 @@ directory is fixed when the engine opens).
   GPU target.
 - Presentation: when the compositor supports `zwp_linux_dmabuf_v1`, the rendered
   texture is copied into a triple-buffered DMA-BUF (exported with a DRM format
-  modifier negotiated against the compositor's advertised formats) and attached
-  to the existing layer-shell surface. Frames never return to CPU memory.
+  modifier negotiated from the compositor's v4+ default DMA-BUF feedback and
+  device tranches, or legacy format/modifier events) and attached to the
+  existing layer-shell surface. Frames never return to CPU memory. The Vulkan
+  physical device is matched to the compositor's preferred DRM devices when
+  `VK_EXT_physical_device_drm` reports them, instead of blindly taking the first
+  enumerated GPU.
 - Synchronization: if `wp_linux_drm_syncobj_manager_v1` is advertised and a DRM
-  syncobj timeline can be opened on the GPU's render node, the client uses
-  explicit acquire/release timeline points; otherwise it relies on implicit
-  DMA-BUF synchronization with `wl_buffer.release` slot tracking.
+  syncobj timeline can be opened on the exact GPU render node reported by
+  Vulkan, the client uses explicit acquire/release timeline points; otherwise
+  (including if explicit-sync setup fails) it uses implicit DMA-BUF
+  synchronization with `wl_buffer.release` slot tracking. Retired slots stay
+  attached to the timeline session they were committed with and are reclaimed
+  from that session's release points, even across surface resets.
 - Image decoding and palette extraction remain on the CPU: decoding is the
   shared input stage and the palette work runs on a 160 px thumbnail, where a
   GPU transfer would cost more than the computation. Both backends therefore
@@ -198,8 +205,9 @@ If a GPU render fails after startup (for example device loss), the engine logs
 the error, clears its cached GPU frames and repaints with the CPU renderer;
 `graphics.selected` changes to `cpu` and `fallback_reason` records the error. If
 DMA-BUF presentation fails on an output, that output falls back to `wl_shm`
-readback and stays on it. Allocation and unsupported-modifier failures never
-abort a paint.
+readback and stays on it. If explicit-sync setup fails before any commit, the
+connection retries implicit DMA-BUF instead of dropping the whole DMA-BUF path.
+Allocation and unsupported-modifier failures never abort a paint.
 
 ### Requirements and troubleshooting
 
@@ -207,10 +215,12 @@ abort a paint.
   (Mesa RADV/ANV or the vendor driver). Mesa's `llvmpipe`/`lavapipe` are rejected
   as software rasterizers.
 - A wlroots compositor exposing `zwlr_layer_shell_v1`, optionally
-  `zwp_linux_dmabuf_v1` version 3 (DRM format modifiers) for GPU DMA-BUF; older
-  servers fall back to the CPU backend in `auto` or to `wl_shm` readback in
-  `gpu`. Explicit sync additionally needs `linux-drm-syncobj-v1` plus DRM
-  syncobj timeline support.
+  `zwp_linux_dmabuf_v1` (v4+ default DMA-BUF feedback preferred; legacy
+  v1–v3 format/modifier events are also handled) for GPU DMA-BUF; servers with
+  no common modifier fall back to the CPU backend in `auto` or to `wl_shm`
+  readback in `gpu`. Explicit sync additionally needs `linux-drm-syncobj-v1`,
+  DRM syncobj timeline support, and a matching DRM render node from
+  `VK_EXT_physical_device_drm`.
 - `graphics.backend = "gpu"` fails at startup when no hardware GPU is usable;
   use `auto` or `cpu` to keep running on CPU.
 - If `status` shows `selected: "cpu"` unexpectedly, read `fallback_reason`:
@@ -220,10 +230,11 @@ abort a paint.
 
 :::note
 Measured on the development machine (Ryzen 5 5600G, Radeon Vega/RADV, Hyprland
-0.57.2): cover-fit scaling is roughly 3.7–14.4× faster on GPU including source
-upload, transitions are up to ~10× faster at 4K and for blur, end-to-end paint is
-~1.1×/1.7×/1.7× faster at 1080p/1440p/4K, and a dual 1440p+1080p switch is
-~1.35× faster. Simple 1080p
+0.57.2): cover-fit scaling is roughly 3.9–15.4× faster on GPU including source
+upload, transitions range from ~1.9× for simple 4K slide/wipe/split up to ~10×
+for zoom/blur, end-to-end paint is
+~1.1×/1.6×/1.8× faster at 1080p/1440p/4K, and a dual 1440p+1080p switch is
+~1.2× faster. Simple 1080p
 slide/wipe/split frames are slightly slower per frame on GPU (about 0.7–0.9×)
 because of submission/synchronisation overhead; `auto` is capability-based
 (DMA-BUF availability), not a per-workload size heuristic, and `cpu` remains

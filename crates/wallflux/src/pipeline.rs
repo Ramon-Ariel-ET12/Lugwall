@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ use wallflux_wallpaper::transition::{Easing, Effect};
 use wallflux_wallpaper::{watch::Switch, Engine};
 
 use crate::app;
-use crate::ipc::EventHub;
+use crate::ipc::{EventHub, EventOperation};
 use crate::state::{AppliedState, PipelineSummary, StageOutcome};
 
 fn now_ms() -> u64 {
@@ -64,9 +64,8 @@ enum Job {
         monitor: String,
         workspace: String,
         path: String,
-        seq: u64,
         wallpaper_only: bool,
-        reply: mpsc::Sender<ChainReport>,
+        reply: mpsc::Sender<Result<(ChainReport, EventOperation), String>>,
     },
     /// Repaint the currently active workspace mapping. `switch` carries what the
     /// compositor event already said; when it names a monitor and workspace the
@@ -125,8 +124,9 @@ struct Inner {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Shutdown was requested: the worker must not start another paint.
     stopping: AtomicBool,
-    /// Shared event/state sequence counter (owned by the daemon).
-    seq: Arc<AtomicU64>,
+    /// Latest workspace switch that could not enter the bounded queue; merged
+    /// there by the worker so the Hyprland watcher never blocks.
+    pending_switch: Mutex<Option<Switch>>,
 }
 
 /// One queued preview: the newest per monitor wins.
@@ -142,7 +142,6 @@ impl Pipeline {
         state_path: PathBuf,
         hub: Arc<EventHub>,
         variant_override: Option<String>,
-        seq: Arc<AtomicU64>,
     ) -> Result<Self, String> {
         app::wallpapers_dir(config).map_err(|e| e.to_string())?;
         let poster_dir = wallflux_core::paths::cache_dir().join("posters");
@@ -183,7 +182,7 @@ impl Pipeline {
             )),
             worker: Mutex::new(None),
             stopping: AtomicBool::new(false),
-            seq,
+            pending_switch: Mutex::new(None),
         });
 
         let (tx, rx) = mpsc::sync_channel::<Job>(JOB_QUEUE_CAP);
@@ -199,21 +198,19 @@ impl Pipeline {
         monitor: &str,
         workspace: &str,
         path: &str,
-        seq: u64,
         wallpaper_only: bool,
-    ) -> Result<ChainReport, String> {
+    ) -> Result<(ChainReport, EventOperation), String> {
         let (tx, rx) = mpsc::channel();
         self.queue
             .send(Job::Set {
                 monitor: monitor.into(),
                 workspace: workspace.into(),
                 path: path.into(),
-                seq,
                 wallpaper_only,
                 reply: tx,
             })
             .map_err(|e| e.to_string())?;
-        rx.recv().map_err(|e| e.to_string())
+        rx.recv().map_err(|e| e.to_string())?
     }
 
     pub fn wallpaper_degraded(&self) -> bool {
@@ -237,12 +234,12 @@ impl Pipeline {
         wallflux_colors::template::hooks::kill_active();
         let handle = wallflux_wallpaper::locks::lock(&self.inner.worker).take();
         let _ = self.queue.try_send(Job::Stop);
-        // Give a paint that is already running the chance to finish (up to one
-        // maximum transition length plus margin), then stop every player. A
-        // paint that starts after the flag is set is skipped, so the final
-        // sweep below cannot miss a player.
+        // Give a paint that is already running the chance to finish. The
+        // Vulkan fence wait is bounded at 5 s and marks the device lost on
+        // timeout, so a 6 s join window guarantees the worker returns (and is
+        // joined) instead of being abandoned mid-GPU-operation.
         if let Some(handle) = handle {
-            let deadline = Instant::now() + Duration::from_millis(3000);
+            let deadline = Instant::now() + Duration::from_millis(6000);
             while !handle.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -428,8 +425,8 @@ impl Pipeline {
                 ))
             }
         };
-        let config = self.inner.config_snapshot();
         let _publish = wallflux_wallpaper::locks::lock(&self.inner.publish_lock);
+        let config = self.inner.config_snapshot();
         let last = self
             .last_palette()
             .ok_or_else(|| "no palette yet; set a wallpaper first".to_string())?;
@@ -460,12 +457,11 @@ impl Pipeline {
             ));
         }
         let resolved = palette.active_mode.as_str().to_string();
-        if let Err(e) = AppliedState::update(&self.inner.state_path, |state| {
+        AppliedState::update(&self.inner.state_path, |state| {
             state.variant_override = forced.map(|_| variant.to_string());
             state.variant = resolved.clone();
-        }) {
-            eprintln!("wallflux: cannot persist the variant choice: {e}");
-        }
+        })
+        .map_err(|e| format!("cannot persist the variant choice: {e}"))?;
         *wallflux_wallpaper::locks::lock(&self.inner.variant_override) =
             forced.map(|_| variant.to_string());
         *wallflux_wallpaper::locks::lock(&self.inner.last_palette) = Some(palette);
@@ -490,9 +486,9 @@ impl Pipeline {
     /// Apply a reloaded configuration, regenerating the palette when palette
     /// or variant settings changed, then republish JSON and templates.
     pub fn reload_config(&self, config: &Config) -> Result<Option<app::Published>, String> {
+        let _publish = wallflux_wallpaper::locks::lock(&self.inner.publish_lock);
         let old = self.inner.config_snapshot();
         self.reconfigure(config);
-        let _publish = wallflux_wallpaper::locks::lock(&self.inner.publish_lock);
         let Some(last) = self.last_palette() else {
             return Ok(None);
         };
@@ -508,7 +504,6 @@ impl Pipeline {
             ) {
                 Ok(palette) => palette,
                 Err(e) => {
-                    drop(_publish);
                     self.reconfigure(&old);
                     return Err(e.to_string());
                 }
@@ -517,6 +512,15 @@ impl Pipeline {
             last
         };
         let published = app::publish(config, &palette);
+        if !published.all_ok() {
+            // The transactional publish rolled back every output file; restore
+            // the previous live configuration and do not advance the palette.
+            self.reconfigure(&old);
+            return Err(format!(
+                "reload rendered with failures: {}",
+                published.failure_summary()
+            ));
+        }
         *wallflux_wallpaper::locks::lock(&self.inner.last_palette) = Some(palette);
         Ok(Some(published))
     }
@@ -563,7 +567,37 @@ impl Pipeline {
                 None => self.inner.engine.request_repaint(),
             }
         }
-        let _ = self.queue.send(Job::ApplyCurrent { switch });
+        let job = Job::ApplyCurrent {
+            switch: switch.clone(),
+        };
+        match self.queue.try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                let mut slot = wallflux_wallpaper::locks::lock(&self.inner.pending_switch);
+                match slot.as_mut() {
+                    Some(existing) => {
+                        let same_target = existing.monitor == switch.monitor
+                            && existing.workspace == switch.workspace;
+                        existing.monitors_changed |= switch.monitors_changed;
+                        existing.workspace_list_changed |= switch.workspace_list_changed;
+                        if same_target {
+                            if switch.workspace.is_some() {
+                                existing.workspace = switch.workspace;
+                            }
+                        } else if existing.monitor.is_some() || switch.monitor.is_some() {
+                            // Two outputs changed while the queue was full:
+                            // collapse to a discovery repaint that covers both
+                            // instead of dropping the earlier monitor's switch.
+                            existing.monitor = None;
+                            existing.workspace = None;
+                            existing.monitors_changed = true;
+                        }
+                    }
+                    None => *slot = Some(switch),
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {}
+        }
     }
 
     /// Apply a reloaded configuration to the live engines.
@@ -656,8 +690,9 @@ fn clear_dir(dir: &Path) -> usize {
 /// What a batch of queued jobs asks for.
 struct SetPlan {
     job: Job,
-    /// Older requests for the same target, answered with the same report.
-    superseded: Vec<mpsc::Sender<ChainReport>>,
+    /// Older requests for the same target, answered with an explicit
+    /// superseded error (never the newer request's report or path).
+    superseded: Vec<mpsc::Sender<Result<(ChainReport, EventOperation), String>>>,
 }
 
 enum PlanOp {
@@ -851,9 +886,16 @@ fn run_preview(inner: &Inner, monitor: &str, path: Option<String>) -> Result<(),
                 .map_err(|e| e.to_string())
         }
         None => {
-            let stored = inner
-                .engine
-                .get(monitor, "1")
+            let active_workspace = wallflux_wallpaper::monitor::discover()
+                .ok()
+                .and_then(|mons| {
+                    mons.into_iter()
+                        .find(|m| m.name == monitor)
+                        .map(|m| m.workspace.to_string())
+                });
+            let stored = active_workspace
+                .and_then(|ws| inner.engine.get(monitor, &ws))
+                .or_else(|| inner.engine.get(monitor, "1"))
                 .or_else(|| inner.engine.workspaces_for(monitor).into_values().next());
             match stored {
                 Some(path) => {
@@ -864,7 +906,12 @@ fn run_preview(inner: &Inner, monitor: &str, path: Option<String>) -> Result<(),
                         .map(|_| ())
                         .map_err(|e| e.to_string())
                 }
-                None => Ok(()),
+                None => {
+                    // No assignment to restore: still stop a preview video
+                    // player so it does not keep painting after clear.
+                    inner.engine.stop_monitor_player(monitor);
+                    Ok(())
+                }
             }
         }
     }
@@ -947,16 +994,28 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
     // is a fork+exec of `hyprctl` plus a JSON parse.
     let mut active: Vec<(String, i32)> = Vec::new();
     loop {
-        let job = match next_due {
-            None => match rx.recv() {
-                Ok(job) => Some(job),
-                Err(_) => break,
-            },
-            Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(job) => Some(job),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
+        let pending = wallflux_wallpaper::locks::lock(&inner.pending_switch).take();
+        let job = if let Some(switch) = pending {
+            Some(Job::ApplyCurrent { switch })
+        } else {
+            // `pending_switch` is only populated when `try_send` found the
+            // bounded queue full, so the worker is never idle when one is
+            // waiting; block without polling while no re-assert deadline is due.
+            match next_due {
+                None => match rx.recv() {
+                    Ok(job) => Some(job),
+                    Err(_) => break,
+                },
+                Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        wallflux_wallpaper::locks::lock(&inner.pending_switch)
+                            .take()
+                            .map(|switch| Job::ApplyCurrent { switch })
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+            }
         };
         if matches!(job, Some(Job::Stop)) || inner.stopping.load(Ordering::SeqCst) {
             break;
@@ -1002,12 +1061,17 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
                     {
                         debug_log(&format!("set: {monitor} ws {workspace} -> {path}"));
                     }
-                    let report = run_chain(&inner, &job);
+                    // Allocate the event sequence when the worker actually
+                    // starts this job, so RPC reservation order can never make
+                    // events/persisted summaries reorder around a queued set.
+                    let op = inner.hub.begin_operation();
+                    let seq = op.seq();
+                    let report = run_chain(&inner, &job, seq);
                     if let Job::Set { reply, .. } = &job {
-                        let _ = reply.send(report.clone());
+                        let _ = reply.send(Ok((report, op)));
                     }
                     for w in superseded {
-                        let _ = w.send(report.clone());
+                        let _ = w.send(Err("superseded by a newer wallpaper request".into()));
                     }
                     ran_set = true;
                 }
@@ -1165,12 +1229,11 @@ impl Inner {
     }
 }
 
-fn run_chain(inner: &Inner, job: &Job) -> ChainReport {
+fn run_chain(inner: &Inner, job: &Job, seq: u64) -> ChainReport {
     let Job::Set {
         monitor,
         workspace,
         path,
-        seq,
         wallpaper_only,
         ..
     } = job
@@ -1219,7 +1282,7 @@ fn run_chain(inner: &Inner, job: &Job) -> ChainReport {
 
     persist_pipeline(
         &inner.state_path,
-        Some(*seq),
+        Some(seq),
         None,
         wallpaper_stage.clone(),
         failed("skipped"),
@@ -1249,7 +1312,7 @@ fn run_chain(inner: &Inner, job: &Job) -> ChainReport {
         inner,
         base,
         &outcome.palette_path,
-        Some(*seq),
+        Some(seq),
         wallpaper_stage,
     )
 }
@@ -1377,7 +1440,8 @@ fn sync_colors_to_active(inner: &Inner, changed: &[(String, i32)]) {
             elapsed_ms: 0,
         };
         let t0 = Instant::now();
-        let seq = inner.seq.fetch_add(1, Ordering::SeqCst);
+        let mut op = inner.hub.begin_operation();
+        let seq = op.seq();
         let report = colors_then_templates(inner, base, &input, Some(seq), wallpaper_stage);
         debug_log(&format!(
             "ws {ws} palette+templates in {} ms (palette ok: {}, theme ok: {})",
@@ -1385,45 +1449,43 @@ fn sync_colors_to_active(inner: &Inner, changed: &[(String, i32)]) {
             report.palette_ok,
             report.theme_ok
         ));
-        inner.hub.publish(
+        op.emit(
             crate::ipc::events::WALLPAPER_CHANGED,
             serde_json::json!({"monitor": report.monitor, "workspace": report.workspace,
-                               "path": report.path, "seq": seq}),
+                               "path": report.path}),
         );
         if report.failed_stage == "color" {
-            inner.hub.publish(
+            op.emit(
                 crate::ipc::events::PIPELINE_FAILED,
-                serde_json::json!({"stage": "color", "seq": seq,
-                                   "detail": report.failed_detail}),
+                serde_json::json!({"stage": "color", "detail": report.failed_detail}),
             );
         } else if report.palette_ran {
             if !report.palette_ok {
-                inner.hub.publish(
+                op.emit(
                     crate::ipc::events::PIPELINE_FAILED,
-                    serde_json::json!({"stage": report.failed_stage, "seq": seq,
+                    serde_json::json!({"stage": report.failed_stage,
                                        "detail": report.failed_detail}),
                 );
             } else {
-                inner.hub.publish(
+                op.emit(
                     crate::ipc::events::PALETTE_CHANGED,
                     serde_json::json!({"mode": report.palette_mode,
-                                       "from_cache": report.palette_cached,
-                                       "seq": seq}),
+                                       "from_cache": report.palette_cached}),
                 );
-                inner.hub.publish(
+                op.emit(
                     crate::ipc::events::THEME_CHANGED,
                     serde_json::json!({"variant": report.variant,
-                                       "partial": !report.theme_ok, "seq": seq}),
+                                       "partial": !report.theme_ok}),
                 );
                 if !report.theme_ok {
-                    inner.hub.publish(
+                    op.emit(
                         crate::ipc::events::PIPELINE_FAILED,
-                        serde_json::json!({"stage": "theme", "seq": seq,
-                                           "detail": report.failed_detail}),
+                        serde_json::json!({"stage": "theme", "detail": report.failed_detail}),
                     );
                 }
             }
         }
+        op.finish();
     }
 }
 
@@ -1454,16 +1516,19 @@ fn persist_pipeline(
         // one alone keeps `last_pipeline.seq` monotonic for clients that order
         // by it.
         if let Some(seq) = seq {
-            // Client requests can be queued concurrently with a switch chain;
-            // never let persisted state move backwards in sequence order.
-            let seq = state.last_pipeline.seq.max(seq);
-            state.last_pipeline = PipelineSummary {
-                wallpaper,
-                palette,
-                theme,
-                seq,
-                finished_ms: now_ms(),
-            };
+            // Client requests and switch chains can complete out of order. A
+            // newer sequence already persisted must not be overwritten by an
+            // older chain's stage outcomes just because its filesystem work
+            // finished first.
+            if seq >= state.last_pipeline.seq {
+                state.last_pipeline = PipelineSummary {
+                    wallpaper,
+                    palette,
+                    theme,
+                    seq,
+                    finished_ms: now_ms(),
+                };
+            }
         }
         if let Some(variant) = variant {
             state.variant = variant.to_string();
@@ -1496,7 +1561,6 @@ mod tests {
             monitor: monitor.into(),
             workspace: workspace.into(),
             path: path.into(),
-            seq: 1,
             wallpaper_only: false,
             reply: tx,
         }

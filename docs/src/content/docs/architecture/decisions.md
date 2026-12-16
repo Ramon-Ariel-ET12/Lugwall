@@ -44,8 +44,9 @@ environment.
 **Why.** A silently empty string produces a theme that looks broken with no
 error. A typo must fail before it overwrites a working file.
 
-**Consequence.** A bad template fails only its own entry; the palette JSON and
-the other entries are kept.
+**Consequence.** Theme publishing is transactional: all entries and
+`palette.json` are rendered and staged first, and a parse/render/hook/publish
+failure aborts the batch and rolls back already-replaced files.
 
 ## `palette.json` is the contract
 
@@ -90,9 +91,9 @@ painted on the same thread. Every paint is queued to that thread.
 screen. The workspace watcher and the pipeline worker therefore only signal; they
 never paint directly.
 
-**Consequence.** Shutdown stops the paint thread first, then external players, so
-no player is orphaned. A paint blocked in a hook is skipped after the short stop
-timeout.
+**Consequence.** Shutdown cancels active helpers and waits up to 6 seconds for
+the paint thread (covering the 5 s Vulkan fence timeout), then stops external
+players and seals the event hub after the final `stopping` notice.
 
 ## One animation per workspace switch
 

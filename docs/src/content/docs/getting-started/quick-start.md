@@ -10,7 +10,7 @@ Live pixels need Hyprland (or another wlroots compositor with
 ## 1. Start the daemon
 
 ```bash
-wallflux daemon run     # returns once the socket is bound
+wallflux daemon run     # returns once the daemon reports ready
 wallflux status
 ```
 

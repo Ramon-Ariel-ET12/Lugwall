@@ -189,7 +189,33 @@ fn capture_bounded(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                if overflow && out.len() >= MAX_VIDEO_FRAME_BYTES {
+                // The child exited, but bytes it wrote just before exit may
+                // still sit in the pipe buffer. Drain non-blocking until no
+                // more data arrives or a bound is reached.
+                loop {
+                    let out_before = out.len();
+                    let err_before = err.len();
+                    drain_pipe(
+                        &mut stdout,
+                        &mut out,
+                        MAX_VIDEO_FRAME_BYTES,
+                        &mut overflow,
+                        1024 * 1024,
+                    );
+                    drain_pipe(
+                        &mut stderr,
+                        &mut err,
+                        MAX_FFMPEG_STDERR,
+                        &mut overflow,
+                        1024 * 1024,
+                    );
+                    if out.len() == out_before && err.len() == err_before {
+                        break;
+                    }
+                }
+                if (overflow && out.len() >= MAX_VIDEO_FRAME_BYTES)
+                    || out.len() > MAX_VIDEO_FRAME_BYTES
+                {
                     return Err("ffmpeg first frame exceeds the size limit".into());
                 }
                 return Ok((status, out, err));

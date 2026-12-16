@@ -10,6 +10,19 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Added
 
+- Compositor DMA-BUF feedback (`zwp_linux_dmabuf_v1` v4+): Wallflux reads the
+  compositor's preferred DRM devices, format/modifier table and preference
+  tranches, matches the Vulkan physical device through
+  `VK_EXT_physical_device_drm`, honors tranche order when choosing a modifier,
+  and keeps legacy v1–v3 format/modifier negotiation as fallback.
+- Transactional theme publishing: all template outputs and `palette.json` are
+  rendered, staged in their destination directories and published as one
+  batch; render, hook or publication failures roll back already-replaced files.
+  A failing hook is now a failed theme stage rather than a warning.
+- Sequenced event publication in the IPC hub: operations reserve a sequence and
+  emit their batch through a serialized dispatcher, so subscribers observe
+  monotonic, batch-ordered `seq` values even when concurrent requests finish out
+  of order (events in one operation share its sequence).
 - Five new wallpaper transitions: `zoom`, `blur`, `wipe`, `circle` and
   `split`, alongside `slide`, `fade` and `none`.
 - An independent easing curve for transitions: `[wallpaper] easing`
@@ -53,6 +66,11 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Changed
 
+- `wallflux daemon start`/`restart` retry the startup lock for a bounded window
+  during an imminent shutdown; `wallflux config path` honors `--config`;
+  `wallflux status` prints the wallpaper backend; shutdown waits up to 6 s to
+  join the paint worker (covering the 5 s Vulkan fence timeout) and seals the
+  event hub after the final `stopping` notice.
 - `WALLFLUX_DEBUG=1` animation summaries now report rendered frames, completed
   backend calls, skipped slots, rendering-start lateness, and separate
   preparation, render, backend-call and animation-clock timings. Backend calls
@@ -83,12 +101,13 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Security
 
-- Template hooks no longer interpolate `{{ image }}`/`{{ wallpaper }}` values raw
-  into `sh -c`: hook rendering shell-quotes the path according to the surrounding
-  shell quoting context, and a `shell_quote` filter is available for explicit
-  quoting in templates. Hook stdout is drained and discarded with bounded
-  stderr capture, and hooks that leave descendants behind no longer hang the
-  paint worker.
+- Template hooks no longer splice `{{ image }}`/`{{ wallpaper }}` values raw
+  into `sh -c`: hook rendering expands them through `WALLFLUX_IMAGE`/
+  `WALLFLUX_WALLPAPER` with quote-aware shell-context handling (including
+  heredocs and nested command substitutions), and a `shell_quote` filter is
+  available. Hook stdout is drained and discarded with bounded stderr capture,
+  process groups are cancelled on timeout/shutdown, and hooks that leave
+  descendants behind no longer hang the paint worker.
 - IPC connections and event subscribers are capped (`MAX_CONNECTIONS`,
   `MAX_SUBSCRIBERS`), server writes have a timeout and disconnected
   subscribers are reaped without waiting for a published event. The runtime
@@ -101,6 +120,25 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Fixed
 
+- Explicit-sync slots now retain the timeline session they were committed on
+  across surface resets and GPU-slot retirement; old slots are never checked
+  against a new timeline whose points restart at 1. Explicit-sync setup failure
+  falls back to implicit DMA-BUF instead of disabling GPU presentation, and
+  Vulkan/DRM exported file descriptors are checked and marked `FD_CLOEXEC`.
+- Vulkan device creation enables `VK_KHR_image_format_list` before
+  `VK_EXT_image_drm_format_modifier` (VUID-vkCreateDevice-ppEnabledExtensionNames-
+  01387), derives DRM node paths from `VK_EXT_physical_device_drm` major/minor
+  values, clamps Naga shader validation to Vulkan 1.1 capabilities, and caches
+  per-target framebuffers to avoid per-frame allocation.
+- Wayland output removal and closed layer surfaces move in-flight SHM/GPU
+  buffers to a connection graveyard reaped after release/timeline completion;
+  DMA-BUF import roundtrips are deadline-bounded instead of blocking the paint
+  thread.
+- Theme publishing, reload/variant state and event ordering: a failed template
+  or hook aborts and rolls back all outputs, reload restores the previous live
+  configuration on failure, `set_variant` propagates state persistence errors,
+  and a superseded queued `wallpaper.set` receives an explicit error instead of
+  another request's report. Event batches are published in sequence order.
 - Wayland SHM presentation never reuses an unreleased buffer (it drops the
   frame with backpressure instead), `ensure_surface` uses a real polled
   configure deadline, output lookups are re-resolved by stable id after event
@@ -135,6 +173,14 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Packaging
 
+- The systemd user unit no longer deletes the live socket in `ExecStartPre`;
+  stale-socket cleanup stays inside the daemon's startup lock.
+- GitHub Actions are pinned to full commit SHAs (and the Arch build container to
+  a digest), the docs deploy is gated to `master` pushes, checkouts disable
+  credential persistence, and CI runs `spirv-val --target-env vulkan1.1` on the
+  generated shader.
+- The lockfile updates `serde`, `serde_core` and `serde_derive` from yanked
+  1.0.229 to 1.0.230.
 - `wallflux-bin` checksums are reset to `SKIP` for an unreleased tree, and the
   release-assets job names that mistake instead of failing on a missing
   download.

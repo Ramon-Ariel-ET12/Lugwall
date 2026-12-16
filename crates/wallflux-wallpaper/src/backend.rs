@@ -82,6 +82,7 @@ fn select_auto() -> Result<GraphicsRuntime, String> {
             Ok(wayland) => {
                 #[cfg(feature = "gpu")]
                 {
+                    let preferred_devices = wayland.dmabuf_preferred_devices();
                     let compositor_modifiers =
                         wayland.dmabuf_modifiers(wallflux_gpu::DRM_FORMAT_ARGB8888);
                     if compositor_modifiers.is_empty() {
@@ -91,14 +92,25 @@ fn select_auto() -> Result<GraphicsRuntime, String> {
                             Some("compositor lacks zwp_linux_dmabuf_v1".into()),
                         ));
                     }
-                    match wallflux_gpu::Gpu::new() {
+                    match wallflux_gpu::Gpu::new_with_preferred_devices(&preferred_devices) {
                         Ok(gpu) => {
                             let gpu_info = gpu.info().clone();
-                            let modifier = gpu_info
-                                .dmabuf_modifiers
+                            // Honor compositor feedback tranche order filtered to
+                            // tranches for the selected GPU, then pick the first
+                            // advertised modifier this GPU exports.
+                            let filtered = wayland.dmabuf_modifiers_for_gpu(
+                                wallflux_gpu::DRM_FORMAT_ARGB8888,
+                                &gpu_info.drm_devices,
+                            );
+                            let ordered = if filtered.is_empty() {
+                                &compositor_modifiers
+                            } else {
+                                &filtered
+                            };
+                            let modifier = ordered
                                 .iter()
                                 .copied()
-                                .find(|m| compositor_modifiers.contains(m));
+                                .find(|m| gpu_info.dmabuf_modifiers.contains(m));
                             let Some(modifier) = modifier else {
                                 return Ok(cpu_runtime(
                                     "auto",
@@ -176,21 +188,33 @@ fn select_auto() -> Result<GraphicsRuntime, String> {
 fn select_gpu() -> Result<GraphicsRuntime, String> {
     #[cfg(feature = "gpu")]
     {
-        let gpu = wallflux_gpu::Gpu::new().map_err(|e| {
-            format!("graphics.backend = \"gpu\" requested but GPU initialization failed: {e}")
-        })?;
-        let gpu_info = gpu.info().clone();
         #[cfg(feature = "live")]
         {
             match crate::live::WaylandBackend::connect() {
                 Ok(wayland) => {
+                    let preferred_devices = wayland.dmabuf_preferred_devices();
+                    let gpu = wallflux_gpu::Gpu::new_with_preferred_devices(&preferred_devices)
+                        .map_err(|e| {
+                            format!(
+                                "graphics.backend = \"gpu\" requested but GPU initialization failed: {e}"
+                            )
+                        })?;
+                    let gpu_info = gpu.info().clone();
                     let compositor_modifiers =
                         wayland.dmabuf_modifiers(wallflux_gpu::DRM_FORMAT_ARGB8888);
-                    let modifier = gpu_info
-                        .dmabuf_modifiers
+                    let filtered = wayland.dmabuf_modifiers_for_gpu(
+                        wallflux_gpu::DRM_FORMAT_ARGB8888,
+                        &gpu_info.drm_devices,
+                    );
+                    let ordered = if filtered.is_empty() {
+                        &compositor_modifiers
+                    } else {
+                        &filtered
+                    };
+                    let modifier = ordered
                         .iter()
                         .copied()
-                        .find(|m| compositor_modifiers.contains(m));
+                        .find(|m| gpu_info.dmabuf_modifiers.contains(m));
                     let Some(modifier) = modifier else {
                         let info = gpu_info_from(
                             "gpu",
@@ -251,22 +275,34 @@ fn select_gpu() -> Result<GraphicsRuntime, String> {
                         }
                     }
                 }
-                Err(e) => Ok(GraphicsRuntime {
-                    renderer: Arc::new(crate::gpu_render::GpuRenderer::new(gpu)),
-                    backend: Arc::new(NullBackend::default()),
-                    info: gpu_info_from(
-                        "gpu",
-                        &gpu_info,
-                        "headless (gpu readback)",
-                        false,
-                        false,
-                        Some(format!("no compositor: {e}")),
-                    ),
-                }),
+                Err(e) => {
+                    let gpu = wallflux_gpu::Gpu::new().map_err(|e| {
+                        format!(
+                            "graphics.backend = \"gpu\" requested but GPU initialization failed: {e}"
+                        )
+                    })?;
+                    let gpu_info = gpu.info().clone();
+                    Ok(GraphicsRuntime {
+                        renderer: Arc::new(crate::gpu_render::GpuRenderer::new(gpu)),
+                        backend: Arc::new(NullBackend::default()),
+                        info: gpu_info_from(
+                            "gpu",
+                            &gpu_info,
+                            "headless (gpu readback)",
+                            false,
+                            false,
+                            Some(format!("no compositor: {e}")),
+                        ),
+                    })
+                }
             }
         }
         #[cfg(not(feature = "live"))]
         {
+            let gpu = wallflux_gpu::Gpu::new().map_err(|e| {
+                format!("graphics.backend = \"gpu\" requested but GPU initialization failed: {e}")
+            })?;
+            let gpu_info = gpu.info().clone();
             Ok(GraphicsRuntime {
                 renderer: Arc::new(crate::gpu_render::GpuRenderer::new(gpu)),
                 backend: Arc::new(NullBackend::default()),

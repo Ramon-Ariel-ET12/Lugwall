@@ -35,11 +35,13 @@ a plan; it is the current boundary.
   Vulkan loader makes `auto` fall back to CPU (with a reason) and `gpu` fail
   startup with a clear error.
 - **DMA-BUF presentation depends on compositor support.** The GPU path negotiates
-  `zwp_linux_dmabuf_v1` formats and DRM format modifiers; a compositor without
-  the protocol or without a common modifier receives either a `wl_shm` readback
-  (explicit `gpu`, slower) or the CPU backend (`auto`). Explicit synchronization
-  requires `linux-drm-syncobj-v1` and DRM syncobj timeline support; otherwise
-  implicit DMA-BUF synchronization with `wl_buffer.release` is used.
+  `zwp_linux_dmabuf_v1` v4+ default DMA-BUF feedback (preferred DRM device and
+  tranche-ordered format/modifier pairs) or legacy v1–v3 events; a compositor
+  without the protocol or without a common modifier receives either a `wl_shm`
+  readback (explicit `gpu`, slower) or the CPU backend (`auto`). Explicit
+  synchronization requires `linux-drm-syncobj-v1`, DRM syncobj timeline support
+  and a Vulkan GPU with `VK_EXT_physical_device_drm`; otherwise (or if explicit
+  setup fails) implicit DMA-BUF synchronization with `wl_buffer.release` is used.
 - **Decoding and palette extraction are CPU-only.** The GPU backend accelerates
   cover-fit scaling, transition rendering, blur preparation and DMA-BUF
   presentation; PNG/JPEG/GIF decoding and palette extraction are shared CPU code,
@@ -53,10 +55,13 @@ a plan; it is the current boundary.
 - **Verified vs. theoretical hardware.** Live GPU presentation, all transition
   effects and explicit synchronization were verified on Hyprland 0.57.2 with an
   AMD Radeon Vega iGPU (RADV RENOIR, Mesa 26.3.2, Vulkan 1.4.363,
-  `linux-dmabuf` v3 modifiers and `linux-drm-syncobj` advertised). Other Mesa/vendor Vulkan
-  drivers and wlroots compositors are supported by the same negotiated code paths
-  but were not manually exercised here; the GPU correctness tests run against the
-  local hardware and skip when no hardware GPU is available (CI is headless).
+  `linux-dmabuf` v4 feedback and `linux-drm-syncobj` advertised), and the GPU
+  tests were run under `VK_LAYER_KHRONOS_validation` with synchronization
+  validation enabled. Other Mesa/vendor Vulkan drivers, hybrid/multi-GPU device
+  matching and wlroots compositors are supported by the same negotiated code
+  paths but were not manually exercised here; the GPU correctness tests run
+  against the local hardware and skip when no hardware GPU is available (CI is
+  headless).
 
 ## Color and themes
 
@@ -93,10 +98,10 @@ a plan; it is the current boundary.
   `wallpaper.set`/`theme.set`; the CLI's 60 s reply timeout is the point where it
   reports a transport error even though the daemon is still working.
 - **Shutdown stops the paint thread first.** A `daemon.quit`/SIGTERM sets a stop
-  flag, cancels active hooks and ffmpeg helpers, waits up to 3 s for a running
-  paint, then stops external players; a paint that was blocked is skipped, so no
+  flag, cancels active hooks and ffmpeg helpers, waits up to 6 s for a running
+  paint (covering the 5 s Vulkan fence timeout), then stops external players; a paint that was blocked is skipped, so no
   player is orphaned. The
-  socket is bound before the first paint, but `wallflux daemon run` reports
+  socket is bound before the first paint, and `wallflux daemon run` reports
   readiness only after the startup palette and paint complete (bounded at 10 s);
   a slower chain continues in the background.
 

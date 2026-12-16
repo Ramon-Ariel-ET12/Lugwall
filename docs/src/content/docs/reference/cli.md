@@ -79,7 +79,7 @@ wallflux theme set auto       # back to [theme] variant_mode
 ## Daemon
 
 ```bash
-wallflux daemon run            # start detached; exits once the socket is bound
+wallflux daemon run            # start detached; exits once the daemon reports ready
 wallflux daemon start          # alias of run
 wallflux daemon run --foreground   # stay attached (the user unit, debugging)
 wallflux daemon restart        # stop if running, then start
@@ -110,7 +110,8 @@ wallflux config get palette.scheme
 wallflux config path           # the configuration file in use
 ```
 
-`wallflux status` also prints a `graphics:` line with the selected renderer,
+`wallflux status` also prints the wallpaper backend (`wayland` or `null`) and a
+`graphics:` line with the selected renderer,
 device and presentation method; `--json` returns the full `graphics` object
 documented in the [IPC reference](../../reference/ipc/#methods).
 

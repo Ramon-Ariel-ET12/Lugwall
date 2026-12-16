@@ -102,6 +102,15 @@ impl Applied {
     }
 }
 
+/// A non-template file staged in the same transaction as the theme outputs
+/// (the exported palette JSON).
+#[derive(Debug, Clone)]
+pub struct ExtraOutput {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub component: String,
+}
+
 /// One entry as `wallflux template list` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateInfo {
@@ -287,11 +296,13 @@ fn run_hook(
     }
 }
 
-/// Render every entry against `palette`, write the destinations and run the
-/// hooks.
+/// Render every entry against `palette`, publish all destinations as one
+/// transactional batch and run the hooks.
 ///
 /// `cwd` is the directory hooks run from (the one holding `config.toml`).
-/// Failures are reported per entry and never abort the remaining templates.
+/// Rendering or hook failures abort publication and roll back every file the
+/// transaction already replaced, so a failed template cannot leave only part
+/// of the theme updated.
 pub fn apply(entries: &[TemplateEntry], catalog: &Catalog, palette: &Palette) -> Applied {
     apply_in(entries, catalog, palette, None)
 }
@@ -303,6 +314,36 @@ pub fn apply_in(
     catalog: &Catalog,
     palette: &Palette,
     cwd: Option<&Path>,
+) -> Applied {
+    apply_in_with_extra(entries, catalog, palette, cwd, &[])
+}
+
+/// [`apply_in`] with extra files (the palette JSON) staged and published in the
+/// same transaction.
+pub fn apply_in_with_extra(
+    entries: &[TemplateEntry],
+    catalog: &Catalog,
+    palette: &Palette,
+    cwd: Option<&Path>,
+    extra: &[ExtraOutput],
+) -> Applied {
+    apply_in_impl(
+        entries,
+        catalog,
+        palette,
+        cwd,
+        extra,
+        fs::TransactionFault::None,
+    )
+}
+
+pub(crate) fn apply_in_impl(
+    entries: &[TemplateEntry],
+    catalog: &Catalog,
+    palette: &Palette,
+    cwd: Option<&Path>,
+    extra: &[ExtraOutput],
+    fault: fs::TransactionFault,
 ) -> Applied {
     let ctx = context_value(palette);
     let origin_label = palette.origin.label();
@@ -331,13 +372,41 @@ pub fn apply_in(
         }
     }
 
-    let mut failures: Vec<String> = Vec::new();
-    let mut hook_failures: Vec<String> = Vec::new();
-    let mut outputs: Vec<PathBuf> = Vec::new();
-    let mut written: Vec<PathBuf> = Vec::new();
-    let mut changed = 0usize;
-    let mut rendered = 0usize;
+    // Best-effort sweep of stale transaction residue in directories this pass
+    // writes to (transaction temp/backup names contain `.tmp.` and are only
+    // removed after 60 s of age by `cleanup_temp_files`).
+    let mut touched_dirs: Vec<PathBuf> = Vec::new();
+    for item in extra {
+        if let Some(parent) = item.path.parent() {
+            if !parent.as_os_str().is_empty() && !touched_dirs.iter().any(|d| d == parent) {
+                touched_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    for entry in ordered(entries) {
+        if let Some(parent) = entry.output.as_ref().and_then(|p| p.parent()) {
+            if !parent.as_os_str().is_empty() && !touched_dirs.iter().any(|d| d == parent) {
+                touched_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in &touched_dirs {
+        fs::cleanup_temp_files(dir);
+    }
 
+    let mut failures: Vec<String> = Vec::new();
+    let mut outputs: Vec<PathBuf> = Vec::new();
+    let mut rendered = 0usize;
+    struct Rendered<'a> {
+        entry: &'a TemplateEntry,
+        path: PathBuf,
+        body: String,
+        changed: bool,
+    }
+    let mut changed_entries: Vec<Rendered<'_>> = Vec::new();
+
+    // Phase 1: resolve, compile and render every output in memory. Nothing is
+    // written when any template fails to resolve or render.
     for job in &jobs {
         let name = &job.entry.name;
         if let Some(error) = &job.error {
@@ -358,61 +427,145 @@ pub fn apply_in(
         };
         rendered += 1;
         outputs.push(path.clone());
-        if !fs::differs(&path, body.as_bytes()) {
-            continue;
-        }
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                failures.push(format!("{}: {e}", path.display()));
-                continue;
+        let changed = fs::differs(&path, body.as_bytes());
+        changed_entries.push(Rendered {
+            entry: job.entry,
+            path,
+            body,
+            changed,
+        });
+    }
+
+    let changed_count = changed_entries.iter().filter(|r| r.changed).count();
+    let mut extra_components: Vec<Component> = Vec::new();
+    let mut writes: Vec<fs::TransactionWrite> = Vec::new();
+    let mut hook_slots: Vec<Option<&TemplateEntry>> = Vec::new();
+    let mut extra_changed: Vec<bool> = Vec::new();
+
+    if failures.is_empty() {
+        for item in extra {
+            let changed = fs::differs(&item.path, &item.bytes);
+            extra_changed.push(changed);
+            extra_components.push(Component {
+                name: item.component.clone(),
+                ok: true,
+                detail: item.path.display().to_string(),
+            });
+            if changed {
+                writes.push(fs::TransactionWrite {
+                    path: item.path.clone(),
+                    bytes: item.bytes.clone(),
+                    in_place: false,
+                });
+                hook_slots.push(None);
             }
         }
-        // `pre_hook` runs before the file is replaced; `post_hook` after.
-        if let Some(command) = &job.entry.pre_hook {
-            if let Some(failure) = run_hook(&env, &ctx, &hook_env, name, "pre", command, cwd) {
-                hook_failures.push(failure);
-            }
+        for item in changed_entries.iter().filter(|r| r.changed) {
+            writes.push(fs::TransactionWrite {
+                path: item.path.clone(),
+                bytes: item.body.as_bytes().to_vec(),
+                in_place: item.entry.in_place,
+            });
+            hook_slots.push(Some(item.entry));
         }
-        match fs::write_if_changed(&path, body.as_bytes(), job.entry.in_place) {
-            Ok(_) => {
-                changed += 1;
-                written.push(path.clone());
-            }
-            Err(e) => {
-                failures.push(format!("{}: {e}", path.display()));
-                continue;
-            }
-        }
-        if let Some(command) = &job.entry.post_hook {
-            if let Some(failure) = run_hook(&env, &ctx, &hook_env, name, "post", command, cwd) {
-                hook_failures.push(failure);
-            }
+    } else {
+        for item in extra {
+            extra_changed.push(false);
+            extra_components.push(Component {
+                name: item.component.clone(),
+                ok: false,
+                detail: format!(
+                    "{}: not published: theme rendering failed",
+                    item.path.display()
+                ),
+            });
         }
     }
 
-    let mut components = Vec::new();
+    let mut hook_failures: Vec<String> = Vec::new();
+    let mut transaction_error: Option<String> = None;
+    let mut written: Vec<PathBuf> = Vec::new();
+
+    if failures.is_empty() && !writes.is_empty() {
+        let result = fs::commit_transaction(&writes, fault, |index, phase| {
+            let Some(entry) = hook_slots[index] else {
+                return Ok(());
+            };
+            let (when, command) = match phase {
+                fs::HookPhase::Before => ("pre", entry.pre_hook.as_deref()),
+                fs::HookPhase::After => ("post", entry.post_hook.as_deref()),
+            };
+            if let Some(command) = command {
+                if let Some(failure) =
+                    run_hook(&env, &ctx, &hook_env, &entry.name, when, command, cwd)
+                {
+                    hook_failures.push(failure.clone());
+                    return Err(failure);
+                }
+            }
+            Ok(())
+        });
+        match result {
+            Ok(paths) => {
+                for path in paths {
+                    if changed_entries.iter().any(|r| r.path == path && r.changed) {
+                        written.push(path);
+                    }
+                }
+            }
+            Err(e) => {
+                transaction_error = Some(e.clone());
+                if hook_failures.is_empty() {
+                    failures.push(format!("transaction: {e}"));
+                }
+                for (index, component) in extra_components.iter_mut().enumerate() {
+                    if extra_changed.get(index).copied().unwrap_or(false) {
+                        component.ok = false;
+                        component.detail = format!("{}: {e}", component.detail);
+                    }
+                }
+            }
+        }
+    } else if failures.is_empty() {
+        // Every output already has the desired bytes (or there are no output
+        // templates): no write, no hook.
+    }
+
+    let render_ok = failures.is_empty() && transaction_error.is_none();
+    let render_detail = if render_ok {
+        if jobs.is_empty() {
+            "no templates configured".into()
+        } else {
+            let changed = if transaction_error.is_some() {
+                0
+            } else {
+                changed_count
+            };
+            format!("{rendered} templates, {changed} written")
+        }
+    } else if !failures.is_empty() {
+        failures.join("; ")
+    } else {
+        format!("{rendered} templates, 0 written (rolled back)")
+    };
+    let mut components = extra_components;
     components.push(Component {
         name: "render".into(),
-        ok: failures.is_empty(),
-        detail: if failures.is_empty() {
-            if jobs.is_empty() {
-                "no templates configured".into()
-            } else {
-                format!("{rendered} templates, {changed} written")
-            }
-        } else {
-            failures.join("; ")
-        },
+        ok: render_ok,
+        detail: render_detail,
     });
     if !hook_failures.is_empty() {
-        // A hook is a user side effect, not part of producing the theme: a
-        // failing one is reported but must not turn the render red.
         components.push(Component {
             name: "hooks".into(),
-            ok: true,
+            ok: false,
             detail: hook_failures.join("; "),
         });
     }
+    let (changed, written) = if render_ok {
+        (changed_count, written)
+    } else {
+        (0, Vec::new())
+    };
     Applied {
         components,
         outputs,
@@ -590,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_template_only_disables_itself() {
+    fn a_missing_template_aborts_the_whole_publish() {
         let dir = temp_dir("missing");
         std::fs::create_dir_all(dir.join("t")).unwrap();
         std::fs::write(dir.join("t/real.css"), "ok {{ mode }}").unwrap();
@@ -601,9 +754,18 @@ mod tests {
         ];
         let applied = apply(&entries, &catalog, &palette());
         assert!(!applied.all_ok());
-        let render = &applied.components[0];
+        let render = applied
+            .components
+            .iter()
+            .find(|c| c.name == "render")
+            .expect("render component");
         assert!(render.detail.contains("ghost"), "{}", render.detail);
-        assert!(dir.join("out/real").is_file(), "the other template ran");
+        assert!(
+            !dir.join("out/real").exists(),
+            "a failed template must not publish other outputs"
+        );
+        assert_eq!(applied.changed, 0);
+        assert!(applied.written.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -646,29 +808,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A failing hook is reported but does not fail the render.
+    /// A failing post hook rolls back the whole publish and marks the pass failed.
     #[test]
-    fn a_failing_hook_is_reported_but_not_fatal() {
+    fn a_failing_post_hook_rolls_back_and_fails() {
         let dir = temp_dir("hookfail");
         std::fs::create_dir_all(dir.join("t")).unwrap();
         std::fs::write(dir.join("t/x.css"), "x {{ mode }}").unwrap();
+        let out = dir.join("out/x.css");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, b"old").unwrap();
         let spec = TemplateEntry {
             name: "x".into(),
             input: Some(dir.join("t/x.css")),
-            output: Some(dir.join("out/x.css")),
+            output: Some(out.clone()),
             post_hook: Some("false".into()),
             ..Default::default()
         };
         let catalog = Catalog::new(dir.join("t"), Vec::new());
         let applied = apply(&[spec], &catalog, &palette());
-        assert!(applied.all_ok(), "{:?}", applied.components);
+        assert!(!applied.all_ok(), "{:?}", applied.components);
         let hooks = applied
             .components
             .iter()
             .find(|c| c.name == "hooks")
             .expect("hooks component");
+        assert!(!hooks.ok);
         assert!(hooks.detail.contains("post_hook"), "{}", hooks.detail);
-        assert!(dir.join("out/x.css").is_file());
+        assert_eq!(std::fs::read(&out).unwrap(), b"old", "output rolled back");
+        assert_eq!(applied.changed, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_pre_hook_aborts_before_publishing_any_output() {
+        let dir = temp_dir("prehookfail");
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        std::fs::write(dir.join("t/a.css"), "a {{ mode }}").unwrap();
+        std::fs::write(dir.join("t/b.css"), "b {{ mode }}").unwrap();
+        let a = dir.join("out/a.css");
+        let b = dir.join("out/b.css");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::write(&a, b"old-a").unwrap();
+        std::fs::write(&b, b"old-b").unwrap();
+        let entries = vec![
+            TemplateEntry {
+                name: "a".into(),
+                input: Some(dir.join("t/a.css")),
+                output: Some(a.clone()),
+                ..Default::default()
+            },
+            TemplateEntry {
+                name: "b".into(),
+                input: Some(dir.join("t/b.css")),
+                output: Some(b.clone()),
+                pre_hook: Some("false".into()),
+                ..Default::default()
+            },
+        ];
+        let catalog = Catalog::new(dir.join("t"), Vec::new());
+        let applied = apply(&entries, &catalog, &palette());
+        assert!(!applied.all_ok(), "{:?}", applied.components);
+        assert_eq!(std::fs::read(&a).unwrap(), b"old-a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old-b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transaction_faults_roll_back_all_outputs() {
+        let dir = temp_dir("txfault");
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        std::fs::write(dir.join("t/a.css"), "a {{ mode }}").unwrap();
+        std::fs::write(dir.join("t/b.css"), "b {{ mode }}").unwrap();
+        let a = dir.join("out/a.css");
+        let b = dir.join("out/b.css");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        let entries = vec![
+            TemplateEntry {
+                name: "a".into(),
+                input: Some(dir.join("t/a.css")),
+                output: Some(a.clone()),
+                ..Default::default()
+            },
+            TemplateEntry {
+                name: "b".into(),
+                input: Some(dir.join("t/b.css")),
+                output: Some(b.clone()),
+                ..Default::default()
+            },
+        ];
+        let catalog = Catalog::new(dir.join("t"), Vec::new());
+        for fault in [
+            fs::TransactionFault::Publish(1),
+            fs::TransactionFault::Backup(1),
+            fs::TransactionFault::Stage(1),
+        ] {
+            std::fs::write(&a, b"old-a").unwrap();
+            std::fs::write(&b, b"old-b").unwrap();
+            let applied = apply_in_impl(&entries, &catalog, &palette(), None, &[], fault);
+            assert!(!applied.all_ok(), "{fault:?}: {:?}", applied.components);
+            assert_eq!(std::fs::read(&a).unwrap(), b"old-a", "{fault:?}");
+            assert_eq!(std::fs::read(&b).unwrap(), b"old-b", "{fault:?}");
+            assert_eq!(applied.changed, 0, "{fault:?}");
+            assert!(!dir.join("out/a.css.tmp").exists());
+            let leftovers: Vec<_> = std::fs::read_dir(dir.join("out"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(leftovers.is_empty(), "{fault:?}: {leftovers:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_outputs_share_the_transaction_and_roll_back() {
+        let dir = temp_dir("txextra");
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        std::fs::write(dir.join("t/a.css"), "a {{ mode }}").unwrap();
+        let out = dir.join("out/a.css");
+        let extra_path = dir.join("out/palette.json");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, b"old-a").unwrap();
+        std::fs::write(&extra_path, b"old-json").unwrap();
+        let spec = TemplateEntry {
+            name: "a".into(),
+            input: Some(dir.join("t/a.css")),
+            output: Some(out.clone()),
+            ..Default::default()
+        };
+        let catalog = Catalog::new(dir.join("t"), Vec::new());
+        let extra = vec![ExtraOutput {
+            path: extra_path.clone(),
+            bytes: b"new-json".to_vec(),
+            component: "palette-json".into(),
+        }];
+        let applied = apply_in_impl(
+            &[spec],
+            &catalog,
+            &palette(),
+            None,
+            &extra,
+            fs::TransactionFault::Publish(1),
+        );
+        assert!(!applied.all_ok(), "{:?}", applied.components);
+        assert_eq!(std::fs::read(&out).unwrap(), b"old-a");
+        assert_eq!(std::fs::read(&extra_path).unwrap(), b"old-json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -689,6 +973,10 @@ mod tests {
                 "heredoc",
                 "cat <<EOF > captured\n{{ image }}\nEOF".to_string(),
             ),
+            (
+                "subshell",
+                "printf '%s' \"$(printf '%s' {{ image }})\" > captured".to_string(),
+            ),
         ] {
             let out = dir.join(format!("out-{tag}.txt"));
             let _ = std::fs::remove_file(&out);
@@ -703,7 +991,7 @@ mod tests {
                 ..Default::default()
             };
             let applied = apply_in(
-                &[entry],
+                std::slice::from_ref(&entry),
                 &Catalog::new(dir.clone(), Vec::new()),
                 &p,
                 Some(&dir),
@@ -714,14 +1002,12 @@ mod tests {
                 "hook interpolation executed a command for {tag}"
             );
             let captured = std::fs::read_to_string(dir.join("captured")).unwrap_or_default();
-            if tag == "heredoc" {
-                assert!(
-                    captured.contains(&evil),
-                    "{tag} hook lost the path: {captured}"
-                );
+            let expected = if tag == "heredoc" {
+                format!("{evil}\n")
             } else {
-                assert_eq!(captured, evil, "{tag} hook received a rewritten path");
-            }
+                evil.clone()
+            };
+            assert_eq!(captured, expected, "{tag} hook received a rewritten path");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

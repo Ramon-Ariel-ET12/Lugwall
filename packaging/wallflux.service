@@ -18,8 +18,6 @@ PassEnvironment=WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR
 ExecStart=/usr/bin/wallflux __daemon --foreground
 Restart=on-failure
 RestartSec=2
-# A stale socket from a killed instance must not block startup.
-ExecStartPre=-/usr/bin/rm -f %t/wallflux/wallflux.sock
 
 [Install]
 WantedBy=graphical-session.target

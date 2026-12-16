@@ -728,9 +728,10 @@ fn user_template_precedence_and_fallback_are_live() {
     );
 }
 
-/// A broken template fails only its own output and is reported in status.
+/// A broken template aborts the whole transactional theme publish and is
+/// reported in status; no sibling output is left half-updated.
 #[test]
-fn a_broken_template_fails_only_itself() {
+fn a_broken_template_fails_the_theme_transaction() {
     let sb = Sandbox::start();
     let mut c = sb.client();
     std::fs::write(
@@ -750,9 +751,9 @@ fn a_broken_template_fails_only_itself() {
         json!(false),
         "a typo must fail the theme stage"
     );
-    // The other outputs still landed.
-    assert!(sb.root.join("out/panel.scss").is_file());
-    assert!(sb.root.join("out/color-schemes/wallflux.colors").is_file());
+    // The transaction aborted before publishing any sibling template.
+    assert!(!sb.root.join("out/panel.scss").exists());
+    assert!(!sb.root.join("out/color-schemes/wallflux.colors").exists());
 
     let status: Value = c.call(methods::STATUS, json!({})).unwrap();
     assert_eq!(status["engines"]["theme"], json!("failed"), "{status}");

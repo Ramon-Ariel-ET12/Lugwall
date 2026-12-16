@@ -247,7 +247,10 @@ fn cover_fit_with(
         // A Lanczos upscale works on f32 buffers (~24 MB at 1080p). The
         // allocator keeps those pages resident, which showed up as ~50 MB per
         // wallpaper in the daemon's RSS. Hand them back once the frame exists.
-        unsafe { libc::malloc_trim(0) };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0)
+        };
     }
     out
 }

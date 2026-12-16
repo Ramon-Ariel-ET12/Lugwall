@@ -33,6 +33,6 @@ pub use palette::{generate, GenerateRequest, Origin, Palette, RequestedMode, Sou
 pub use rgb::Rgb;
 pub use scheme::{build_base16, build_schemes, Base16, Mode, Scheme, Variant};
 pub use template::{
-    apply, apply_in, Applied, Catalog, Component, Seeded, TemplateEntry, TemplateError,
-    TemplateInfo,
+    apply, apply_in, Applied, Catalog, Component, ExtraOutput, Seeded, TemplateEntry,
+    TemplateError, TemplateInfo,
 };

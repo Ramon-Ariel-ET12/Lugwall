@@ -35,7 +35,6 @@ reciente al más antiguo.
   releases={[
     {
       version: '0.2.3',
-      date: '2026-12-11',
       unreleased: true,
       categories: [
         { label: 'Añadido', tone: 'added' },
@@ -115,7 +114,7 @@ motor de fondos → paleta de color → palette.json → tus plantillas
 
 ```bash
 paru -S wallflux-bin                 # o wallflux-git
-wallflux daemon run                  # vuelve cuando el socket está listo
+wallflux daemon run                  # vuelve cuando el demonio informa de que está listo
 wallflux set ~/walls/hero.jpg        # fondo + paleta + JSON + plantillas
 wallflux status
 ```

@@ -28,11 +28,12 @@ Both provide and conflict with `wallflux`. Either one installs:
 
 :::note
 Optional dependencies: `mpvpaper` (animated wallpapers), `ffmpeg` (a video's
-first frame for the palette), `hyprland` (workspace-aware repaints) and a Vulkan
-driver such as `vulkan-radeon`, `vulkan-intel` or `vulkan-nouveau` (hardware
-acceleration; the `vulkan-icd-loader` dependency is installed automatically). A
-missing tool only disables that step or falls back to CPU; it is reported, never
-fatal.
+first frame for the palette), `hyprland` (workspace-aware repaints), and the
+Vulkan loader plus a driver such as `vulkan-radeon`, `vulkan-intel` or
+`vulkan-nouveau` (hardware acceleration, listed under `optdepends`). A missing
+tool only disables that step or falls back to CPU and is reported; the exception
+is an explicit `graphics.backend = "gpu"` selection, which fails at startup if
+Vulkan is unavailable, and an animated assignment, which requires `mpvpaper`.
 :::
 
 :::caution
@@ -111,7 +112,8 @@ systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 
 or start the daemon from the compositor's own autostart
 (`exec-once = wallflux daemon run`), where those variables are already set.
-`wallflux daemon run` returns once the socket is bound; the unit uses
+`wallflux daemon run` returns once the daemon reports ready (after the startup
+palette and first paint, bounded at 10 s); the unit uses
 `/usr/bin/wallflux __daemon --foreground` so systemd can supervise the daemon
 process directly. Run one or the other, not both: the second instance exits with
 "another daemon owns …".

@@ -5,7 +5,7 @@
 //! socket is unreachable the watcher sleeps and retries; everything else keeps
 //! working without it (an explicit `wallpaper.set` still applies).
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -142,6 +142,8 @@ pub fn parse_switch(line: &str) -> Option<Switch> {
 /// Reconnect backoff bounds.
 const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(2);
+/// Bound on one Hyprland event-socket line (nothing legitimate is near this).
+const MAX_WATCH_LINE: u64 = 64 * 1024;
 
 /// Whether a closed connection earned a backoff reset.
 ///
@@ -170,10 +172,22 @@ pub fn watch(on_change: impl Fn(Switch) + Send + 'static) {
                         // No read timeout: a timeout closed the socket once a
                         // minute, and the reconnect gap silently dropped the
                         // switches that happened while it was closed.
-                        let reader = BufReader::new(stream);
+                        let mut reader = BufReader::new(stream);
                         let connected_at = std::time::Instant::now();
                         let mut lines = 0usize;
-                        for line in reader.lines().map_while(Result::ok) {
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            // A malicious/broken local socket must not grow one
+                            // line beyond this cap.
+                            match reader.by_ref().take(MAX_WATCH_LINE).read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                            if line.len() as u64 >= MAX_WATCH_LINE && !line.ends_with('\n') {
+                                break;
+                            }
                             lines += 1;
                             let Some(change) = parse_switch(&line) else {
                                 continue;
