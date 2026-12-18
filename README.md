@@ -28,9 +28,10 @@ The full documentation is published at
 - [Configuration reference](https://ramon-ariel-et12.github.io/Wallflux/reference/configuration/), [CLI](https://ramon-ariel-et12.github.io/Wallflux/reference/cli/), [IPC](https://ramon-ariel-et12.github.io/Wallflux/reference/ipc/)
 - [Changelog](https://ramon-ariel-et12.github.io/Wallflux/changelog/)
 
-The source of every page is under `docs/src/content/docs/` (English) and
-`docs/src/content/docs/es/` (Spanish). The site is built with Astro/Starlight and
-Bun; see [Build the documentation](#build-the-documentation).
+The release documentation site lives in `web/`; every page is under
+`web/src/content/docs/` (English) and `web/src/content/docs/es/` (Spanish).
+Source-code documentation for contributors is in `docs/`. The site is built with
+Astro/Starlight and Bun; see [Build the documentation](#build-the-documentation).
 
 ## Status
 
@@ -58,8 +59,9 @@ crates/
                        template engine + template catalog
   wallflux             application layer: workflow, daemon, IPC, state, CLI
 assets/templates/      the default template examples (installed system-wide)
-docs/                  Astro Starlight documentation site
-  src/content/docs/    the documentation pages (Markdown and MDX)
+web/                   Astro Starlight release documentation site (this site)
+  src/content/docs/    documentation pages (Markdown and MDX, EN and ES)
+docs/                  source-code documentation for contributors (Markdown)
 ```
 
 ## Install on Arch Linux
@@ -190,15 +192,15 @@ at runtime (a missing loader or GPU makes the GPU backend fall back to CPU in
 
 ### Build the documentation
 
-The site uses [Astro](https://astro.build) with
+The release site in `web/` uses [Astro](https://astro.build) with
 [Starlight](https://starlight.astro.build) and Bun. English content lives in
-`docs/src/content/docs/` and Spanish in `docs/src/content/docs/es/`; the sidebar
-and its translations are declared in `docs/astro.config.mjs`.
+`web/src/content/docs/` and Spanish in `web/src/content/docs/es/`; the sidebar
+and its translations are declared in `web/astro.config.mjs`.
 
 ```bash
 bun install
 bun run docs:dev       # local server with live reload
-bun run docs:build     # static site in docs/dist/
+bun run docs:build     # static site in web/dist/
 bun run docs:preview   # serve the built site
 ```
 

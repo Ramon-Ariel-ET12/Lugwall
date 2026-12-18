@@ -6,7 +6,7 @@
 //! - notifications: `{"jsonrpc":"2.0","method":"wallpaper.changed","params":{...}}`
 //!
 //! Method names, params and result shapes are part of Wallflux's public API and
-//! are documented in `docs/src/content/docs/reference/ipc.md`. The transport
+//! are documented in `web/src/content/docs/reference/ipc.md`. The transport
 //! here only frames them.
 
 use std::collections::BTreeMap;

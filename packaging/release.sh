@@ -77,15 +77,15 @@ install -m755 "$work/target/release/wallflux" "$stage/bin/"
 install -m644 "$work/packaging/wallflux.service" "$stage/lib/systemd/user/wallflux.service"
 install -m644 "$work/LICENSE-MIT" "$stage/share/licenses/wallflux/LICENSE-MIT"
 install -m644 "$work/README.md" "$work/packaging/config.toml.example" "$stage/share/doc/wallflux/"
-# Documentation sources, flattened into one directory per language. The
-# generated English changelog page is skipped in favour of CHANGELOG.md; the
-# Spanish changelog is a tracked page and is kept.
+# Release documentation sources (web/src/content/docs), flattened into one
+# directory per language. The generated English changelog page is skipped in
+# favour of CHANGELOG.md; the Spanish changelog is tracked and kept.
 install -d "$stage/share/doc/wallflux/docs/es"
-find "$work/docs/src/content/docs" -path '*/es' -prune -o -type f \
+find "$work/web/src/content/docs" -path '*/es' -prune -o -type f \
     \( -name '*.md' -o -name '*.mdx' \) \
-    ! -path "$work/docs/src/content/docs/changelog.md" \
+    ! -path "$work/web/src/content/docs/changelog.md" \
     -exec install -m644 {} "$stage/share/doc/wallflux/docs/" \;
-find "$work/docs/src/content/docs/es" -type f \( -name '*.md' -o -name '*.mdx' \) \
+find "$work/web/src/content/docs/es" -type f \( -name '*.md' -o -name '*.mdx' \) \
     -exec install -m644 {} "$stage/share/doc/wallflux/docs/es/" \;
 install -m644 "$work/CHANGELOG.md" "$stage/share/doc/wallflux/docs/CHANGELOG.md"
 install -m644 "$work/assets/templates/"* "$stage/share/wallflux/templates/"

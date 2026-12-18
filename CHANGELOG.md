@@ -196,6 +196,9 @@ Version 0.2.3 is in the tree but not tagged yet.
   `packaging/config.toml.example` documents `[graphics]`.
 - Packages, release assets, CI and the user unit install only `/usr/bin/wallflux`;
   the obsolete `/usr/bin/wallfluxd` executable is gone.
+- The release documentation site now lives in `web/` and is built/deployed by the
+  Docs workflow; `docs/` holds source-code documentation for contributors, and
+  packaging installs release documentation sources from `web/src/content/docs/`.
 
 ## [0.2.2] - 2026-12-10
 

@@ -1,22 +1,26 @@
 # Agent guide
 
-This repository contains the Wallflux Rust workspace and its documentation site.
-Read this file before changing either one.
+This repository contains the Wallflux Rust workspace, its source-code
+documentation in `docs/`, and its release documentation site in `web/`. Read
+this file before changing any of them.
 
 ## Repository map
 
 - `crates/wallflux-core` — configuration, XDG paths, media classification.
 - `crates/wallflux-wallpaper` — assignments, decoding, transitions, playback,
   workspace watcher, layer-shell backend.
+- `crates/wallflux-gpu` — optional Vulkan renderer (`ash`, loaded at runtime).
 - `crates/wallflux-colors` — extraction, palettes, palette JSON, cache, template
   engine and catalog.
 - `crates/wallflux` — application layer: workflow, daemon, IPC, state, CLI.
 - `assets/templates/` — default template examples installed system-wide.
-- `docs/` — Astro Starlight documentation site. English content is in
-  `docs/src/content/docs/`; Spanish content mirrors it under
-  `docs/src/content/docs/es/`.
+- `docs/` — source-code documentation for contributors (plain Markdown:
+  crate internals, architecture, invariants, testing, extension recipes).
+- `web/` — release documentation site (Astro Starlight). English content is in
+  `web/src/content/docs/`; Spanish content mirrors it under
+  `web/src/content/docs/es/`.
 - `CHANGELOG.md` — the single source of truth for the changelog. The docs
-  `/changelog/` page is generated from it by `docs/scripts/sync-changelog.ts`
+  `/changelog/` page is generated from it by `web/scripts/sync-changelog.ts`
   before every dev/build run.
 
 ## Commands
@@ -37,11 +41,13 @@ bun run docs:preview
 
 - Every new user-visible feature needs a documentation update in the same change.
 - Public API, CLI, configuration and IPC changes require the matching reference
-  page to be updated (`reference/cli.md`, `reference/configuration.md`,
-  `reference/ipc.md`).
+  page under `web/src/content/docs/reference/` to be updated (`cli.md`,
+  `configuration.md`, `ipc.md`) in both languages.
 - Configuration changes must document the key, its default and its environment
-  override in `reference/configuration.md` and, when relevant,
-  `packaging/config.toml.example`.
+  override in `web/src/content/docs/reference/configuration.md` and, when
+  relevant, `packaging/config.toml.example`.
+- Internal code changes that alter module boundaries, invariants, tests or
+  extension points must update the matching file in `docs/`.
 - A bug fix that changes user-visible behaviour gets a `### Fixed` entry in
   `CHANGELOG.md` and its Spanish counterpart.
 - Internal refactors do not need documentation changes unless they alter
@@ -58,33 +64,35 @@ bun run docs:preview
 
 ## Documentation maintenance
 
-- Content lives in `docs/src/content/docs/` (English) and
-  `docs/src/content/docs/es/` (Spanish). Markdown for text pages, MDX when a page
+- Release documentation content lives in `web/src/content/docs/` (English) and
+  `web/src/content/docs/es/` (Spanish). Markdown for text pages, MDX when a page
   imports a component or an image. Every page exists in both locales; do not
   leave one language on a fallback page.
-- Add new pages to the sidebar in `docs/astro.config.mjs` in both languages;
+- Add new pages to the sidebar in `web/astro.config.mjs` in both languages;
   group and link labels use `translations: { es: '…' }`. Do not leave a page out
   of navigation without a reason.
 - Use relative links between pages (for example `../../reference/cli/`). The site
   is deployed under a repository base path, and root-absolute links would lose
   that prefix.
-- Import images from `docs/src/assets/` in MDX so Astro can prefix and optimize
-  the URL. Put only static files that must keep their name in `docs/public/`.
-- The homepage activity feed in `docs/src/content/docs/index.mdx` and
-  `docs/src/content/docs/es/index.mdx` is a summary; update both with the same
+- Import images from `web/src/assets/` in MDX so Astro can prefix and optimize
+  the URL. Put only static files that must keep their name in `web/public/`.
+- The homepage activity feed in `web/src/content/docs/index.mdx` and
+  `web/src/content/docs/es/index.mdx` is a summary; update both with the same
   release facts when a notable change ships. The shared `ActivityFeed` component
   formats dates and labels from the active locale.
-- `docs/dist/` and `docs/.astro/` are generated. Never edit them.
-- `docs/src/content/docs/changelog.md` is generated from `CHANGELOG.md`. Do not
+- `web/dist/` and `web/.astro/` are generated. Never edit them.
+- `web/src/content/docs/changelog.md` is generated from `CHANGELOG.md`. Do not
   edit it; change the root file and rerun a docs command. The Spanish changelog
-  at `docs/src/content/docs/es/changelog.md` is a tracked translation and must be
+  at `web/src/content/docs/es/changelog.md` is a tracked translation and must be
   updated with the same entries.
-- `docs/src/components/ThemeProvider.astro` and `ThemeSelect.astro` override
+- `web/src/components/ThemeProvider.astro` and `ThemeSelect.astro` override
   Starlight internals to keep dark as the first-visit default. The language
   selector and UI strings come from Starlight's built-in translations; re-check
   both overrides after a Starlight upgrade.
-- `docs/src/components/ArchitectureDiagram.astro` is inline SVG styled with theme
+- `web/src/components/ArchitectureDiagram.astro` is inline SVG styled with theme
   variables; keep its labels in the locale dictionary when changing it.
+- `docs/` is plain Markdown for contributors: keep it focused on the source code
+  (crate internals, invariants, tests, extension recipes), not release guides.
 
 ## Changelog
 
@@ -101,8 +109,9 @@ bun run docs:preview
 ## Packaging and deployment
 
 - `packaging/release.sh` and `packaging/aur/wallflux-git/PKGBUILD` install the
-  documentation sources into `/usr/share/doc/wallflux/docs/`. If the content
-  directory moves, update both.
+  release documentation sources from `web/src/content/docs/` into
+  `/usr/share/doc/wallflux/docs/`. If the content directory moves, update both.
+- The documentation workflow builds `web/` and deploys `web/dist/`.
 - The documentation workflow is `.github/workflows/docs.yml`. It builds with
   Bun, validates pull requests and deploys `master` to GitHub Pages. The base
   path comes from `actions/configure-pages`; do not hardcode repository URLs in

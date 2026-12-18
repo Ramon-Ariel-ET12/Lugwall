@@ -5,10 +5,10 @@
 
 # Documentation site (Astro + Bun)
 /node_modules
-/docs/node_modules
-/docs/dist
-/docs/.astro
-/docs/src/content/docs/changelog.md
+/web/node_modules
+/web/dist
+/web/.astro
+/web/src/content/docs/changelog.md
 # makepkg artifacts (PKGBUILD and .SRCINFO are tracked)
 packaging/aur/*/*.pkg.tar.*
 packaging/aur/*/*.tar.*

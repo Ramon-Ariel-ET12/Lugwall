@@ -1,0 +1,148 @@
+---
+title: IPC
+description: Métodos y eventos JSON-RPC 2.0 servidos por el demonio en un socket Unix.
+---
+
+Solo los comandos que necesitan el demonio en ejecución se sirven por IPC. La
+generación de paletas, la exportación JSON, el renderizado de plantillas y la
+lectura de configuración son trabajo local de la CLI y no tienen método RPC.
+
+Ruta del socket: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, modo `0600`. Sin un
+`XDG_RUNTIME_DIR` absoluto cae a `$HOME/.cache/wallflux/wallflux.sock` y después
+a `/run/user/<uid>/wallflux/wallflux.sock` (nunca una ruta `/tmp` escribible por
+todos). Un archivo de socket obsoleto solo se reemplaza cuando pertenece al
+usuario actual y ningún demonio vivo responde a `ping`; las rutas que no son
+sockets y los enlaces simbólicos se rechazan. Las conexiones de otro UID se
+rechazan con `SO_PEERCRED`.
+
+:::note
+El acceso se controla con el modo `0600` del socket y una comprobación de par
+con el mismo UID. El transporte es UTF-8, **un objeto JSON por línea**, en ambas
+direcciones, con límite de 1 MiB por petición y 16 MiB por respuesta. El demonio
+limita las conexiones concurrentes (`64`), los suscriptores de eventos (`32`) y
+las colas de suscripción (`256` eventos); las escrituras tienen tiempo límite,
+así que un cliente que deja de leer no retiene un hilo indefinidamente, y los
+suscriptores desconectados se liberan sin esperar un anuncio.
+:::
+
+- Petición: `{"jsonrpc":"2.0","id":1,"method":"status","params":{}}`
+  (`params` puede omitirse; `id` se devuelve).
+- Respuesta: `{"jsonrpc":"2.0","id":1,"result":{…}}` o
+  `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"…",
+  "data":{"stage":"palette"}}}`.
+- Notificación (servidor→cliente): `{"jsonrpc":"2.0","method":"palette.changed",
+  "params":{…}}`. Los eventos de cadena llevan un `seq` monotónico;
+  `engine.status_changed` no.
+
+Códigos de error: `-32700` parseo, `-32601` método desconocido, `-32602` parámetros
+inválidos, `-32000` fallo del motor (`data.stage` es `wallpaper` o `theme`; un
+fallo de la etapa de color se informa con el evento `pipeline.failed` con
+`stage:"color"`).
+
+## Métodos
+
+| Método | Parámetros | Resultado |
+|---|---|---|
+| `wallpaper.set` | `{path, monitor?, workspace?="1", wallpaper_only?, only_if_missing?}` | `{applied:[{monitor,workspace}], skipped?:[{monitor,workspace,reason}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
+| `wallpaper.set_batch` | `{monitor, assignments:[{workspace,path}], wallpaper_only?, only_if_missing?}` | `{monitor, applied:[{monitor,workspace,path}], skipped:[{monitor,workspace,reason}], rendered:[{monitor,workspace}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
+| `wallpaper.get` | `{monitor?, workspace?}` | `{entries:[{monitor,workspace,path}]}` |
+| `wallpaper.list` | — | `{monitors:[{name,workspaces:{ws:path}}], known_monitors:[…]}` |
+| `wallpaper.transition` | `{name?, easing?}` | `{transition, easing}`; un nombre o curva desconocidos son `-32602` |
+| `wallpaper.preview` | `{monitor?, path}` | `{ok}` (no se persiste) |
+| `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restaura la asignación) |
+| `theme.get` | — | `{variant, override, variant_mode}` |
+| `theme.set` | `{variant: "dark"\|"light"\|"auto"}` | `{variant, applied, resolved, override}` |
+| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, graphics{…}, last_pipeline{…}}` |
+| `cache.info` | — | `{palette{entries,bytes}, posters{…}, palette_json{path,bytes}, state_bytes}` |
+| `cache.clear` | `{scope: "palette"\|"posters"\|"all"}` | `{removed}` |
+| `daemon.reload` | — | `{ok}` |
+| `daemon.quit` | — | `{ok}` (responde primero y después se apaga) |
+| `events.subscribe` | `{events?:[…]}` (vacío = todos) | `{subscribed:true}`, después notificaciones |
+| `ping` | — | `{pong:true}` |
+
+`status.graphics` informa el backend de renderizado seleccionado sin cambiar
+ningún campo existente:
+
+```json
+{
+  "requested": "auto",
+  "selected": "gpu",
+  "api": "vulkan",
+  "device": "AMD Radeon Graphics (RADV RENOIR)",
+  "device_type": "integrated_gpu",
+  "vendor_id": 4098,
+  "device_id": 5688,
+  "driver_version": "26.3.2",
+  "presentation": "dmabuf (explicit sync)",
+  "dmabuf": true,
+  "explicit_sync": true,
+  "capabilities": {
+    "scaling": true, "transitions": true, "blur": true,
+    "dmabuf_export": true, "explicit_sync": true
+  },
+  "fallback_reason": null
+}
+```
+
+`selected` es `cpu` o `gpu`; `presentation` identifica la ruta del fotograma
+(`dmabuf (explicit sync)`, `dmabuf (implicit sync)`, `wl_shm`,
+`wl_shm (gpu readback)`, `headless` o `headless (gpu readback)`).
+`fallback_reason` explica un respaldo de `auto` o un cambio en ejecución a CPU.
+Con selección CPU los campos existen con `api`/`device` a `null` y las
+capacidades en `false`. `daemon.reload` no cambia el renderizador; reinicia el
+demonio para aplicar un `graphics.backend` modificado.
+
+`wallpaper.set` con `wallpaper_only` pinta y asigna sin generar una paleta ni
+renderizar plantillas, y no publica `palette.changed` / `theme.changed`. Con
+`only_if_missing` no hace nada para un espacio que ya tiene asignación (y lo dice
+en `skipped`).
+
+`wallpaper.set_batch` asigna un conjunto completo de espacios para un solo
+monitor: `monitor` es obligatorio y debe ser un nombre de salida válido;
+`assignments` es un arreglo no vacío de hasta 64 espacios únicos con archivos
+existentes. Todo el lote se valida antes de cambiar nada; una ruta ausente o
+inválida, un nombre de monitor inválido, un espacio vacío o solo con espacios,
+de más de 64 caracteres o con caracteres de control, o un espacio duplicado
+rechaza la solicitud con `-32602` y deja las asignaciones intactas. Cuando no está
+degradado, un nombre de monitor bien formado que el compositor no informa falla
+con `-32000` (`data.stage` es `wallpaper`) tras la validación. En modo degradado
+no hay espacio activo que pintar; las entradas se persisten igualmente. Las
+entradas válidas se persisten para el monitor con una única escritura atómica del
+archivo de asignaciones. Solo se pinta el espacio que el compositor informa como activo en
+esa salida (como máximo una vez, con la transición configurada) y aparece en
+`rendered`; los espacios inactivos se guardan sin renderizar. Un lote con
+`wallpaper_only:false` ejecuta la cadena de paleta/plantillas como máximo una vez,
+para ese espacio activo. `only_if_missing` omite los espacios que ya tienen
+asignación y los informa en `skipped`. Los demás monitores nunca se modifican.
+Todas las entradas aplicadas/omitidas comparten una secuencia de eventos y un
+`wallpaper.changed` por espacio; `palette.changed`/`theme.changed` solo siguen
+cuando el espacio activo ejecutó la cadena de color.
+
+## Eventos
+
+| Evento | Parámetros |
+|---|---|
+| `wallpaper.changed` | `{monitor,workspace,path,seq}` |
+| `palette.changed` | `{mode,from_cache,seq}` |
+| `theme.changed` | `{variant,partial,seq}` |
+| `engine.status_changed` | `{engine,status}` |
+| `pipeline.failed` | `{stage,detail,seq}` |
+
+`wallpaper.changed` también lleva un motivo en `skipped` cuando una petición con
+`only_if_missing` dejó ese espacio sin cambios, incluidos los espacios omitidos de
+un lote.
+
+Una cadena completa emite `wallpaper.changed`, después `palette.changed` y
+después `theme.changed` (`partial:true` cuando falla una plantilla).
+`engine.status_changed` informa transiciones reales: `{daemon, ready}` después de
+la paleta y el pintado iniciales (con un límite de 10 s), `{daemon, reloaded}`
+después de una recarga correcta,
+`{daemon, stopping}` una vez antes de salir, y `{wallpaper, ready|degraded}`
+cuando cambia la disponibilidad del compositor.
+
+## Ejemplo
+
+```bash
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"status","params":{}}' \
+  | socat - "UNIX-CONNECT:$XDG_RUNTIME_DIR/wallflux/wallflux.sock"
+```

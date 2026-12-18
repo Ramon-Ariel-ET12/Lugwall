@@ -2,11 +2,11 @@
   "name": "wallflux",
   "private": true,
   "workspaces": [
-    "docs"
+    "web"
   ],
   "scripts": {
-    "docs:dev": "bun run --cwd docs dev",
-    "docs:build": "bun run --cwd docs build",
-    "docs:preview": "bun run --cwd docs preview"
+    "docs:dev": "bun run --cwd web dev",
+    "docs:build": "bun run --cwd web build",
+    "docs:preview": "bun run --cwd web preview"
   }
 }

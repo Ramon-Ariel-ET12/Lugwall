@@ -5,8 +5,8 @@
     "": {
       "name": "wallflux",
     },
-    "docs": {
-      "name": "@wallflux/docs",
+    "web": {
+      "name": "@wallflux/docs-web",
       "dependencies": {
         "@astrojs/starlight": "^0.43.3",
         "@fontsource-variable/inter": "^5.3.2",
@@ -266,7 +266,7 @@
 
     "@ungap/structured-clone": ["@ungap/structured-clone@1.4.0", "", {}, "sha512-1mEZtMKPM09vDmQt5y7YvmN2+DFTP7Tg0EWXdic8/C6VRnpb33e4ghisCIE3WZjsE2N8mf+QV1Zqh7ZFYLWInQ=="],
 
-    "@wallflux/docs": ["@wallflux/docs@workspace:docs"],
+    "@wallflux/docs-web": ["@wallflux/docs-web@workspace:web"],
 
     "am-i-vibing": ["am-i-vibing@0.5.0", "", { "dependencies": { "process-ancestry": "^0.1.0" }, "bin": { "am-i-vibing": "dist/cli.mjs" } }, "sha512-KLcsDhqf1XRrJmJr+9I/C0EX2K+sGrAGZFgkmd84c8TJO9zJBu+/kFInjazu1KfJWFhWDKdRWkpBzEs7s35DVA=="],
 
