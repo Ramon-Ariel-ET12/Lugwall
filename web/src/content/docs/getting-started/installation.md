@@ -1,9 +1,9 @@
 ---
 title: Installation
-description: Install Wallflux from the AUR or build the single executable from source.
+description: Install Lugwall from the AUR or build the single executable from source.
 ---
 
-Wallflux ships a single executable, `wallflux`, which provides the CLI and the
+Lugwall ships a single executable, `lugwall`, which provides the CLI and the
 background daemon process. Install one of the AUR packages or build it from
 source.
 
@@ -13,18 +13,18 @@ Two AUR packages build from this repository; pick one:
 
 | Package | What it installs |
 |---|---|
-| `wallflux-bin` | prebuilt executable from the release (no Rust needed) |
-| `wallflux-git` | builds the latest `master` with cargo |
+| `lugwall-bin` | prebuilt executable from the release (no Rust needed) |
+| `lugwall-git` | builds the latest `master` with cargo |
 
-Both provide and conflict with `wallflux`. Either one installs:
+Both provide and conflict with `lugwall`. Either one installs:
 
 | Path | Content |
 |---|---|
-| `/usr/bin/wallflux` | CLI and daemon (single executable) |
-| `/usr/lib/systemd/user/wallflux.service` | user unit (installed, **not** enabled) |
-| `/usr/share/wallflux/templates/` | the default template examples |
-| `/usr/share/doc/wallflux/config.toml.example` | commented reference, never copied over your config |
-| `/usr/share/doc/wallflux/`, `/usr/share/licenses/wallflux/` | docs and MIT license |
+| `/usr/bin/lugwall` | CLI and daemon (single executable) |
+| `/usr/lib/systemd/user/lugwall.service` | user unit (installed, **not** enabled) |
+| `/usr/share/lugwall/templates/` | the default template examples |
+| `/usr/share/doc/lugwall/config.toml.example` | commented reference, never copied over your config |
+| `/usr/share/doc/lugwall/`, `/usr/share/licenses/lugwall/` | docs and MIT license |
 
 :::note
 Optional dependencies: `mpvpaper` (animated wallpapers), `ffmpeg` (a video's
@@ -38,19 +38,19 @@ Vulkan is unavailable, and an animated assignment, which requires `mpvpaper`.
 
 :::caution
 The package owns `/usr/bin`. If you previously symlinked a development build into
-`~/.local/bin` (`ln -s ~/Projects/Wallflux/target/release/wallflux{,d} …`),
+`~/.local/bin` (`ln -s ~/Projects/Lugwall/target/release/lugwall{,d} …`),
 remove those links: `~/.local/bin` comes first in `PATH`, so they silently shadow
 the package and pin your session to whatever is in `target/release`.
 :::
 
-Removing the package leaves everything Wallflux wrote into your home directory in
+Removing the package leaves everything Lugwall wrote into your home directory in
 place (`palette.json`, the assignment files, the rendered templates and your
-template copies) — delete `~/.config/wallflux/` and `~/.cache/wallflux/`
+template copies) — delete `~/.config/lugwall/` and `~/.cache/lugwall/`
 yourself if you want them gone.
 
 ### Building the package locally
 
-`packaging/release.sh` produces the prebuilt tarball that `wallflux-bin` consumes
+`packaging/release.sh` produces the prebuilt tarball that `lugwall-bin` consumes
 and refreshes its checksum plus both `.SRCINFO` files; the tag must exist first
 (`--dev` builds from the working tree for CI). CI runs `makepkg` for both
 packages on every push.
@@ -65,8 +65,8 @@ acceleration; absent Vulkan falls back to CPU in `auto` mode).
 
 ```bash
 cargo build --workspace                     # single executable, degraded-capable
-cargo build -p wallflux --features live     # + live layer-shell and GPU backends
-cargo build -p wallflux --features gpu      # + GPU renderer only (headless)
+cargo build -p lugwall --features live     # + live layer-shell and GPU backends
+cargo build -p lugwall --features gpu      # + GPU renderer only (headless)
 cargo test --workspace --all-features       # also compiles the live/GPU backends
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
@@ -75,13 +75,13 @@ cargo fmt --all --check
 Run the development build from the checkout rather than putting it on `PATH`:
 
 ```bash
-./target/release/wallflux daemon run
-./target/release/wallflux set ~/walls/hero.jpg
+./target/release/lugwall daemon run
+./target/release/lugwall set ~/walls/hero.jpg
 ```
 
-`wallflux daemon run` starts the daemon from the same executable, so the CLI and
+`lugwall daemon run` starts the daemon from the same executable, so the CLI and
 the daemon always come from the same build. For an unpackaged install of the template
-data, `WALLFLUX_SYSTEM_TEMPLATES_DIR` points the catalog at any directory;
+data, `LUGWALL_SYSTEM_TEMPLATES_DIR` points the catalog at any directory;
 `/usr/local/share` is already in the default `$XDG_DATA_DIRS`.
 
 ## First run
@@ -91,17 +91,17 @@ wallpaper and renders a first template.
 
 A fresh configuration has no `[templates.<name>]` entries;
 `packaging/config.toml.example` is a commented reference with one example block
-per desktop technology. Wallflux does not add entries on its own — a file is
+per desktop technology. Lugwall does not add entries on its own — a file is
 written only if you declare it.
 
 ## Run the daemon as a user service
 
 ```bash
-systemctl --user enable --now wallflux.service
-systemctl --user status wallflux.service
-journalctl --user -u wallflux.service -f
-systemctl --user stop wallflux.service
-systemctl --user disable wallflux.service
+systemctl --user enable --now lugwall.service
+systemctl --user status lugwall.service
+journalctl --user -u lugwall.service -f
+systemctl --user stop lugwall.service
+systemctl --user disable lugwall.service
 ```
 
 The unit is `PartOf=graphical-session.target` and started by it. A compositor
@@ -113,10 +113,10 @@ systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 ```
 
 or start the daemon from the compositor's own autostart
-(`exec-once = wallflux daemon run`), where those variables are already set.
-`wallflux daemon run` returns once the daemon reports ready (after the startup
+(`exec-once = lugwall daemon run`), where those variables are already set.
+`lugwall daemon run` returns once the daemon reports ready (after the startup
 palette and first paint, bounded at 10 s); the unit uses
-`/usr/bin/wallflux __daemon --foreground` so systemd can supervise the daemon
+`/usr/bin/lugwall __daemon --foreground` so systemd can supervise the daemon
 process directly. Run one or the other, not both: the second instance exits with
 "another daemon owns …".
 

@@ -1,9 +1,9 @@
-# Wallflux — wallpaper, palette and template engine
+# Lugwall — wallpaper, palette and template engine
 
-[![CI](https://github.com/Ramon-Ariel-ET12/Wallflux/actions/workflows/ci.yml/badge.svg)](https://github.com/Ramon-Ariel-ET12/Wallflux)
-[![Docs](https://github.com/Ramon-Ariel-ET12/Wallflux/actions/workflows/docs.yml/badge.svg)](https://github.com/Ramon-Ariel-ET12/Wallflux/actions/workflows/docs.yml)
+[![CI](https://github.com/Ramon-Ariel-ET12/Lugwall/actions/workflows/ci.yml/badge.svg)](https://github.com/Ramon-Ariel-ET12/Lugwall)
+[![Docs](https://github.com/Ramon-Ariel-ET12/Lugwall/actions/workflows/docs.yml/badge.svg)](https://github.com/Ramon-Ariel-ET12/Lugwall/actions/workflows/docs.yml)
 
-Wallflux paints wallpapers, derives a color palette from them, exports it as
+Lugwall paints wallpapers, derives a color palette from them, exports it as
 JSON, and renders your text templates with it. It is two engines and a thin
 application layer:
 
@@ -18,15 +18,15 @@ you can edit, delete or restore.
 ## Documentation
 
 The full documentation is published at
-<https://ramon-ariel-et12.github.io/Wallflux/> in English and
-[Spanish](https://ramon-ariel-et12.github.io/Wallflux/es/):
+<https://ramon-ariel-et12.github.io/Lugwall/> in English and
+[Spanish](https://ramon-ariel-et12.github.io/Lugwall/es/):
 
-- [Installation](https://ramon-ariel-et12.github.io/Wallflux/getting-started/installation/)
-- [Quick start](https://ramon-ariel-et12.github.io/Wallflux/getting-started/quick-start/)
-- [Wallpapers](https://ramon-ariel-et12.github.io/Wallflux/guides/wallpapers/), [Palette](https://ramon-ariel-et12.github.io/Wallflux/guides/palette/), [Templates](https://ramon-ariel-et12.github.io/Wallflux/guides/templates/)
-- [Architecture](https://ramon-ariel-et12.github.io/Wallflux/architecture/overview/), [Design decisions](https://ramon-ariel-et12.github.io/Wallflux/architecture/decisions/)
-- [Configuration reference](https://ramon-ariel-et12.github.io/Wallflux/reference/configuration/), [CLI](https://ramon-ariel-et12.github.io/Wallflux/reference/cli/), [IPC](https://ramon-ariel-et12.github.io/Wallflux/reference/ipc/)
-- [Changelog](https://ramon-ariel-et12.github.io/Wallflux/changelog/)
+- [Installation](https://ramon-ariel-et12.github.io/Lugwall/getting-started/installation/)
+- [Quick start](https://ramon-ariel-et12.github.io/Lugwall/getting-started/quick-start/)
+- [Wallpapers](https://ramon-ariel-et12.github.io/Lugwall/guides/wallpapers/), [Palette](https://ramon-ariel-et12.github.io/Lugwall/guides/palette/), [Templates](https://ramon-ariel-et12.github.io/Lugwall/guides/templates/)
+- [Architecture](https://ramon-ariel-et12.github.io/Lugwall/architecture/overview/), [Design decisions](https://ramon-ariel-et12.github.io/Lugwall/architecture/decisions/)
+- [Configuration reference](https://ramon-ariel-et12.github.io/Lugwall/reference/configuration/), [CLI](https://ramon-ariel-et12.github.io/Lugwall/reference/cli/), [IPC](https://ramon-ariel-et12.github.io/Lugwall/reference/ipc/)
+- [Changelog](https://ramon-ariel-et12.github.io/Lugwall/changelog/)
 
 The release documentation site lives in `web/`; every page is under
 `web/src/content/docs/` (English) and `web/src/content/docs/es/` (Spanish).
@@ -41,7 +41,7 @@ export, content-addressed caching, the template engine with hooks, the template
 catalog (system defaults, user copies, seeding, restore, fallback), the daemon
 with its IPC and events, and the CLI.
 
-Known boundaries are documented in [Limitations](https://ramon-ariel-et12.github.io/Wallflux/reference/limitations/):
+Known boundaries are documented in [Limitations](https://ramon-ariel-et12.github.io/Lugwall/reference/limitations/):
 live pixels need Hyprland with the `live` feature, animated wallpapers need
 `mpvpaper`, and a video's first frame needs `ffmpeg`.
 
@@ -49,15 +49,15 @@ live pixels need Hyprland with the `live` feature, animated wallpapers need
 
 ```text
 crates/
-  wallflux-core        configuration, XDG paths, media classification
-  wallflux-wallpaper   assignments, decode/cover-fit, transitions, player,
+  lugwall-core        configuration, XDG paths, media classification
+  lugwall-wallpaper   assignments, decode/cover-fit, transitions, player,
                        workspace watcher, renderer abstraction, layer-shell
                        backend (wl_shm + DMA-BUF)
-  wallflux-gpu         optional Vulkan renderer (ash): GPU textures, scaling,
+  lugwall-gpu         optional Vulkan renderer (ash): GPU textures, scaling,
                        transitions, blur, readback, DMA-BUF export
-  wallflux-colors      extraction, palettes, JSON export, cache,
+  lugwall-colors      extraction, palettes, JSON export, cache,
                        template engine + template catalog
-  wallflux             application layer: workflow, daemon, IPC, state, CLI
+  lugwall             application layer: workflow, daemon, IPC, state, CLI
 assets/templates/      the default template examples (installed system-wide)
 web/                   Astro Starlight release documentation site (this site)
   src/content/docs/    documentation pages (Markdown and MDX, EN and ES)
@@ -69,13 +69,13 @@ docs/                  source-code documentation for contributors (Markdown)
 Two AUR packages build from this repository:
 
 ```bash
-paru -S wallflux-bin     # prebuilt executable from the release
-paru -S wallflux-git     # builds the latest master with cargo
+paru -S lugwall-bin     # prebuilt executable from the release
+paru -S lugwall-git     # builds the latest master with cargo
 ```
 
-The package builds the single `wallflux` executable with the live layer-shell
+The package builds the single `lugwall` executable with the live layer-shell
 and GPU backends and installs the default templates to
-`/usr/share/wallflux/templates/`. Optional
+`/usr/share/lugwall/templates/`. Optional
 dependencies (`mpvpaper`, `ffmpeg`, `hyprland`, and a Vulkan driver such as
 `vulkan-radeon`/`vulkan-intel`/`vulkan-nouveau`) enable animated wallpapers,
 video palettes, workspace-following and hardware acceleration; a missing one is
@@ -83,32 +83,32 @@ reported and falls back to CPU; an explicit `graphics.backend = "gpu"` selection
 fails at startup if Vulkan is unavailable, and animated assignments require
 `mpvpaper`.
 
-See [Installation](https://ramon-ariel-et12.github.io/Wallflux/getting-started/installation/) for building from source and the
+See [Installation](https://ramon-ariel-et12.github.io/Lugwall/getting-started/installation/) for building from source and the
 systemd user unit.
 
 ## Quick start
 
 ```bash
-wallflux template init                       # copy the default templates
-$EDITOR ~/.config/wallflux/config.toml       # declare the files you want
-wallflux daemon run                          # start the daemon
-wallflux set ~/walls/hero.jpg                # paint + palette + JSON + templates
-wallflux status
+lugwall template init                       # copy the default templates
+$EDITOR ~/.config/lugwall/config.toml       # declare the files you want
+lugwall daemon run                          # start the daemon
+lugwall set ~/walls/hero.jpg                # paint + palette + JSON + templates
+lugwall status
 ```
 
-`wallflux palette generate` works without the daemon:
+`lugwall palette generate` works without the daemon:
 
 ```bash
-wallflux palette generate ~/walls/hero.jpg   # ~/.cache/wallflux/palette.json + templates
-wallflux palette show
-wallflux palette render 'bg={{ colors.background.hex }}'
-wallflux template render                     # re-render from palette.json, no image read
+lugwall palette generate ~/walls/hero.jpg   # ~/.cache/lugwall/palette.json + templates
+lugwall palette show
+lugwall palette render 'bg={{ colors.background.hex }}'
+lugwall template render                     # re-render from palette.json, no image read
 ```
 
 ## Configuration
 
-`$XDG_CONFIG_HOME/wallflux/config.toml` (default `~/.config/wallflux/config.toml`;
-`$WALLFLUX_CONFIG` overrides the path). Every key is optional:
+`$XDG_CONFIG_HOME/lugwall/config.toml` (default `~/.config/lugwall/config.toml`;
+`$LUGWALL_CONFIG` overrides the path). Every key is optional:
 
 ```toml
 [wallpaper]
@@ -133,7 +133,7 @@ output_path = "~/.config/hypr/generated/color.lua"
 post_hook = "hyprctl reload"
 ```
 
-Full reference: [Configuration](https://ramon-ariel-et12.github.io/Wallflux/reference/configuration/). Examples for GTK,
+Full reference: [Configuration](https://ramon-ariel-et12.github.io/Lugwall/reference/configuration/). Examples for GTK,
 Qt, KDE, Hyprland, Waybar, kitty, foot, alacritty, zellij, tmux, a shell palette
 and a JSON palette ship in `assets/templates/`. `assets/templates/hypr_lua.lua` is
 the Lua palette-table example for Hyprland 0.5x.
@@ -157,29 +157,29 @@ An undefined variable is an error, so a typo cannot produce a broken theme file.
 Lookup order for a template with no `input_path`:
 
 ```text
-~/.config/wallflux/templates/<name>       your copy
-/usr/share/wallflux/templates/<name>      the installed default
+~/.config/lugwall/templates/<name>       your copy
+/usr/share/lugwall/templates/<name>      the installed default
                                           ↓ else a clear error
 ```
 
 Your copies are never overwritten; deleting one falls back to the default;
-`wallflux template init` seeds the defaults and `wallflux template restore <file>`
-puts one back. See [Templates](https://ramon-ariel-et12.github.io/Wallflux/guides/templates/).
+`lugwall template init` seeds the defaults and `lugwall template restore <file>`
+puts one back. See [Templates](https://ramon-ariel-et12.github.io/Lugwall/guides/templates/).
 
 ## Palette JSON
 
-Every chain writes `~/.cache/wallflux/palette.json` — the same document templates
+Every chain writes `~/.cache/lugwall/palette.json` — the same document templates
 render against, containing `mode`, `is_dark_mode`, `scheme`, `image`, every
 `colors.<role>` in all representations (both assignments) and `base16`. Read it,
-copy it, edit it; `wallflux palette render` and `wallflux template render` can use
+copy it, edit it; `lugwall palette render` and `lugwall template render` can use
 any of it without touching the wallpaper again.
 
 ## Build and test
 
 ```bash
-cargo build --workspace                     # single wallflux executable (degraded-capable)
-cargo build -p wallflux --features live     # + live layer-shell and GPU backends
-cargo build -p wallflux --features gpu      # headless GPU rendering build
+cargo build --workspace                     # single lugwall executable (degraded-capable)
+cargo build -p lugwall --features live     # + live layer-shell and GPU backends
+cargo build -p lugwall --features gpu      # headless GPU rendering build
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
@@ -209,19 +209,19 @@ A pull request that touches the documentation runs the same build; pushes to
 
 ## Daemon
 
-`wallflux` is the only executable. It contains the CLI and a hidden `__daemon`
-mode that runs the daemon as a separate process. `wallflux daemon run` (alias
+`lugwall` is the only executable. It contains the CLI and a hidden `__daemon`
+mode that runs the daemon as a separate process. `lugwall daemon run` (alias
 `start`) starts it detached and returns once the daemon reports ready (after the
 startup palette and first paint, bounded at 10 s); `--foreground`
-stays attached for systemd. `wallflux` is the whole interface — `daemon
+stays attached for systemd. `lugwall` is the whole interface — `daemon
 run|restart|status|stop`, `status`, `reload` — and the daemon process is the same
 executable running in its internal mode. The daemon owns the layer-shell
 surfaces, drives animated wallpapers and follows workspace switches, so the
 visible workspace's colors are the ones published. Everything else (palette
 generation, JSON, templates, configuration reads) runs in your process.
 
-IPC: JSON-RPC 2.0 over `$XDG_RUNTIME_DIR/wallflux/wallflux.sock` — see
-[IPC](https://ramon-ariel-et12.github.io/Wallflux/reference/ipc/).
+IPC: JSON-RPC 2.0 over `$XDG_RUNTIME_DIR/lugwall/lugwall.sock` — see
+[IPC](https://ramon-ariel-et12.github.io/Lugwall/reference/ipc/).
 
 ## Inspiration and acknowledgments
 

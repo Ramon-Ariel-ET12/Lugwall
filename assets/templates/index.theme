@@ -1,11 +1,11 @@
 [Icon Theme]
-Name=Wallflux Icons
+Name=Lugwall Icons
 Comment=Generated accent metadata from {{ image }} ({{ mode }})
 Inherits=Adwaita
 
 # Only metadata is generated: icons themselves are a fixed design. Point your
 # desktop at this directory to keep icon *accents* in sync with the palette.
-[X-Wallflux]
+[X-Lugwall]
 Primary={{ colors.primary.hex }}
 Secondary={{ colors.secondary.hex }}
 Tertiary={{ colors.tertiary.hex }}

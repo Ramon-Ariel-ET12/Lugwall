@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/wallflux-core",
-  "crates/wallflux-colors",
-  "crates/wallflux-wallpaper",
-  "crates/wallflux-gpu",
-  "crates/wallflux",
+  "crates/lugwall-core",
+  "crates/lugwall-colors",
+  "crates/lugwall-wallpaper",
+  "crates/lugwall-gpu",
+  "crates/lugwall",
 ]
 default-members = [
-  "crates/wallflux",
+  "crates/lugwall",
 ]
 
 # Release binaries: one codegen unit and thin LTO (the wallpaper hot loop is

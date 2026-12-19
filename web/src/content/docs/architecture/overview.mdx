@@ -1,11 +1,11 @@
 ---
 title: System overview
-description: The five crates behind Wallflux, the two engines, the graphics backend and the daemon lifecycle.
+description: The five crates behind Lugwall, the two engines, the graphics backend and the daemon lifecycle.
 ---
 
 import ArchitectureDiagram from '../../../components/ArchitectureDiagram.astro';
 
-Wallflux is five crates: a small shared foundation, two domain engines, a
+Lugwall is five crates: a small shared foundation, two domain engines, a
 graphics backend crate used by the wallpaper engine, and a thin application
 layer. The engines do not depend on each other.
 
@@ -14,11 +14,11 @@ layer. The engines do not depend on each other.
 
 | Crate | Responsibility |
 |---|---|
-| `wallflux-core` | The `config.toml` structures, XDG locations (config, cache, the user template directory, the system template directories, the palette JSON), the palette cache/state paths, and `MediaKind` (image / GIF / video). No engine logic. |
-| `wallflux-wallpaper` | Per-monitor and per-workspace assignments, still-image decoding and cover-fit, transition blending, backend-neutral frame rendering (`render::FrameRenderer`: CPU reference and optional GPU adapter), animated playback through an external player, the Hyprland workspace watcher, and presentation behind `SurfaceBackend` (live layer-shell with `wl_shm` and DMA-BUF paths, or `NullBackend` when there is no compositor). |
-| `wallflux-gpu` | Optional Vulkan backend (`ash`, dynamically loaded) used when the `gpu` feature is enabled: device/format probing, GPU textures, cover-fit scaling shaders, transition and blur shaders, texture readback and DMA-BUF export with DRM format modifiers. All Vulkan `unsafe` is isolated here behind RAII types; it has no Wayland dependency. |
-| `wallflux-colors` | Color extraction from an image/GIF/video first frame, palette generation (dark + light assignments, 16-slot base16 companion), the JSON palette document, the content-addressed palette cache, and the template engine: compile, render, write, hooks, plus the user/system template catalog (`seed`, `restore`, fallback). |
-| `wallflux` | The application layer. It owns the workflow (wallpaper → palette → JSON → templates), the JSON-RPC daemon, the durable state file and the CLI. It is the only crate that links both engines. |
+| `lugwall-core` | The `config.toml` structures, XDG locations (config, cache, the user template directory, the system template directories, the palette JSON), the palette cache/state paths, and `MediaKind` (image / GIF / video). No engine logic. |
+| `lugwall-wallpaper` | Per-monitor and per-workspace assignments, still-image decoding and cover-fit, transition blending, backend-neutral frame rendering (`render::FrameRenderer`: CPU reference and optional GPU adapter), animated playback through an external player, the Hyprland workspace watcher, and presentation behind `SurfaceBackend` (live layer-shell with `wl_shm` and DMA-BUF paths, or `NullBackend` when there is no compositor). |
+| `lugwall-gpu` | Optional Vulkan backend (`ash`, dynamically loaded) used when the `gpu` feature is enabled: device/format probing, GPU textures, cover-fit scaling shaders, transition and blur shaders, texture readback and DMA-BUF export with DRM format modifiers. All Vulkan `unsafe` is isolated here behind RAII types; it has no Wayland dependency. |
+| `lugwall-colors` | Color extraction from an image/GIF/video first frame, palette generation (dark + light assignments, 16-slot base16 companion), the JSON palette document, the content-addressed palette cache, and the template engine: compile, render, write, hooks, plus the user/system template catalog (`seed`, `restore`, fallback). |
+| `lugwall` | The application layer. It owns the workflow (wallpaper → palette → JSON → templates), the JSON-RPC daemon, the durable state file and the CLI. It is the only crate that links both engines. |
 
 ## The two engines
 
@@ -33,7 +33,7 @@ event-driven repaints of a target already showing are skipped.
 
 Rendering and presentation are separate behind `render::FrameRenderer`. The CPU
 implementation is the reference; the GPU implementation (`gpu_render::GpuRenderer`
-plus `wallflux-gpu`) uploads decoded frames once, performs cover-fit scaling and
+plus `lugwall-gpu`) uploads decoded frames once, performs cover-fit scaling and
 transition frames in Vulkan, and hands the resulting texture to the live
 backend. The live backend presents it either directly through a triple-buffered
 DMA-BUF (`zwp_linux_dmabuf_v1`, explicit `linux-drm-syncobj-v1` when available,
@@ -54,7 +54,7 @@ against the palette context, writes the destination only when the bytes changed,
 and runs the entry's hooks when they did.
 
 A `Palette` is a plain value. It is serialized to
-`~/.cache/wallflux/palette.json` — the same document templates render against —
+`~/.cache/lugwall/palette.json` — the same document templates render against —
 and can be read back with `Palette::from_json`, so templates can be regenerated
 without reading the image again.
 
@@ -69,8 +69,8 @@ daemon:           publish events, persist the outcome
 ```
 
 Palette generation, JSON export, template rendering and configuration reads do
-not need the daemon: `wallflux palette generate`, `wallflux palette render`,
-`wallflux template render|list|init|restore` and `wallflux config get` run in the
+not need the daemon: `lugwall palette generate`, `lugwall palette render`,
+`lugwall template render|list|init|restore` and `lugwall config get` run in the
 caller's process. The daemon exists for what a one-shot process cannot do:
 own the layer-shell surfaces, drive animated wallpapers, and follow workspace
 switches so the visible workspace's colors are the ones published.
@@ -83,15 +83,15 @@ blocks the IPC accept loop.
 
 ## Daemon lifecycle
 
-`wallflux daemon run` (alias `start`) starts it in the background: the CLI
-spawns the same `wallflux` executable in its hidden `__daemon --foreground` mode
+`lugwall daemon run` (alias `start`) starts it in the background: the CLI
+spawns the same `lugwall` executable in its hidden `__daemon --foreground` mode
 with a one-line readiness pipe, then exits with the child's real startup
 outcome. Invalid configuration, an unreadable state file and a socket owned by
-another daemon all reach the caller's exit code and stderr, so `wallflux daemon
-run && wallflux status` cannot race. Readiness is published after the startup
+another daemon all reach the caller's exit code and stderr, so `lugwall daemon
+run && lugwall status` cannot race. Readiness is published after the startup
 palette and paint (bounded at 10 s), so a client that starts when the command
 returns cannot paint a fallback before the daemon's first paint. `--foreground`
-stays attached for systemd, which invokes `/usr/bin/wallflux __daemon
+stays attached for systemd, which invokes `/usr/bin/lugwall __daemon
 --foreground` directly. The daemon has no public commands of its own; the CLI is
 the interface, and no second executable is installed.
 

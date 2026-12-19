@@ -1,11 +1,11 @@
 ---
 title: Visión general del sistema
-description: Los cinco crates de Wallflux, los dos motores, el backend gráfico y el ciclo de vida del demonio.
+description: Los cinco crates de Lugwall, los dos motores, el backend gráfico y el ciclo de vida del demonio.
 ---
 
 import ArchitectureDiagram from '../../../../components/ArchitectureDiagram.astro';
 
-Wallflux son cinco crates: una pequeña base compartida, dos motores de dominio,
+Lugwall son cinco crates: una pequeña base compartida, dos motores de dominio,
 un crate de backend gráfico usado por el motor de fondos y una capa de aplicación
 fina. Los motores no dependen entre sí.
 
@@ -13,11 +13,11 @@ fina. Los motores no dependen entre sí.
 
 | Crate | Responsabilidad |
 |---|---|
-| `wallflux-core` | Las estructuras de `config.toml`, las ubicaciones XDG (configuración, caché, el directorio de plantillas del usuario, los directorios de plantillas del sistema, el JSON de paleta), las rutas de la caché/estado de paleta y `MediaKind` (imagen / GIF / vídeo). Sin lógica de motores. |
-| `wallflux-wallpaper` | Asignaciones por monitor y por espacio de trabajo, decodificación y ajuste de imágenes estáticas, mezcla de transiciones, renderizado de fotogramas neutral respecto al backend (`render::FrameRenderer`: referencia CPU y adaptador GPU opcional), reproducción animada mediante un reproductor externo, el observador de espacios de trabajo de Hyprland y la presentación detrás de `SurfaceBackend` (layer-shell en vivo con rutas `wl_shm` y DMA-BUF, o `NullBackend` cuando no hay compositor). |
-| `wallflux-gpu` | Backend Vulkan opcional (`ash`, cargado dinámicamente) usado cuando la característica `gpu` está activada: sondeo de dispositivo/formatos, texturas GPU, shaders de ajuste cover-fit, shaders de transición y desenfoque, lectura de vuelta de texturas y exportación DMA-BUF con modificadores de formato DRM. Todo el `unsafe` de Vulkan está aislado aquí detrás de tipos RAII; no depende de Wayland. |
-| `wallflux-colors` | Extracción de color del primer fotograma de una imagen/GIF/vídeo, generación de paletas (asignaciones oscura + clara, compañero base16 de 16 ranuras), el documento JSON de paleta, la caché de paletas direccionada por contenido y el motor de plantillas: compilar, renderizar, escribir, hooks, además del catálogo de plantillas de usuario/sistema (`seed`, `restore`, fallback). |
-| `wallflux` | La capa de aplicación. Es dueña del flujo (fondo → paleta → JSON → plantillas), del demonio JSON-RPC, del archivo de estado duradero y de la CLI. Es el único crate que enlaza ambos motores. |
+| `lugwall-core` | Las estructuras de `config.toml`, las ubicaciones XDG (configuración, caché, el directorio de plantillas del usuario, los directorios de plantillas del sistema, el JSON de paleta), las rutas de la caché/estado de paleta y `MediaKind` (imagen / GIF / vídeo). Sin lógica de motores. |
+| `lugwall-wallpaper` | Asignaciones por monitor y por espacio de trabajo, decodificación y ajuste de imágenes estáticas, mezcla de transiciones, renderizado de fotogramas neutral respecto al backend (`render::FrameRenderer`: referencia CPU y adaptador GPU opcional), reproducción animada mediante un reproductor externo, el observador de espacios de trabajo de Hyprland y la presentación detrás de `SurfaceBackend` (layer-shell en vivo con rutas `wl_shm` y DMA-BUF, o `NullBackend` cuando no hay compositor). |
+| `lugwall-gpu` | Backend Vulkan opcional (`ash`, cargado dinámicamente) usado cuando la característica `gpu` está activada: sondeo de dispositivo/formatos, texturas GPU, shaders de ajuste cover-fit, shaders de transición y desenfoque, lectura de vuelta de texturas y exportación DMA-BUF con modificadores de formato DRM. Todo el `unsafe` de Vulkan está aislado aquí detrás de tipos RAII; no depende de Wayland. |
+| `lugwall-colors` | Extracción de color del primer fotograma de una imagen/GIF/vídeo, generación de paletas (asignaciones oscura + clara, compañero base16 de 16 ranuras), el documento JSON de paleta, la caché de paletas direccionada por contenido y el motor de plantillas: compilar, renderizar, escribir, hooks, además del catálogo de plantillas de usuario/sistema (`seed`, `restore`, fallback). |
+| `lugwall` | La capa de aplicación. Es dueña del flujo (fondo → paleta → JSON → plantillas), del demonio JSON-RPC, del archivo de estado duradero y de la CLI. Es el único crate que enlaza ambos motores. |
 
 ## Los dos motores
 
@@ -33,7 +33,7 @@ omiten.
 
 El renderizado y la presentación están separados detrás de
 `render::FrameRenderer`. La implementación CPU es la referencia; la
-implementación GPU (`gpu_render::GpuRenderer` más `wallflux-gpu`) sube los
+implementación GPU (`gpu_render::GpuRenderer` más `lugwall-gpu`) sube los
 fotogramas decodificados una vez, hace el ajuste cover-fit y los fotogramas de
 transición en Vulkan y entrega la textura resultante al backend en vivo. El
 backend en vivo la presenta directamente mediante un DMA-BUF con triple búfer
@@ -56,7 +56,7 @@ la renderiza contra el contexto de la paleta, escribe el destino solo cuando
 cambian los bytes y ejecuta los hooks de la entrada cuando eso ocurre.
 
 Una `Palette` es un valor normal. Se serializa a
-`~/.cache/wallflux/palette.json` —el mismo documento contra el que renderizan las
+`~/.cache/lugwall/palette.json` —el mismo documento contra el que renderizan las
 plantillas— y se puede leer de vuelta con `Palette::from_json`, así que las
 plantillas se pueden regenerar sin volver a leer la imagen.
 
@@ -71,9 +71,9 @@ demonio:         publica eventos, persiste el resultado
 ```
 
 La generación de paletas, la exportación JSON, el renderizado de plantillas y la
-lectura de configuración no necesitan el demonio: `wallflux palette generate`,
-`wallflux palette render`, `wallflux template render|list|init|restore` y
-`wallflux config get` se ejecutan en el proceso de quien llama. El demonio existe
+lectura de configuración no necesitan el demonio: `lugwall palette generate`,
+`lugwall palette render`, `lugwall template render|list|init|restore` y
+`lugwall config get` se ejecutan en el proceso de quien llama. El demonio existe
 para lo que un proceso puntual no puede hacer: ser dueño de las superficies
 layer-shell, mover fondos animados y seguir los cambios de espacio de trabajo para
 que los colores del espacio visible sean los publicados.
@@ -87,16 +87,16 @@ bucle de aceptación IPC.
 
 ## Ciclo de vida del demonio
 
-`wallflux daemon run` (alias `start`) lo inicia en segundo plano: la CLI lanza el
-mismo ejecutable `wallflux` en su modo oculto `__daemon --foreground` con una
+`lugwall daemon run` (alias `start`) lo inicia en segundo plano: la CLI lanza el
+mismo ejecutable `lugwall` en su modo oculto `__daemon --foreground` con una
 tubería de disponibilidad de una línea, después termina con el resultado real de
 arranque del hijo. Una configuración inválida, un archivo de estado ilegible y un
 socket propiedad de otro demonio llegan al código de salida y a stderr de quien
-llama, así que `wallflux daemon run && wallflux status` no puede adelantarse. La
+llama, así que `lugwall daemon run && lugwall status` no puede adelantarse. La
 disponibilidad se publica después de la paleta y el pintado iniciales (con un
 límite de 10 s), así que un cliente que arranca cuando el comando vuelve no puede
 pintar un respaldo antes del primer pintado del demonio. `--foreground` se queda
-adjunto para systemd, que invoca `/usr/bin/wallflux __daemon --foreground`
+adjunto para systemd, que invoca `/usr/bin/lugwall __daemon --foreground`
 directamente. El demonio no tiene comandos públicos propios; la CLI es la
 interfaz y no se instala un segundo ejecutable.
 

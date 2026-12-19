@@ -1,13 +1,13 @@
 # Architecture
 
-Wallflux is one executable, `wallflux`, built from five crates. The CLI process
+Lugwall is one executable, `lugwall`, built from five crates. The CLI process
 runs local work directly and spawns the same executable in the hidden
-`wallflux __daemon` mode for work that must outlive a command.
+`lugwall __daemon` mode for work that must outlive a command.
 
 ## Runtime chain
 
 ```text
-wallflux set IMAGE
+lugwall set IMAGE
   └─ CLI (cli.rs) ── JSON-RPC ── daemon (daemon.rs)
                                    └─ Pipeline worker (pipeline.rs)
                                         ├─ Engine::set_wallpaper (wallpaper crate)
@@ -21,19 +21,19 @@ wallflux set IMAGE
                                    └─ AppliedState update (state.json)
 ```
 
-Local commands (`wallflux palette generate|show|render`,
-`wallflux template list|render|init|restore`, `wallflux config get|path`) run in
+Local commands (`lugwall palette generate|show|render`,
+`lugwall template list|render|init|restore`, `lugwall config get|path`) run in
 the caller's process without a daemon or compositor.
 
 ## Crate boundaries
 
 | Crate | Owns | Must not know |
 |---|---|---|
-| `wallflux-core` | `Config`, XDG path helpers, `MediaKind`, cancellation flag | engines, Wayland, templates |
-| `wallflux-colors` | `Rgb`, extraction, `Palette`, cache, template compilation/rendering/catalog/hooks | wallpapers, monitors, desktop applications |
-| `wallflux-wallpaper` | Assignments, `Engine`, decode/cover-fit, transitions, pacing, player, watcher, live backend | palettes, templates |
-| `wallflux-gpu` | Vulkan device/textures/transitions/DMA-BUF export | Wayland, palettes, configuration |
-| `wallflux` | Workflow glue, pipeline worker, daemon, IPC, state, CLI | low-level pixel/color algorithms |
+| `lugwall-core` | `Config`, XDG path helpers, `MediaKind`, cancellation flag | engines, Wayland, templates |
+| `lugwall-colors` | `Rgb`, extraction, `Palette`, cache, template compilation/rendering/catalog/hooks | wallpapers, monitors, desktop applications |
+| `lugwall-wallpaper` | Assignments, `Engine`, decode/cover-fit, transitions, pacing, player, watcher, live backend | palettes, templates |
+| `lugwall-gpu` | Vulkan device/textures/transitions/DMA-BUF export | Wayland, palettes, configuration |
+| `lugwall` | Workflow glue, pipeline worker, daemon, IPC, state, CLI | low-level pixel/color algorithms |
 
 The engines return plain values. `SetOutcome.palette_path` tells the application
 layer which image the color engine should sample (the still file or the video
@@ -63,7 +63,7 @@ JSON-RPC connection (`ipc::Client`) with a 60 s reply timeout.
 - **Event hub dispatcher** (`ipc::EventHub`): serializes sequenced event batches
   and per-subscriber queues; subscribers are connection threads.
 
-Locks in `wallflux-wallpaper/src/locks.rs` ignore poisoning (`unwrap_or_else`)
+Locks in `lugwall-wallpaper/src/locks.rs` ignore poisoning (`unwrap_or_else`)
 so one panicking paint does not wedge the daemon. `Pipeline` adds:
 
 - `publish_lock`: serializes palette generation + JSON/template publication
@@ -92,13 +92,13 @@ keeps the counter monotonic across restarts.
 
 | Data | Owner | Path / storage |
 |---|---|---|
-| Assignments (`[workspaces]` TOML per monitor) | `wallflux-wallpaper::assign::Assignments` | `$XDG_CONFIG_HOME/wallflux/wallpapers/<monitor>.toml` |
-| Exported palette document | `wallflux-colors::Palette::export` / template publish | `$XDG_CACHE_HOME/wallflux/palette.json` |
-| Palette cache entries | `wallflux-colors::PaletteCache` | `$XDG_CACHE_HOME/wallflux/palette/<digest>.json` |
-| Video/GIF poster frames | `wallflux-wallpaper::player::ensure_poster` | `$XDG_CACHE_HOME/wallflux/posters/` |
-| Durable applied state | `wallflux::state::AppliedState` | `$XDG_CACHE_HOME/wallflux/state.json` |
-| User template copies | `wallflux_colors::template::Catalog` | configurable, default `$XDG_CONFIG_HOME/wallflux/templates/` |
-| System default templates | package install | `$XDG_DATA_DIRS`/wallflux/templates (default `/usr/share/wallflux/templates/`) |
+| Assignments (`[workspaces]` TOML per monitor) | `lugwall-wallpaper::assign::Assignments` | `$XDG_CONFIG_HOME/lugwall/wallpapers/<monitor>.toml` |
+| Exported palette document | `lugwall-colors::Palette::export` / template publish | `$XDG_CACHE_HOME/lugwall/palette.json` |
+| Palette cache entries | `lugwall-colors::PaletteCache` | `$XDG_CACHE_HOME/lugwall/palette/<digest>.json` |
+| Video/GIF poster frames | `lugwall-wallpaper::player::ensure_poster` | `$XDG_CACHE_HOME/lugwall/posters/` |
+| Durable applied state | `lugwall::state::AppliedState` | `$XDG_CACHE_HOME/lugwall/state.json` |
+| User template copies | `lugwall_colors::template::Catalog` | configurable, default `$XDG_CONFIG_HOME/lugwall/templates/` |
+| System default templates | package install | `$XDG_DATA_DIRS`/lugwall/templates (default `/usr/share/lugwall/templates/`) |
 | Rendered outputs | `[templates.<name>]` entries | `output_path` in `config.toml` |
 
 State deliberately does **not** store assignments: the wallpaper engine owns
@@ -107,9 +107,9 @@ them, so there is no second copy to drift. Corrupt state is moved to
 
 ## Feature flags and degradation
 
-- `wallflux-wallpaper` has optional `live` (Wayland layer-shell) and `gpu`
+- `lugwall-wallpaper` has optional `live` (Wayland layer-shell) and `gpu`
   (Vulkan) features.
-- `wallflux` has `live` (enables `wallflux-wallpaper/live` + `gpu`) and `gpu`
+- `lugwall` has `live` (enables `lugwall-wallpaper/live` + `gpu`) and `gpu`
   (GPU renderer/readback without a live compositor connection).
 - Packaged builds use `--features live`.
 - Without `live` or without a compositor, the engine uses `NullBackend` and
@@ -141,5 +141,5 @@ Shutdown (`Daemon::perform_shutdown` + `Pipeline::stop_players`):
 4. Seal the event hub with `engine.status_changed{daemon,stopping}`.
 5. Unlink the socket while still holding the startup lock, then release it.
 
-See [wallflux crate](crates/wallflux.md) for IPC details and
+See [lugwall crate](crates/lugwall.md) for IPC details and
 [Invariants](invariants.md) for the rules these steps preserve.

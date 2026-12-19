@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Wallflux are recorded here. The format follows
+All notable changes to Lugwall are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
@@ -16,7 +16,7 @@ Version 0.2.3 is in the tree but not tagged yet.
   runs the palette/theme chain at most once when `wallpaper_only` is false. It
   reports per-assignment `applied`/`skipped` entries and the `rendered` slots,
   and is backward compatible with existing clients.
-- Compositor DMA-BUF feedback (`zwp_linux_dmabuf_v1` v4+): Wallflux reads the
+- Compositor DMA-BUF feedback (`zwp_linux_dmabuf_v1` v4+): Lugwall reads the
   compositor's preferred DRM devices, format/modifier table and preference
   tranches, matches the Vulkan physical device through
   `VK_EXT_physical_device_drm`, honors tranche order when choosing a modifier,
@@ -33,7 +33,7 @@ Version 0.2.3 is in the tree but not tagged yet.
   `split`, alongside `slide`, `fade` and `none`.
 - An independent easing curve for transitions: `[wallpaper] easing`
   (`linear`, `ease-in`, `ease-out` default, `ease-in-out`), overridable with
-  `WALLFLUX_EASING` or at runtime with `wallflux wallpaper transition --easing`
+  `LUGWALL_EASING` or at runtime with `lugwall wallpaper transition --easing`
   and the `easing` field of the `wallpaper.transition` IPC method. The default
   keeps the previous cubic ease-out.
 - A `hypr_lua.lua` example for Hyprland 0.5x configurations that use the Lua
@@ -41,10 +41,10 @@ Version 0.2.3 is in the tree but not tagged yet.
 - A release-mode `transition_bench` example that measures transition
   preparation and steady-state rendering for every animated effect at
   1080p, 1440p and 4K using synthetic frames. Run it with
-  `cargo run --release -p wallflux-wallpaper --example transition_bench`.
+  `cargo run --release -p lugwall-wallpaper --example transition_bench`.
 - Hardware-accelerated wallpaper rendering and presentation behind a new
   `[graphics] backend = "auto" | "cpu" | "gpu"` setting (environment override
-  `WALLFLUX_GRAPHICS_BACKEND`). The new optional `wallflux-gpu` crate uses
+  `LUGWALL_GRAPHICS_BACKEND`). The new optional `lugwall-gpu` crate uses
   dynamically loaded Vulkan (`ash`) to render cover-fit scaling (Lanczos3 /
   Triangle), every transition effect, blur preparation and texture copies,
   with all Vulkan `unsafe` isolated behind RAII types.
@@ -55,7 +55,7 @@ Version 0.2.3 is in the tree but not tagged yet.
   implicit DMA-BUF synchronization otherwise. When no shared format/modifier is
   available, GPU rendering falls back to `wl_shm` readback; `auto` selects the
   CPU backend instead and records the reason.
-- Graphics diagnostics in `wallflux status` and the `status` IPC result: a new
+- Graphics diagnostics in `lugwall status` and the `status` IPC result: a new
   additive `graphics` object reports requested/selected backend, API, device,
   presentation method, capabilities and fallback reason. The human-readable
   status adds a `graphics:` line.
@@ -72,33 +72,42 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Changed
 
-- `wallflux daemon start`/`restart` retry the startup lock for a bounded window
-  during an imminent shutdown; `wallflux config path` honors `--config`;
-  `wallflux status` prints the wallpaper backend; shutdown waits up to 6 s to
+- **Breaking:** the project was renamed from Wallflux to Lugwall. Every active
+  identifier and path changed with it: the workspace crates are now
+  `lugwall-core`, `lugwall-colors`, `lugwall-wallpaper`, `lugwall-gpu` and
+  `lugwall`; the binary and CLI are `lugwall`; configuration, cache and runtime
+  paths use `lugwall` (`~/.config/lugwall`, `~/.cache/lugwall`,
+  `$XDG_RUNTIME_DIR/lugwall/lugwall.sock`); environment variables use the
+  `LUGWALL_*` prefix; and the user unit and Arch packages are `lugwall.service`,
+  `lugwall-bin` and `lugwall-git`. Existing installations must move their data
+  and files to the new names; no compatibility aliases are provided.
+- `lugwall daemon start`/`restart` retry the startup lock for a bounded window
+  during an imminent shutdown; `lugwall config path` honors `--config`;
+  `lugwall status` prints the wallpaper backend; shutdown waits up to 6 s to
   join the paint worker (covering the 5 s Vulkan fence timeout) and seals the
   event hub after the final `stopping` notice.
-- `WALLFLUX_DEBUG=1` animation summaries now report rendered frames, completed
+- `LUGWALL_DEBUG=1` animation summaries now report rendered frames, completed
   backend calls, skipped slots, rendering-start lateness, and separate
   preparation, render, backend-call and animation-clock timings. Backend calls
   are submissions, not proof of compositor presentation.
 - `[wallpaper] transition` is the animation of every paint again: an explicit
   `set`, a preview and a workspace switch. The `switch_transition` key added in
   0.2.2 has been removed; `transition: "none"` still snaps.
-- `wallflux-wallpaper` now renders through a backend-neutral `FrameRenderer`
+- `lugwall-wallpaper` now renders through a backend-neutral `FrameRenderer`
   trait (CPU reference and GPU adapter) and shares transition input frames
   zero-copy. The packaged `live` feature enables GPU support; CPU-only builds
   remain available and `graphics.backend` changes require a daemon restart
   (`daemon.reload` keeps the running renderer).
-- `wallflux status` prints the selected graphics backend and presentation
+- `lugwall status` prints the selected graphics backend and presentation
   method; `--json` and the `status` IPC reply include the full `graphics`
   object.
 - Palette extraction and still-image decoding remain CPU-only and are shared by
   both graphics backends.
-- Wallflux now ships a single `wallflux` executable. The daemon remains an
-  independent background process and runs as the hidden `wallflux __daemon` mode
-  spawned by `wallflux daemon run` (alias `start`) and `wallflux daemon restart`;
-  the separate `wallfluxd` binary is no longer built or installed. The user unit
-  now runs `/usr/bin/wallflux __daemon --foreground`.
+- Lugwall now ships a single `lugwall` executable. The daemon remains an
+  independent background process and runs as the hidden `lugwall __daemon` mode
+  spawned by `lugwall daemon run` (alias `start`) and `lugwall daemon restart`;
+  the separate daemon binary is no longer built or installed. The user unit
+  now runs `/usr/bin/lugwall __daemon --foreground`.
 
 ### Removed
 
@@ -108,8 +117,8 @@ Version 0.2.3 is in the tree but not tagged yet.
 ### Security
 
 - Template hooks no longer splice `{{ image }}`/`{{ wallpaper }}` values raw
-  into `sh -c`: hook rendering expands them through `WALLFLUX_IMAGE`/
-  `WALLFLUX_WALLPAPER` with quote-aware shell-context handling (including
+  into `sh -c`: hook rendering expands them through `LUGWALL_IMAGE`/
+  `LUGWALL_WALLPAPER` with quote-aware shell-context handling (including
   heredocs and nested command substitutions), and a `shell_quote` filter is
   available. Hook stdout is drained and discarded with bounded stderr capture,
   process groups are cancelled on timeout/shutdown, and hooks that leave
@@ -167,11 +176,11 @@ Version 0.2.3 is in the tree but not tagged yet.
   output; paint cancellation is now tracked per monitor.
 - A workspace switch no longer slides the wallpaper a second time when the
   palette is regenerated after the switch. Clients must refresh colors with
-  `wallflux palette generate` instead of calling `wallflux set` again.
-- `wallflux palette generate` honours a persisted `wallflux theme set`
+  `lugwall palette generate` instead of calling `lugwall set` again.
+- `lugwall palette generate` honours a persisted `lugwall theme set`
   override, so regenerating a palette cannot flip the light/dark variant the
   daemon was told to keep.
-- `wallflux daemon run` now returns after the startup palette and paint have
+- `lugwall daemon run` now returns after the startup palette and paint have
   completed (bounded at 10 seconds), so a client that starts with the daemon
   cannot paint a fallback before the daemon's first paint.
 - `--debug` now traces `set`, `preview` and `preview-clear`, so a paint coming
@@ -187,15 +196,15 @@ Version 0.2.3 is in the tree but not tagged yet.
   generated shader.
 - The lockfile updates `serde`, `serde_core` and `serde_derive` from yanked
   1.0.229 to 1.0.230.
-- `wallflux-bin` checksums are reset to `SKIP` for an unreleased tree, and the
+- `lugwall-bin` checksums are reset to `SKIP` for an unreleased tree, and the
   release-assets job names that mistake instead of failing on a missing
   download.
 - The Arch packages list `vulkan-icd-loader`, `vulkan-radeon`, `vulkan-intel`,
   `vulkan-nouveau` and `nvidia-utils` as optional dependencies for GPU
   acceleration (the CPU fallback works without them);
   `packaging/config.toml.example` documents `[graphics]`.
-- Packages, release assets, CI and the user unit install only `/usr/bin/wallflux`;
-  the obsolete `/usr/bin/wallfluxd` executable is gone.
+- Packages, release assets, CI and the user unit install only `/usr/bin/lugwall`;
+  the obsolete separate daemon executable is gone.
 - The release documentation site now lives in `web/` and is built/deployed by the
   Docs workflow; `docs/` holds source-code documentation for contributors, and
   packaging installs release documentation sources from `web/src/content/docs/`.
@@ -204,7 +213,7 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Added
 
-- `[wallpaper] switch_transition` (and `WALLFLUX_SWITCH_TRANSITION`) to animate
+- `[wallpaper] switch_transition` (and `LUGWALL_SWITCH_TRANSITION`) to animate
   event-driven workspace repaints separately from an explicit `set`. This
   option was removed again in 0.2.3; `transition` drives every paint.
 
@@ -221,7 +230,7 @@ Version 0.2.3 is in the tree but not tagged yet.
   the compositor has already moved the workspace. Event-driven repaints cut;
   an explicit `set` keeps the configured transition. A regression test counts
   backend frames: one for a switch, many for a set.
-- `wallflux-git` produces a usable version on a tag-less or shallow clone by
+- `lugwall-git` produces a usable version on a tag-less or shallow clone by
   falling back to the commit count instead of an empty `git describe`.
 
 ### Changed
@@ -238,22 +247,22 @@ surface.
 ### Changed
 
 - **Breaking:** the workspace is four crates instead of eight:
-  `wallflux-core`, the independent engines `wallflux-wallpaper` and
-  `wallflux-colors`, and the `wallflux` application layer.
-- **Breaking:** `wf_theme` and its desktop integrations are gone. Wallflux no
-  longer applies themes itself: a `[templates.<name>]` entry declares the file
-  to render and where to write it.
+  `lugwall-core`, the independent engines `lugwall-wallpaper` and
+  `lugwall-colors`, and the `lugwall` application layer.
+- **Breaking:** the desktop theme-applier crate and its integrations are gone.
+  Lugwall no longer applies themes itself: a `[templates.<name>]` entry declares
+  the file to render and where to write it.
 - **Breaking:** the `palette.get`, `palette.render`, `theme.apply`,
   `template.list` and `config.get` RPCs were removed. Palette generation, JSON
   export, template rendering and configuration reads are local CLI commands.
 - **Breaking:** `[daemon] autostart_theme` and `[palette] mode` were removed.
   `[theme] variant_mode` is the single light/dark decision.
-- **Breaking:** AUR packaging split into `wallflux-bin` (prebuilt release
-  asset) and `wallflux-git` (builds `master`). Both provide and conflict with
-  `wallflux`.
-- The daemon accepted options only while `wallflux` owned the lifecycle
+- **Breaking:** AUR packaging split into `lugwall-bin` (prebuilt release
+  asset) and `lugwall-git` (builds `master`). Both provide and conflict with
+  `lugwall`.
+- The daemon accepted options only while `lugwall` owned the lifecycle
   (`daemon run`, `daemon restart`, `daemon status`, `daemon stop`). Since the
-  unreleased single-executable change, the daemon runs as the hidden `wallflux
+  unreleased single-executable change, the daemon runs as the hidden `lugwall
   __daemon` mode.
 
 ### Added
@@ -263,12 +272,12 @@ surface.
 - The template catalog with user/system precedence, seeding, restore, per-entry
   errors, hooks and a test that renders every shipped template.
 - 17 default template examples installed to
-  `/usr/share/wallflux/templates/`.
+  `/usr/share/lugwall/templates/`.
 - A daemon startup pass that primes and paints the visible workspace, so a
   restart no longer leaves the background blank, plus a publish lock so the
   worker, startup and `theme set` cannot interleave.
 - `packaging/release.sh` builds and verifies the release asset, refreshes the
-  `wallflux-bin` checksum and both `.SRCINFO` files, and supports a `--dev`
+  `lugwall-bin` checksum and both `.SRCINFO` files, and supports a `--dev`
   mode for CI.
 
 ## [0.1.0] - 2026-12-09
@@ -281,8 +290,8 @@ surface.
 - Documentation for architecture, configuration, IPC, palette mapping,
   integrations and known limitations.
 
-[Unreleased]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.2...master
-[0.2.2]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.1...v0.2.2
-[0.2.1]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/Ramon-Ariel-ET12/Wallflux/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Ramon-Ariel-ET12/Lugwall/compare/v0.2.2...master
+[0.2.2]: https://github.com/Ramon-Ariel-ET12/Lugwall/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/Ramon-Ariel-ET12/Lugwall/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/Ramon-Ariel-ET12/Lugwall/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Ramon-Ariel-ET12/Lugwall/releases/tag/v0.1.0

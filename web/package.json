@@ -1,5 +1,5 @@
 {
-  "name": "@wallflux/docs-web",
+  "name": "@lugwall/docs-web",
   "private": true,
   "type": "module",
   "scripts": {

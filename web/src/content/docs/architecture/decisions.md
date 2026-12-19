@@ -1,15 +1,15 @@
 ---
 title: Design decisions
-description: The constraints that shaped Wallflux's crate boundaries, data formats and daemon behaviour.
+description: The constraints that shaped Lugwall's crate boundaries, data formats and daemon behaviour.
 ---
 
 These are the decisions that explain the shape of the code. Each one lists the
-reason and the consequence you will notice while using or changing Wallflux.
+reason and the consequence you will notice while using or changing Lugwall.
 
 ## Two engines that do not know each other
 
-**Decision.** `wallflux-wallpaper` and `wallflux-colors` depend only on
-`wallflux-core`. The `wallflux` application layer is the only crate that links
+**Decision.** `lugwall-wallpaper` and `lugwall-colors` depend only on
+`lugwall-core`. The `lugwall` application layer is the only crate that links
 both.
 
 **Why.** The color engine has no desktop knowledge: it extracts a palette and
@@ -18,7 +18,7 @@ edge out lets local commands use colors without a daemon or a compositor, and it
 keeps a presentation bug from bending the color model.
 
 **Consequence.** A feature that spans both engines (the wallpaper → palette →
-templates chain) belongs in `wallflux`, not in either engine.
+templates chain) belongs in `lugwall`, not in either engine.
 
 ## Files are declared, never assumed
 
@@ -26,7 +26,7 @@ templates chain) belongs in `wallflux`, not in either engine.
 because a `[templates.<name>]` entry exists, and the entry names both the source
 and the destination.
 
-**Why.** Wallflux knows how to render text for a palette; it does not know which
+**Why.** Lugwall knows how to render text for a palette; it does not know which
 stylesheet a bar, terminal or compositor reads, or whether that program needs a
 reload signal. A compiled-in table of GTK/KDE/Qt outputs would encode another
 application's layout and go stale.
@@ -38,7 +38,7 @@ program is told to re-read its colors, and the entry author decides it.
 
 **Decision.** Templates use MiniJinja with strict undefined values. An unknown
 variable fails the entry with `template '<name>': undefined value`. The file
-renderer and the string renderer (`wallflux palette render`) share the same
+renderer and the string renderer (`lugwall palette render`) share the same
 environment.
 
 **Why.** A silently empty string produces a theme that looks broken with no
@@ -64,9 +64,9 @@ names, base16 slots and their representations must be documented in
 
 ## The CLI owns the daemon
 
-**Decision.** `wallflux` is the command surface, including
+**Decision.** `lugwall` is the command surface, including
 `daemon run|restart|status|stop`, and it is the only executable. The daemon runs
-as the same executable in a hidden `wallflux __daemon` mode that takes transport
+as the same executable in a hidden `lugwall __daemon` mode that takes transport
 options only and never a public command.
 
 **Why.** One interface avoids two implementations of the same verb. A single
@@ -74,12 +74,12 @@ executable also removes a second binary to build, install and keep in sync,
 while the hidden mode still makes the long-running process identifiable in `ps`,
 `pgrep`, systemd and logs.
 
-**Consequence.** `wallflux daemon run` (alias `start`) spawns the current
-`wallflux` executable with `__daemon --foreground` and a readiness pipe, and
+**Consequence.** `lugwall daemon run` (alias `start`) spawns the current
+`lugwall` executable with `__daemon --foreground` and a readiness pipe, and
 exits with the child's real startup outcome. Readiness is published after the
 startup palette and paint, bounded at 10 seconds, so a client can start
 immediately without repainting over the daemon. The user unit runs
-`/usr/bin/wallflux __daemon --foreground` directly so systemd can supervise the
+`/usr/bin/lugwall __daemon --foreground` directly so systemd can supervise the
 daemon process. Run one or the other, not both.
 
 ## Surfaces stay on their creating thread
@@ -108,7 +108,7 @@ The re-asserts exist to correct a frame the compositor replaced with its
 pre-switch snapshot; they must not animate.
 
 **Consequence.** Clients that want fresh colors after a switch must call
-`wallflux palette generate`, not `wallflux set`. A transition cut short by a new
+`lugwall palette generate`, not `lugwall set`. A transition cut short by a new
 request marks the monitor incomplete so the next repaint cannot skip it.
 
 ## Transitions render, the engine animates
@@ -143,8 +143,8 @@ monitor's running transition short.
 ## Graphics backends share one pipeline
 
 **Decision.** Rendering is split into a backend-neutral `FrameRenderer` trait
-with two implementations: the CPU reference renderer in `wallflux-wallpaper` and
-an optional GPU renderer in the new `wallflux-gpu` crate, selected at daemon
+with two implementations: the CPU reference renderer in `lugwall-wallpaper` and
+an optional GPU renderer in the new `lugwall-gpu` crate, selected at daemon
 startup by `[graphics] backend`. The GPU path uses direct Vulkan via `ash`
 (dynamically loaded at runtime) with headless rendering and `linux-dmabuf`
 presentation; it does not use `wgpu`, EGL or a swapchain.
@@ -158,7 +158,7 @@ negotiation and explicit-sync control. Direct Vulkan via `ash` needs no build-ti
 system library (it loads `libvulkan.so.1` dynamically and falls back to CPU when
 absent), exposes DRM format modifiers and explicit sync, and keeps a small
 dependency footprint. All `unsafe` Vulkan calls are confined to
-`wallflux-gpu/src/vk.rs`; the DRM syncobj ioctls for explicit presentation live in
+`lugwall-gpu/src/vk.rs`; the DRM syncobj ioctls for explicit presentation live in
 one small module in `live.rs`. Decoding and palette extraction stay on CPU: the
 palette works on a 160 px thumbnail where a transfer costs more than the compute,
 and decoding is the shared input stage.

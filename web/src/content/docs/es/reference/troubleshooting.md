@@ -6,27 +6,27 @@ description: Diagnostica fallos de arranque del demonio, compositor, gráficos, 
 Empieza por el estado que informa el demonio en lugar de adivinar:
 
 ```bash
-wallflux status
-wallflux status --json
-wallflux config get
-wallflux template list --defaults
+lugwall status
+lugwall status --json
+lugwall config get
+lugwall template list --defaults
 ```
 
-Define `WALLFLUX_DEBUG=1` para trazar en stderr las decisiones de los motores, los
+Define `LUGWALL_DEBUG=1` para trazar en stderr las decisiones de los motores, los
 pintados, las animaciones y el descubrimiento con `hyprctl monitors -j`. Para la
-unidad de systemd, lee `journalctl --user -u wallflux.service -f`; para una
-ejecución en primer plano, usa `wallflux daemon run --foreground`.
+unidad de systemd, lee `journalctl --user -u lugwall.service -f`; para una
+ejecución en primer plano, usa `lugwall daemon run --foreground`.
 
 ## Demonio e IPC
 
-**`daemon unreachable at … (start it with wallflux daemon run)` (código de salida 3)**
+**`daemon unreachable at … (start it with lugwall daemon run)` (código de salida 3)**
 
-Ningún demonio vivo responde en el socket. Inícialo con `wallflux daemon run` o
+Ningún demonio vivo responde en el socket. Inícialo con `lugwall daemon run` o
 con la unidad de usuario. El socket por defecto es
-`$XDG_RUNTIME_DIR/wallflux/wallflux.sock` (alternativas:
-`$HOME/.cache/wallflux/wallflux.sock` y después
-`/run/user/<uid>/wallflux/wallflux.sock`). Si el demonio usa un `--socket`
-personalizado, pasa la misma ruta a `wallflux` o al cliente.
+`$XDG_RUNTIME_DIR/lugwall/lugwall.sock` (alternativas:
+`$HOME/.cache/lugwall/lugwall.sock` y después
+`/run/user/<uid>/lugwall/lugwall.sock`). Si el demonio usa un `--socket`
+personalizado, pasa la misma ruta a `lugwall` o al cliente.
 
 Un archivo de socket obsoleto solo se reemplaza cuando pertenece al usuario actual
 y ningún demonio vivo responde a `ping`; una ruta que no es un socket o un enlace
@@ -36,7 +36,7 @@ comprueba la propiedad y los permisos del socket (`0600`).
 **`another daemon owns …` o `another daemon is starting or running for …`**
 
 Solo un demonio puede ser dueño de un socket. Detén la instancia existente con
-`wallflux daemon stop` o `wallflux daemon restart`. No habilites la unidad de
+`lugwall daemon stop` o `lugwall daemon restart`. No habilites la unidad de
 systemd y además inicies el demonio desde el autostart del compositor: elige una
 opción. Una segunda instancia falla antes de tocar el estado del demonio en
 marcha.
@@ -49,7 +49,7 @@ plantillas, preparar el socket y la primera pasada de paleta/pintado (el pintado
 inicial espera hasta 10 s antes de informar de que está listo con una
 advertencia). Un hook de arranque lento o una primera decodificación grande pueden
 superar el límite de 15 s del lanzador. Revisa el registro del demonio, corrige o
-reduce el hook, o ejecuta `wallflux daemon run --foreground` para ver el error de
+reduce el hook, o ejecuta `lugwall daemon run --foreground` para ver el error de
 arranque. Una configuración inválida, un archivo de estado ilegible y un socket
 propiedad de otro demonio se manifiestan como una salida distinta de cero con el
 mensaje real.
@@ -59,13 +59,13 @@ mensaje real.
 El cargador ignora las claves desconocidas, pero valida `palette.contrast`
 (-1.0..1.0), la escritura de transición/easing/backend/variante y los nombres de
 plantilla sin `input_path` (solo letras, dígitos y `_`). `wallpaper.duration_ms`
-se limita a 50..2000 en lugar de rechazarse. Ejecuta `wallflux config get` para
+se limita a 50..2000 en lugar de rechazarse. Ejecuta `lugwall config get` para
 ver los valores efectivos y su origen (`file:…`, `env`, `default`), y
-`wallflux config path` para confirmar qué archivo se está usando. Tanto
-`--config PATH` como `WALLFLUX_CONFIG` cambian la ruta; las rutas relativas dentro
+`lugwall config path` para confirmar qué archivo se está usando. Tanto
+`--config PATH` como `LUGWALL_CONFIG` cambian la ruta; las rutas relativas dentro
 del archivo se resuelven contra el directorio que lo contiene.
 
-**Falla `wallflux reload`**
+**Falla `lugwall reload`**
 
 La recarga conserva la configuración activa anterior y no avanza la paleta cuando
 falla un renderizado de plantilla; el error nombra los componentes que fallaron.
@@ -75,7 +75,7 @@ renderizador gráfico en marcha.
 
 ## Compositor, cambio de espacio y modo degradado
 
-**`wallflux status` informa `degraded: true` o `wallpaper: degraded (no compositor)`**
+**`lugwall status` informa `degraded: true` o `wallpaper: degraded (no compositor)`**
 
 El demonio se ejecuta pero no puede pintar píxeles. Las causas incluyen una
 compilación sin la característica `live` (`graphics.fallback_reason` dice
@@ -94,14 +94,14 @@ El seguimiento automático es específico de Hyprland. El observador necesita
 `socket2.sock` como alternativa). El descubrimiento de monitores ejecuta
 `hyprctl monitors -j`, así que `hyprctl` debe estar en el `PATH` del demonio. En
 otro compositor, asigna fondos explícitamente por salida/espacio; las entradas
-siguen aplicadas pero no cambian automáticamente. Con `WALLFLUX_DEBUG=1`, el
+siguen aplicadas pero no cambian automáticamente. Con `LUGWALL_DEBUG=1`, el
 registro muestra `discover (hyprctl monitors -j)` y las trazas de cambio.
 
 **Suena un segundo deslizamiento tras un cambio de espacio**
 
-Probablemente un cliente vuelve a llamar a `wallflux set` (o `wallpaper.set`)
+Probablemente un cliente vuelve a llamar a `lugwall set` (o `wallpaper.set`)
 para refrescar los colores. Cada `set` es un nuevo pintado, incluida la
-transición. Refresca los colores con `wallflux palette generate`: regenera
+transición. Refresca los colores con `lugwall palette generate`: regenera
 `palette.json` y las plantillas sin tocar el motor de fondos. Las reafirmaciones
 posteriores del demonio son repintados forzados con corte que corrigen su propio
 fotograma sin repetir la transición.
@@ -110,7 +110,7 @@ fotograma sin repetir la transición.
 
 **`status` muestra `selected: "cpu"` aunque se espera aceleración GPU**
 
-Lee `graphics.fallback_reason` en `wallflux status --json`. Los valores habituales
+Lee `graphics.fallback_reason` en `lugwall status --json`. Los valores habituales
 son:
 
 | Motivo | Significado y solución |
@@ -134,11 +134,11 @@ CPU para presentarlos.
 
 **Cambiar `graphics.backend` no tiene efecto**
 
-El renderizador se selecciona al arrancar el demonio. `wallflux reload` informa
+El renderizador se selecciona al arrancar el demonio. `lugwall reload` informa
 del nuevo valor `requested` pero conserva el renderizador `selected` en marcha;
 reinicia el demonio. Un fallo GPU en tiempo de ejecución pasa a CPU y registra el
 error en `fallback_reason`; un fallo DMA-BUF en una salida vuelve a lectura
-`wl_shm` para esa salida. Fuerza CPU con `WALLFLUX_GRAPHICS_BACKEND=cpu` o
+`wl_shm` para esa salida. Fuerza CPU con `LUGWALL_GRAPHICS_BACKEND=cpu` o
 `graphics.backend = "cpu"`.
 
 ## Paletas y medios
@@ -153,7 +153,7 @@ color mientras el fondo en sí puede seguir reproduciéndose.
 **`mpvpaper is not installed` / fallan las asignaciones animadas**
 
 La reproducción de fondos GIF y de vídeo se delega a `mpvpaper`, una instancia
-por monitor. Instálalo o usa una imagen estática. `wallflux status --json` informa
+por monitor. Instálalo o usa una imagen estática. `lugwall status --json` informa
 `animated_supported` y el `player` detectado. Sin `mpvpaper`, los fondos estáticos
 y el motor de color no se ven afectados.
 
@@ -169,7 +169,7 @@ Comprueba la ruta, el formato y el nombre hexadecimal/de color (el argumento
 **La caché de paletas no refleja una edición**
 
 La caché se direcciona por contenido: bytes de la imagen, esquema y contraste. Usa
-`wallflux cache info` para inspeccionarla, `wallflux cache clear palette|posters|all`
+`lugwall cache info` para inspeccionarla, `lugwall cache clear palette|posters|all`
 para limpiarla, `--no-cache` para una llamada a `palette generate`, o
 `[palette] cache = false`.
 
@@ -178,11 +178,11 @@ para limpiarla, `--no-cache` para una llamada a `palette generate`, o
 **`template '<name>' not found (looked in …)`**
 
 No se pudo resolver el archivo de origen de la entrada. Ejecuta
-`wallflux template list` para ver cada entrada, su origen/entrada resuelta y el
+`lugwall template list` para ver cada entrada, su origen/entrada resuelta y el
 error; `--defaults` lista los ejemplos del sistema disponibles. Asegúrate de que
-`wallflux template init` ha sembrado el directorio del usuario, o revisa
-`[theme] templates_dir`, `WALLFLUX_TEMPLATES_DIR` y
-`WALLFLUX_SYSTEM_TEMPLATES_DIR` / `$XDG_DATA_DIRS`. Un `input_path` explícito
+`lugwall template init` ha sembrado el directorio del usuario, o revisa
+`[theme] templates_dir`, `LUGWALL_TEMPLATES_DIR` y
+`LUGWALL_SYSTEM_TEMPLATES_DIR` / `$XDG_DATA_DIRS`. Un `input_path` explícito
 ausente recurre a la búsqueda por el nombre de la entrada; un nombre tipo ruta
 requiere `input_path`.
 
@@ -202,8 +202,8 @@ compilan y renderizan primero; los archivos cambiados (incluido `palette.json`) 
 preparan y publican juntos. Una plantilla ausente, un error de renderizado, un hook
 fallido o un error de publicación aborta el lote y revierte los archivos ya
 reemplazados. Los componentes que fallan nombran la causa (`render`, `hooks` o la
-entrada); corrígela y vuelve a ejecutar `wallflux template render` o
-`wallflux palette generate`.
+entrada); corrígela y vuelve a ejecutar `lugwall template render` o
+`lugwall palette generate`.
 
 **Un hook falla o agota el tiempo**
 
@@ -211,20 +211,20 @@ Los hooks se ejecutan con `sh -c` desde el directorio que contiene `config.toml`
 con un límite de 10 segundos y matando el grupo de procesos. La salida estándar se
 descarta y los errores se capturan hasta 64 KiB; los fallos informan del componente
 `hooks` y hacen fallar la pasada de tema. Los hooks solo se ejecutan cuando
-cambian los bytes renderizados. Usa `$WALLFLUX_IMAGE` / `$WALLFLUX_WALLPAPER` (o
+cambian los bytes renderizados. Usa `$LUGWALL_IMAGE` / `$LUGWALL_WALLPAPER` (o
 `{{ image }}` / `{{ wallpaper }}`, que en los hooks son expansiones de entorno
 seguras para shell) y el filtro `shell_quote` para otros valores no confiables.
 Corrige el comando o elimina el hook.
 
 ## Obtener más detalle
 
-- `wallflux config get [key]` — valores efectivos y origen (`file:…`, `env`,
-  `default`; `WALLFLUX_TEMPLATES_DIR` no se etiqueta como `env`); las claves
+- `lugwall config get [key]` — valores efectivos y origen (`file:…`, `env`,
+  `default`; `LUGWALL_TEMPLATES_DIR` no se etiqueta como `env`); las claves
   desconocidas salen con código 2.
-- `wallflux status --json` — estados de los motores, detalles de etapas de
+- `lugwall status --json` — estados de los motores, detalles de etapas de
   `last_pipeline`, objeto `graphics` (renderizador solicitado/seleccionado,
   presentación, capacidades, `fallback_reason`), versión y tiempo activo.
-- `wallflux events` — suscríbete a las notificaciones del demonio;
+- `lugwall events` — suscríbete a las notificaciones del demonio;
   `pipeline.failed` lleva `stage` y `detail`.
-- `wallflux daemon run --foreground` — ejecución adjunta con registro en la
+- `lugwall daemon run --foreground` — ejecución adjunta con registro en la
   terminal.

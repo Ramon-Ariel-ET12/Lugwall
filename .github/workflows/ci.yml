@@ -44,7 +44,7 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Tests (shipped templates render)
-        run: cargo test --locked -p wallflux-colors --test shipped_templates
+        run: cargo test --locked -p lugwall-colors --test shipped_templates
 
       - name: Tests (all features, live backend)
         run: cargo test --locked --workspace --all-features
@@ -75,11 +75,11 @@ jobs:
       - name: Install SPIR-V tools
         run: sudo apt-get update && sudo apt-get install -y spirv-tools
       - name: Build shader
-        run: cargo build --locked -p wallflux-gpu
+        run: cargo build --locked -p lugwall-gpu
       - name: Validate SPIR-V for Vulkan 1.1
         run: |
           set -eu
-          shader=$(find target/debug/build/wallflux-gpu -path '*/out/effects.spv' -print -quit)
+          shader=$(find target/debug/build/lugwall-gpu -path '*/out/effects.spv' -print -quit)
           test -n "$shader"
           spirv-val --target-env vulkan1.1 "$shader"
 
@@ -124,7 +124,7 @@ jobs:
       - name: .SRCINFO files are up to date
         run: |
           set -eu
-          for pkg in wallflux-bin wallflux-git; do
+          for pkg in lugwall-bin lugwall-git; do
             su builder -c "cd '${GITHUB_WORKSPACE}/packaging/aur/$pkg' && makepkg --printsrcinfo" \
               | diff -u "$pkg/.SRCINFO" -
           done
@@ -132,29 +132,29 @@ jobs:
       # Build the release asset from *this* commit, not from a published
       # release, so a packaging break is caught on the commit that causes it.
       # The same script produces the published asset.
-      - name: Build wallflux-bin (asset from this commit)
+      - name: Build lugwall-bin (asset from this commit)
         working-directory: /
         run: |
           set -eu
           chown -R builder: "${GITHUB_WORKSPACE}"
           su builder -c "cd '${GITHUB_WORKSPACE}' && packaging/release.sh --dev"
-          su builder -c "cd '${GITHUB_WORKSPACE}/packaging/aur/wallflux-bin' && makepkg -Ccf"
+          su builder -c "cd '${GITHUB_WORKSPACE}/packaging/aur/lugwall-bin' && makepkg -Ccf"
 
       # The VCS package must build from this commit too: point it at the local
       # checkout so the job does not depend on what is pushed.
-      - name: Build wallflux-git (this commit)
+      - name: Build lugwall-git (this commit)
         working-directory: /
         run: |
           set -eu
           chown -R builder: "${GITHUB_WORKSPACE}"
           sed -i "s|^source=.*|source=(git+file://${GITHUB_WORKSPACE})|" \
-            "${GITHUB_WORKSPACE}/packaging/aur/wallflux-git/PKGBUILD"
-          su builder -c "cd '${GITHUB_WORKSPACE}/packaging/aur/wallflux-git' && makepkg -Ccf"
+            "${GITHUB_WORKSPACE}/packaging/aur/lugwall-git/PKGBUILD"
+          su builder -c "cd '${GITHUB_WORKSPACE}/packaging/aur/lugwall-git' && makepkg -Ccf"
 
       - name: namcap
         run: |
-          namcap wallflux-bin/PKGBUILD
-          namcap wallflux-git/PKGBUILD
+          namcap lugwall-bin/PKGBUILD
+          namcap lugwall-git/PKGBUILD
           namcap ./*/*.pkg.tar.zst
 
       - name: Install from the package and run the binary
@@ -163,27 +163,27 @@ jobs:
           set -eu
           # A makepkg `debug` split produces a second package; install only the
           # real one.
-          bin_pkg=$(ls "${GITHUB_WORKSPACE}"/packaging/aur/wallflux-bin/*.pkg.tar.zst | grep -v -- '-debug-' | head -n 1)
-          git_pkg=$(ls "${GITHUB_WORKSPACE}"/packaging/aur/wallflux-git/*.pkg.tar.zst | grep -v -- '-debug-' | head -n 1)
+          bin_pkg=$(ls "${GITHUB_WORKSPACE}"/packaging/aur/lugwall-bin/*.pkg.tar.zst | grep -v -- '-debug-' | head -n 1)
+          git_pkg=$(ls "${GITHUB_WORKSPACE}"/packaging/aur/lugwall-git/*.pkg.tar.zst | grep -v -- '-debug-' | head -n 1)
           pacman -U --noconfirm "$bin_pkg"
-          pacman -Q wallflux-bin
-          wallflux --version
-          wallflux daemon --help >/dev/null
-          wallflux __daemon --help
-          test -f /usr/share/wallflux/templates/gtk3.css
-          test -f /usr/lib/systemd/user/wallflux.service
-          pacman -R --noconfirm wallflux-bin
+          pacman -Q lugwall-bin
+          lugwall --version
+          lugwall daemon --help >/dev/null
+          lugwall __daemon --help
+          test -f /usr/share/lugwall/templates/gtk3.css
+          test -f /usr/lib/systemd/user/lugwall.service
+          pacman -R --noconfirm lugwall-bin
 
           # The two packages conflict on purpose; only one is installed.
           pacman -U --noconfirm "$git_pkg"
-          pacman -Q wallflux-git
-          wallflux --version
-          test -f /usr/share/wallflux/templates/gtk3.css
-          pacman -R --noconfirm wallflux-git
+          pacman -Q lugwall-git
+          lugwall --version
+          test -f /usr/share/lugwall/templates/gtk3.css
+          pacman -R --noconfirm lugwall-git
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: wallflux-packages
+          name: lugwall-packages
           path: packaging/aur/*/*.pkg.tar.zst
           if-no-files-found: error
 
@@ -197,7 +197,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # `packaging/release.sh` fills the wallflux-bin checksum only once the
+      # `packaging/release.sh` fills the lugwall-bin checksum only once the
       # asset for this tree exists. Before that it is `SKIP`, and there is
       # nothing published to compare against: the checks below are skipped
       # (loudly) instead of failing an unreleased tree.
@@ -205,11 +205,11 @@ jobs:
         id: meta
         run: |
           set -eu
-          if grep -qE "sha256sums=\('[0-9a-f]{64}'" packaging/aur/wallflux-bin/PKGBUILD; then
+          if grep -qE "sha256sums=\('[0-9a-f]{64}'" packaging/aur/lugwall-bin/PKGBUILD; then
             echo "published=true" >> "$GITHUB_OUTPUT"
           else
             echo "published=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=release-assets::wallflux-bin checksum is still SKIP; run packaging/release.sh for this tree and publish the asset to enable this job."
+            echo "::notice title=release-assets::lugwall-bin checksum is still SKIP; run packaging/release.sh for this tree and publish the asset to enable this job."
           fi
 
       # A version bump that forgets to reset the checksum would download the
@@ -221,7 +221,7 @@ jobs:
           set -eu
           pkgver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           if ! git rev-parse -q --verify "refs/tags/v$pkgver" >/dev/null; then
-            echo "wallflux-bin has a checksum but v$pkgver is not tagged." >&2
+            echo "lugwall-bin has a checksum but v$pkgver is not tagged." >&2
             echo "Reset sha256sums to SKIP when bumping the version, and fill it" >&2
             echo "with packaging/release.sh once the tag is released." >&2
             exit 1
@@ -233,15 +233,15 @@ jobs:
           set -eu
           pkgver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/v$pkgver"
-          curl -fsSL -o /tmp/asset.tar.zst "$url/wallflux-$pkgver-x86_64.tar.zst"
+          curl -fsSL -o /tmp/asset.tar.zst "$url/lugwall-$pkgver-x86_64.tar.zst"
 
-      # The checksum in wallflux-bin/PKGBUILD is what `makepkg` will verify for
+      # The checksum in lugwall-bin/PKGBUILD is what `makepkg` will verify for
       # every user, so it must describe exactly the bytes on the release.
-      - name: The asset matches the wallflux-bin checksum
+      - name: The asset matches the lugwall-bin checksum
         if: steps.meta.outputs.published == 'true'
         run: |
           set -eu
-          expected=$(grep -oE '[0-9a-f]{64}' packaging/aur/wallflux-bin/PKGBUILD | head -n 1)
+          expected=$(grep -oE '[0-9a-f]{64}' packaging/aur/lugwall-bin/PKGBUILD | head -n 1)
           actual=$(sha256sum /tmp/asset.tar.zst | cut -d' ' -f1)
           echo "published: $actual"
           echo "PKGBUILD : $expected"
@@ -253,19 +253,19 @@ jobs:
           set -eu
           tar --zstd -tf /tmp/asset.tar.zst | sort > /tmp/listing
           for path in \
-            bin/wallflux \
-            lib/systemd/user/wallflux.service \
-            share/licenses/wallflux/LICENSE-MIT \
-            share/doc/wallflux/README.md \
-            share/doc/wallflux/config.toml.example \
-            share/wallflux/templates/gtk3.css
+            bin/lugwall \
+            lib/systemd/user/lugwall.service \
+            share/licenses/lugwall/LICENSE-MIT \
+            share/doc/lugwall/README.md \
+            share/doc/lugwall/config.toml.example \
+            share/lugwall/templates/gtk3.css
           do
             grep -qx "$path" /tmp/listing || {
               echo "the published asset is missing $path" >&2
               exit 1
             }
           done
-          grep -q '^share/doc/wallflux/docs/.*\.md$' /tmp/listing
+          grep -q '^share/doc/lugwall/docs/.*\.md$' /tmp/listing
 
       # The asset is built from the tag. The tag does not have to be this exact
       # commit: the checksum commit that follows a release only touches

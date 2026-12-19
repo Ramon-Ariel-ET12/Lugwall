@@ -1,9 +1,9 @@
-; Wallflux KDE color scheme — {{ mode }}. Source: {{ image }}
-; Installed by `wallflux template init`. Write it to
-; ~/.local/share/color-schemes/Wallflux.colors and select it in System Settings.
+; Lugwall KDE color scheme — {{ mode }}. Source: {{ image }}
+; Installed by `lugwall template init`. Write it to
+; ~/.local/share/color-schemes/Lugwall.colors and select it in System Settings.
 [General]
-Name=Wallflux
-ColorScheme=Wallflux
+Name=Lugwall
+ColorScheme=Lugwall
 shadeSortColumn=true
 
 [Colors:Button]

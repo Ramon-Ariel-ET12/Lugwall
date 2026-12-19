@@ -5,26 +5,26 @@ import starlight from '@astrojs/starlight';
 // SITE and BASE_PATH in CI; locally they fall back to a root deployment.
 const site = process.env.SITE || 'https://ramon-ariel-et12.github.io';
 const base = process.env.BASE_PATH || '/';
-const repo = process.env.GITHUB_REPOSITORY || 'Ramon-Ariel-ET12/Wallflux';
+const repo = process.env.GITHUB_REPOSITORY || 'Ramon-Ariel-ET12/Lugwall';
 
 export default defineConfig({
   site,
   base,
   integrations: [
     starlight({
-      title: 'Wallflux',
+      title: 'Lugwall',
       titleDelimiter: '·',
       description:
         'Wallpaper painting, palette extraction and template rendering for Wayland compositors.',
       logo: {
         src: './src/assets/logo.svg',
-        alt: 'Wallflux',
+        alt: 'Lugwall',
       },
       favicon: '/favicon.svg',
       head: [
         { tag: 'meta', attrs: { name: 'theme-color', content: '#0c0e12' } },
         { tag: 'meta', attrs: { property: 'og:type', content: 'website' } },
-        { tag: 'meta', attrs: { property: 'og:site_name', content: 'Wallflux' } },
+        { tag: 'meta', attrs: { property: 'og:site_name', content: 'Lugwall' } },
       ],
       social: [
         {

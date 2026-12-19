@@ -1,12 +1,12 @@
 ---
 title: Mapeo de paleta
-description: Cómo deriva Wallflux las asignaciones clara y oscura y el compañero base16.
+description: Cómo deriva Lugwall las asignaciones clara y oscura y el compañero base16.
 ---
 
 El motor de color produce dos asignaciones (oscura y clara) a partir de un color
 fuente, además de un compañero base16 de 16 ranuras. Esta página documenta cómo se
 deriva cada valor, para que quien escribe una plantilla sepa qué esperar. El mismo
-documento se exporta a `~/.cache/wallflux/palette.json` y se usa como contexto de
+documento se exporta a `~/.cache/lugwall/palette.json` y se usa como contexto de
 las plantillas.
 
 ## Color fuente

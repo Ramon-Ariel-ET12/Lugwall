@@ -1,18 +1,18 @@
 # Agent guide
 
-This repository contains the Wallflux Rust workspace, its source-code
+This repository contains the Lugwall Rust workspace, its source-code
 documentation in `docs/`, and its release documentation site in `web/`. Read
 this file before changing any of them.
 
 ## Repository map
 
-- `crates/wallflux-core` — configuration, XDG paths, media classification.
-- `crates/wallflux-wallpaper` — assignments, decoding, transitions, playback,
+- `crates/lugwall-core` — configuration, XDG paths, media classification.
+- `crates/lugwall-wallpaper` — assignments, decoding, transitions, playback,
   workspace watcher, layer-shell backend.
-- `crates/wallflux-gpu` — optional Vulkan renderer (`ash`, loaded at runtime).
-- `crates/wallflux-colors` — extraction, palettes, palette JSON, cache, template
+- `crates/lugwall-gpu` — optional Vulkan renderer (`ash`, loaded at runtime).
+- `crates/lugwall-colors` — extraction, palettes, palette JSON, cache, template
   engine and catalog.
-- `crates/wallflux` — application layer: workflow, daemon, IPC, state, CLI.
+- `crates/lugwall` — application layer: workflow, daemon, IPC, state, CLI.
 - `assets/templates/` — default template examples installed system-wide.
 - `docs/` — source-code documentation for contributors (plain Markdown:
   crate internals, architecture, invariants, testing, extension recipes).
@@ -108,9 +108,9 @@ bun run docs:preview
 
 ## Packaging and deployment
 
-- `packaging/release.sh` and `packaging/aur/wallflux-git/PKGBUILD` install the
+- `packaging/release.sh` and `packaging/aur/lugwall-git/PKGBUILD` install the
   release documentation sources from `web/src/content/docs/` into
-  `/usr/share/doc/wallflux/docs/`. If the content directory moves, update both.
+  `/usr/share/doc/lugwall/docs/`. If the content directory moves, update both.
 - The documentation workflow builds `web/` and deploys `web/dist/`.
 - The documentation workflow is `.github/workflows/docs.yml`. It builds with
   Bun, validates pull requests and deploys `master` to GitHub Pages. The base

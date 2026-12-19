@@ -1,5 +1,5 @@
-/* Wallflux palettes for GTK 3 — {{ mode }}. Source: {{ image }} */
-/* Installed by `wallflux template init`; edit your copy freely. */
+/* Lugwall palettes for GTK 3 — {{ mode }}. Source: {{ image }} */
+/* Installed by `lugwall template init`; edit your copy freely. */
 @define-color background {{ colors.background.hex }};
 @define-color foreground {{ colors.on_background.hex }};
 @define-color primary {{ colors.primary.hex }};

@@ -3,7 +3,7 @@ title: Plantillas
 description: Renderiza plantillas de texto desde la paleta generada, con hooks, filtros y un catálogo de usuario/sistema.
 ---
 
-Una plantilla es un archivo de texto UTF-8 con palabras clave `{{ … }}`. Wallflux
+Una plantilla es un archivo de texto UTF-8 con palabras clave `{{ … }}`. Lugwall
 las resuelve contra la paleta generada y escribe el resultado en el destino
 declarado en `config.toml`. No hay una lista de destinos conocidos: una hoja de
 estilos GTK, una hoja de estilos de una barra, una paleta de terminal, una
@@ -157,11 +157,11 @@ Los hooks también pueden usar el contexto de la plantilla:
 `post_hook = "hyprctl keyword general:col.active_border 'rgba({{ colors.primary.hex_stripped }}ee)'"`.
 
 `{{ image }}` y `{{ wallpaper }}` se sustituyen como expansiones de las
-variables de entorno `WALLFLUX_IMAGE` / `WALLFLUX_WALLPAPER`, nunca insertadas en
+variables de entorno `LUGWALL_IMAGE` / `LUGWALL_WALLPAPER`, nunca insertadas en
 el código de shell, así que un nombre con comillas, `$()`, acentos graves, puntos
 y coma, espacios o saltos de línea no puede ejecutar comandos (tampoco dentro de
 un heredoc). Las rutas también están disponibles como
-`$WALLFLUX_IMAGE`/`$WALLFLUX_WALLPAPER` en los hooks. Para otros valores no
+`$LUGWALL_IMAGE`/`$LUGWALL_WALLPAPER` en los hooks. Para otros valores no
 confiables usa el filtro `shell_quote`, por ejemplo `{{ value | shell_quote }}`.
 
 :::note
@@ -170,7 +170,7 @@ de recarga no cuesta nada si el fondo no cambia. Un hook que falla se informa
 (componente `hooks`, `ok: false`) y hace fallar la pasada de tema.
 :::
 
-La publicación del tema es transaccional. Wallflux renderiza y resuelve todas las
+La publicación del tema es transaccional. Lugwall renderiza y resuelve todas las
 entradas primero, prepara los archivos cambiados (incluido `palette.json`) en sus
 directorios de destino y después los publica en orden con los hooks pre/post. Un
 error de renderizado, un hook fallido o un error de publicación revierte todos
@@ -198,7 +198,7 @@ se puede renderizar desde otra entrada, pero nunca se escribe:
 [templates.css_vars]
 
 [templates.panel]
-output_path = "~/.cache/wallflux/panel.scss"
+output_path = "~/.cache/lugwall/panel.scss"
 ```
 
 ```text
@@ -210,24 +210,24 @@ output_path = "~/.cache/wallflux/panel.scss"
 ```text
 input_path configurado
     ↓ si el archivo desapareció / no está definido
-~/.config/wallflux/templates/<name>[.<ext>]         (tu copia)
+~/.config/lugwall/templates/<name>[.<ext>]         (tu copia)
     ↓ si falta
-/usr/local/share/wallflux/templates/<name>[.<ext>]  ($XDG_DATA_DIRS)
+/usr/local/share/lugwall/templates/<name>[.<ext>]  ($XDG_DATA_DIRS)
     ↓ si falta
-/usr/share/wallflux/templates/<name>[.<ext>]
+/usr/share/lugwall/templates/<name>[.<ext>]
     ↓ si falta
 un error claro que nombra cada directorio probado
 ```
 
 - El paquete instala 17 ejemplos por defecto en
-  `/usr/share/wallflux/templates/`: GTK 3/4 (`gtk3.css`, `gtk4.css`), Qt
+  `/usr/share/lugwall/templates/`: GTK 3/4 (`gtk3.css`, `gtk4.css`), Qt
   (`qt5ct.conf`, `qt6ct.conf`), KDE (`kde.colors`), la paleta Lua de Hyprland
   (`hypr_lua.lua`), una barra (`waybar.css`), terminales (`kitty.conf`, `foot.ini`,
   `alacritty.toml`), multiplexores (`zellij.kdl`, `tmux.conf`), una paleta de
   shell (`shell.scss`), variables CSS (`css_vars.css`), una paleta JSON
   (`palette.json`) y descriptores de metadatos (`cursor.theme`, `index.theme`).
   Son archivos normales: léelos, cópialos, edítalos.
-- `wallflux template init` copia los ejemplos del sistema a tu directorio de
+- `lugwall template init` copia los ejemplos del sistema a tu directorio de
   plantillas. Los archivos existentes **nunca** se sobrescriben (`--force` sí lo
   hace). El demonio hace lo mismo una vez, cuando el directorio de plantillas del
   usuario todavía no existe, para que una instalación nueva tenga algo que
@@ -235,30 +235,30 @@ un error claro que nombra cada directorio probado
 - Borrar tu copia es seguro: el siguiente renderizado vuelve al ejemplo del
   sistema. Un `input_path` explícito ausente también recurre a la búsqueda por el
   nombre de la entrada.
-- `wallflux template restore <name>` devuelve un ejemplo por defecto sobre tu
+- `lugwall template restore <name>` devuelve un ejemplo por defecto sobre tu
   copia; `<name>` puede ser el nombre de la entrada (`gtk3`) o el del archivo
   (`gtk3.css`).
 - Un archivo ausente hace fallar toda la pasada de publicación: no se escribe
   nada y los archivos ya preparados para reemplazo se revierten.
 
-`wallflux template list` muestra cada entrada configurada, el archivo al que se
+`lugwall template list` muestra cada entrada configurada, el archivo al que se
 resolvió, de dónde vino (`explicit`, `user`, `system`) y por qué una entrada no
 puede renderizarse (`--defaults` también lista los ejemplos del sistema
 disponibles).
 
 ## Renderizar desde una paleta existente
 
-La paleta se exporta a `~/.cache/wallflux/palette.json` en cada cadena. Ese
+La paleta se exporta a `~/.cache/lugwall/palette.json` en cada cadena. Ese
 documento es exactamente el contexto de las plantillas, así que se puede editar o
 copiar y usar sin el fondo de pantalla:
 
 ```bash
-wallflux palette generate ~/walls/hero.jpg     # extrae, exporta, renderiza
-wallflux palette render 'bg={{ colors.background.hex }}'
-wallflux template render                       # vuelve a renderizar desde palette.json
-wallflux template render gtk3 --palette /tmp/palette.json
+lugwall palette generate ~/walls/hero.jpg     # extrae, exporta, renderiza
+lugwall palette render 'bg={{ colors.background.hex }}'
+lugwall template render                       # vuelve a renderizar desde palette.json
+lugwall template render gtk3 --palette /tmp/palette.json
 ```
 
-`wallflux palette generate` tiene las opciones complementarias: `--color '#rrggbb'`
+`lugwall palette generate` tiene las opciones complementarias: `--color '#rrggbb'`
 en lugar de una imagen, `--mode auto|dark|light`, `--no-cache` y `--no-templates`
 para terminar después de exportar el JSON.

@@ -3,7 +3,7 @@ title: Limitaciones
 description: "Fronteras actuales: compatibilidad con compositores, herramientas opcionales, una paleta a la vez y alcance de la verificación."
 ---
 
-Lo que Wallflux no afirma y dónde se detuvo la verificación. Nada de esto es un
+Lo que Lugwall no afirma y dónde se detuvo la verificación. Nada de esto es un
 plan; es la frontera actual.
 
 ## Compositor y reproducción
@@ -12,15 +12,15 @@ plan; es la frontera actual.
   `zwlr_layer_shell_v1`).** La característica `live` está activada en la
   compilación empaquetada. Sin ella (o sin compositor) el demonio funciona en modo
   degradado: las asignaciones, las paletas, la exportación JSON y las plantillas
-  funcionan, pero nada llega a la pantalla. `wallflux status` informa `degraded` y
+  funcionan, pero nada llega a la pantalla. `lugwall status` informa `degraded` y
   el backend del fondo.
 - **El seguimiento de espacios de trabajo es específico de Hyprland.** El
   observador lee
   `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock` y procesa
   eventos `focusedmon`/`workspace`/`moveworkspace`/`monitor*`/`createworkspace`.
-  En otro compositor, asigna por monitor/espacio explícitamente (`wallflux set`) y
+  En otro compositor, asigna por monitor/espacio explícitamente (`lugwall set`) y
   se mantendrán aplicados; solo se pierde el cambio automático.
-- **Los fondos animados necesitan `mpvpaper`.** Wallflux no decodifica vídeo: entrega
+- **Los fondos animados necesitan `mpvpaper`.** Lugwall no decodifica vídeo: entrega
   el archivo al reproductor, una instancia por monitor, y une el cambio con un
   fotograma póster. Sin `mpvpaper`, una asignación animada es un error informado
   por el motor de fondos (los fondos estáticos no se ven afectados).
@@ -70,21 +70,21 @@ plan; es la frontera actual.
 
 ## Color y temas
 
-- **La paleta es una construcción propia de estilo Material de Wallflux**, no una
+- **La paleta es una construcción propia de estilo Material de Lugwall**, no una
   reproducción byte a byte de Material You ni de otra herramienta. Los roles,
   rangos y el mapeo base16 están documentados en [Mapeo de paleta](../../guides/palette/).
-- **Wallflux escribe archivos; no recarga aplicaciones.** Un `post_hook` es la
+- **Lugwall escribe archivos; no recarga aplicaciones.** Un `post_hook` es la
   forma de decirle a una barra, terminal o compositor que vuelva a leer sus
   colores. Qué archivo lee un programa y si necesita una señal de recarga depende
   de la entrada que escribas.
 - **No se generan temas de iconos ni de cursores.** Un tema de cursor o iconos es
   arte, no una paleta; los ejemplos `cursor.theme`/`index.theme` incluidos solo
   registran los colores de la paleta como metadatos.
-- **No se escribe la preferencia claro/oscuro del sistema.** Wallflux usaba
+- **No se escribe la preferencia claro/oscuro del sistema.** Lugwall usaba
   `gsettings`; esa integración desapareció con el resto del código específico de
   escritorio. Escribe la preferencia tú mismo con una plantilla, o deja que las
   herramientas de la sesión lo hagan (el override de `theme set` solo decide qué
-  asignación publica Wallflux).
+  asignación publica Lugwall).
 
 ## Concurrencia y múltiples escritores
 
@@ -92,8 +92,8 @@ plan; es la frontera actual.
   arranque y `theme set` se serializan en un bloqueo de publicación, así que
   `palette.json`, los archivos renderizados y la paleta en memoria del demonio no
   pueden describir fondos distintos.
-- **La CLI puede escribir mientras el demonio se ejecuta.** `wallflux palette
-  generate` y `wallflux template render` escriben `palette.json` y las salidas de
+- **La CLI puede escribir mientras el demonio se ejecuta.** `lugwall palette
+  generate` y `lugwall template render` escriben `palette.json` y las salidas de
   plantillas desde el proceso de quien llama; el bloqueo del demonio no cubre un
   segundo proceso. Los dos se sobrescribirían con la paleta del último escritor (y
   podrían ejecutar un hook dos veces). Usa uno u otro cuando haya una cadena en
@@ -108,7 +108,7 @@ plan; es la frontera actual.
   6 s a un pintado en curso (el tiempo de espera del fence Vulkan es 5 s) y
   después detiene los reproductores externos; un
   pintado bloqueado se omite, así que no queda ningún reproductor huérfano. El socket se enlaza antes del primer
-  pintado, pero `wallflux daemon run` publica la disponibilidad solo después de que
+  pintado, pero `lugwall daemon run` publica la disponibilidad solo después de que
   terminen la paleta y el pintado iniciales (con un límite de 10 s); una cadena más
   lenta continúa en segundo plano.
 
@@ -122,13 +122,13 @@ plan; es la frontera actual.
   override de variante, la atribución de espacios de trabajo y los comandos
   locales de la CLI.
 - Cada plantilla incluida se renderiza en CI contra una paleta real
-  (`crates/wallflux-colors/tests/shipped_templates.rs`), así que una errata en el
+  (`crates/lugwall-colors/tests/shipped_templates.rs`), así que una errata en el
   conjunto por defecto no puede publicarse.
 - La equivalencia CPU/GPU está cubierta por pruebas condicionadas al hardware:
   `gpu_correctness` comprueba escala (ampliación Lanczos3, reducción Triangle,
   recorte, tamaños impares y un caso 1080p), todos los efectos y direcciones,
   curvas de suavizado, manejo de alfa, extremos exactos y máscaras de círculo
-  exactas en varios tamaños/progresos; las pruebas de `wallflux-gpu` cubren ida y
+  exactas en varios tamaños/progresos; las pruebas de `lugwall-gpu` cubren ida y
   vuelta de modificadores DMA-BUF, entradas inválidas, texturas de otro
   dispositivo/alias, lectura concurrente, errores de pérdida de dispositivo y
   ciclo de vida de recursos; las pruebas unitarias de `live.rs` cubren el conteo

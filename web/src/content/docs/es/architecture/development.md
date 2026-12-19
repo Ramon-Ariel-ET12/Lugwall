@@ -3,7 +3,7 @@ title: Desarrollo
 description: Compila, prueba y mide el workspace Rust, y entiende la CI y el empaquetado AUR.
 ---
 
-Esta página cubre el trabajo sobre el código de Wallflux: la cadena de
+Esta página cubre el trabajo sobre el código de Lugwall: la cadena de
 herramientas, los comandos de compilación y prueba, los benchmarks y cómo se
 producen los paquetes de Arch.
 
@@ -13,25 +13,25 @@ producen los paquetes de Arch.
 Cargo.toml               manifiesto del workspace (rust-version = 1.88)
 Cargo.lock               lockfile versionado
 crates/
-  wallflux-core          configuración, rutas XDG, clasificación de medios
-  wallflux-wallpaper     asignaciones, decodificación, transiciones, reproductor, layer-shell
-  wallflux-gpu           renderizador Vulkan opcional (ash, cargado dinámicamente)
-  wallflux-colors        extracción, paletas, JSON, caché, plantillas + catálogo
-  wallflux               capa de aplicación: flujo, demonio, IPC, CLI
+  lugwall-core          configuración, rutas XDG, clasificación de medios
+  lugwall-wallpaper     asignaciones, decodificación, transiciones, reproductor, layer-shell
+  lugwall-gpu           renderizador Vulkan opcional (ash, cargado dinámicamente)
+  lugwall-colors        extracción, paletas, JSON, caché, plantillas + catálogo
+  lugwall               capa de aplicación: flujo, demonio, IPC, CLI
 assets/templates/        17 ejemplos de plantillas por defecto
 packaging/
   config.toml.example    referencia de configuración totalmente comentada
-  wallflux.service       unidad de usuario de systemd
-  release.sh             construye el archivo de publicación wallflux-bin
-  aur/{wallflux-bin,wallflux-git}/
+  lugwall.service       unidad de usuario de systemd
+  release.sh             construye el archivo de publicación lugwall-bin
+  aur/{lugwall-bin,lugwall-git}/
 docs/                    documentación del código fuente para colaboradores (Markdown)
 web/                     sitio de documentación de versiones (este sitio)
 CHANGELOG.md             fuente de verdad del registro de cambios
 ```
 
 La dirección de dependencias es en un solo sentido: los motores dependen de
-`wallflux-core`, la capa de aplicación enlaza ambos motores y solo
-`wallflux-wallpaper` usa el crate opcional `wallflux-gpu`. Consulta
+`lugwall-core`, la capa de aplicación enlaza ambos motores y solo
+`lugwall-wallpaper` usa el crate opcional `lugwall-gpu`. Consulta
 [Visión general del sistema](../overview/) y
 [Decisiones de diseño](../decisions/).
 
@@ -44,18 +44,18 @@ Requisitos:
   tiempo de compilación: `wayland-client` es Rust puro y `ash` carga
   `libvulkan.so.1` en tiempo de ejecución.
 
-Características del crate `wallflux`:
+Características del crate `lugwall`:
 
 | Característica | Compila | Uso |
 |---|---|---|
-| por defecto | un único ejecutable `wallflux` | asignaciones, paletas, plantillas; sin salida al compositor |
+| por defecto | un único ejecutable `lugwall` | asignaciones, paletas, plantillas; sin salida al compositor |
 | `live` | backend layer-shell y soporte GPU | compilaciones empaquetadas y uso Wayland en vivo |
 | `gpu` | renderizado GPU y lectura de vuelta sin cabecera | compilaciones solo GPU y pruebas |
 
 ```bash
 cargo build --workspace                     # único ejecutable, modo degradado
-cargo build -p wallflux --features live     # + backends layer-shell y GPU en vivo
-cargo build -p wallflux --features gpu      # + renderizador GPU solo (sin cabecera)
+cargo build -p lugwall --features live     # + backends layer-shell y GPU en vivo
+cargo build -p lugwall --features gpu      # + renderizador GPU solo (sin cabecera)
 ```
 
 Una compilación sin `live` sigue guardando asignaciones, generando paletas,
@@ -72,7 +72,7 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace
-cargo test --locked -p wallflux-colors --test shipped_templates
+cargo test --locked -p lugwall-colors --test shipped_templates
 cargo test --locked --workspace --all-features
 cargo build --workspace --release --locked
 ```
@@ -81,17 +81,17 @@ La suite es hermética: las pruebas usan raíces temporales de `HOME`/XDG, un
 `PATH` simulado y un socket de compositor falso, así que no necesitan compositor
 ni red. Lo más destacado:
 
-- `crates/wallflux-colors/tests/shipped_templates.rs` renderiza cada archivo de
+- `crates/lugwall-colors/tests/shipped_templates.rs` renderiza cada archivo de
   `assets/templates/` contra una paleta real y valida el ejemplo JSON, así que
   una plantilla por defecto rota hace fallar la CI.
-- `crates/wallflux-wallpaper/tests/gpu_correctness.rs` y `engine_graphics.rs`
+- `crates/lugwall-wallpaper/tests/gpu_correctness.rs` y `engine_graphics.rs`
   comparan el escalado y todos los efectos de transición entre CPU y GPU, y el
   comportamiento de respaldo; las pruebas condicionadas al hardware se omiten
   limpiamente cuando no hay una GPU física.
-- `crates/wallflux-gpu/tests/smoke.rs` cubre el envoltorio Vulkan (carga,
+- `crates/lugwall-gpu/tests/smoke.rs` cubre el envoltorio Vulkan (carga,
   selección de dispositivo, ciclo de vida de recursos) en un entorno sin
   cabecera.
-- `crates/wallflux/tests/integration.rs` ejercita la cadena del demonio, el orden
+- `crates/lugwall/tests/integration.rs` ejercita la cadena del demonio, el orden
   de IPC, la persistencia del estado y la CLI.
 
 La CI (`.github/workflows/ci.yml`) ejecuta formato, las dos configuraciones de
@@ -104,9 +104,9 @@ clippy, las pruebas anteriores, la comprobación de MSRV 1.88,
 Los benchmarks y la comprobación GPU en vivo son ejemplos del workspace:
 
 ```bash
-cargo run --release -p wallflux-wallpaper --features live,gpu --example graphics_bench
-cargo run --release -p wallflux-wallpaper --example transition_bench
-cargo run --release -p wallflux-colors --example palette_bench
+cargo run --release -p lugwall-wallpaper --features live,gpu --example graphics_bench
+cargo run --release -p lugwall-wallpaper --example transition_bench
+cargo run --release -p lugwall-colors --example palette_bench
 ```
 
 `graphics_bench` requiere `--features gpu` (usa `transition_bench` para un
@@ -114,7 +114,7 @@ benchmark de solo CPU). `live_gpu_smoke` pinta todas las transiciones en una
 salida real y afirma que la presentación DMA-BUF por GPU está activa:
 
 ```bash
-cargo run --release -p wallflux-wallpaper --features live,gpu --example live_gpu_smoke -- DP-1
+cargo run --release -p lugwall-wallpaper --features live,gpu --example live_gpu_smoke -- DP-1
 ```
 
 Necesita un compositor en ejecución y un monitor real; la suite hermética no
@@ -123,23 +123,23 @@ cubre los píxeles físicos en pantalla.
 ## Empaquetado
 
 Dos paquetes del AUR se construyen desde este repositorio. Ambos proporcionan y
-entran en conflicto con `wallflux`.
+entran en conflicto con `lugwall`.
 
-### `wallflux-bin`
+### `lugwall-bin`
 
 `packaging/release.sh` construye el archivo precompilado que consume
-`wallflux-bin`:
+`lugwall-bin`:
 
 - Una versión etiquetada exige un árbol de trabajo limpio y una etiqueta
   `v<version>` existente; compila desde esa etiqueta.
 - `packaging/release.sh --dev` compila desde el checkout actual para las pruebas
   de humo de la CI sin etiqueta.
-- El árbol `/usr` preparado contiene `bin/wallflux`,
-  `lib/systemd/user/wallflux.service`, `share/licenses/wallflux/LICENSE-MIT`,
-  `share/doc/wallflux/` (README, `config.toml.example`, fuentes de documentación
-  y `CHANGELOG.md`) y `share/wallflux/templates/`.
+- El árbol `/usr` preparado contiene `bin/lugwall`,
+  `lib/systemd/user/lugwall.service`, `share/licenses/lugwall/LICENSE-MIT`,
+  `share/doc/lugwall/` (README, `config.toml.example`, fuentes de documentación
+  y `CHANGELOG.md`) y `share/lugwall/templates/`.
 - El script verifica la estructura del archivo y `--version` del binario, y
-  después actualiza la suma de comprobación de `wallflux-bin` y ambos archivos
+  después actualiza la suma de comprobación de `lugwall-bin` y ambos archivos
   `.SRCINFO`.
 
 El `sha256sums` del paquete es `SKIP` para una versión sin publicar; publicar el
@@ -147,26 +147,26 @@ archivo de una etiqueta lo completa. El trabajo release-assets de la CI compara
 el archivo publicado con la suma del PKGBUILD y comprueba que la etiqueta y el
 commit tienen el mismo código fuente fuera de `packaging/`.
 
-### `wallflux-git`
+### `lugwall-git`
 
-`packaging/aur/wallflux-git/PKGBUILD` compila `master` con
-`cargo build --release --locked -p wallflux --features live`, ejecuta las pruebas
+`packaging/aur/lugwall-git/PKGBUILD` compila `master` con
+`cargo build --release --locked -p lugwall --features live`, ejecuta las pruebas
 del workspace e instala la misma estructura (binario, licencia, ejemplo de
 configuración, unidad, documentación y plantillas). Su `pkgver()` recurre a
 `r<count>.g<short-sha>` cuando no hay una etiqueta alcanzable.
 
 ### Unidad de usuario de systemd
 
-`packaging/wallflux.service` se instala pero **no se habilita** en ninguno de los
+`packaging/lugwall.service` se instala pero **no se habilita** en ninguno de los
 dos paquetes. Es `PartOf=graphical-session.target`, pasa `WAYLAND_DISPLAY`,
 `HYPRLAND_INSTANCE_SIGNATURE` y `XDG_RUNTIME_DIR` desde el gestor de usuario y
 ejecuta:
 
 ```ini
-ExecStart=/usr/bin/wallflux __daemon --foreground
+ExecStart=/usr/bin/lugwall __daemon --foreground
 ```
 
-No ejecutes la unidad y `wallflux daemon run` a la vez; consulta
+No ejecutes la unidad y `lugwall daemon run` a la vez; consulta
 [Instalación](../../getting-started/installation/) para la importación de entorno
 necesaria cuando el compositor arranca desde una TTY.
 

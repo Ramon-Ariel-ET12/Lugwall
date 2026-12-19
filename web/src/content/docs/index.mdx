@@ -4,7 +4,7 @@ description: Wallpaper painting, palette extraction and template rendering for W
 editUrl: false
 template: splash
 hero:
-  title: Wallflux
+  title: Lugwall
   tagline: Paint wallpapers, derive a palette from them, and render your own text templates with it.
   image:
     file: ../../assets/hero.svg
@@ -22,7 +22,7 @@ hero:
 import { Card, CardGrid } from '@astrojs/starlight/components';
 import ActivityFeed from '../../components/ActivityFeed.astro';
 
-Wallflux is a wallpaper painter, a palette engine and a template renderer in one
+Lugwall is a wallpaper painter, a palette engine and a template renderer in one
 small Rust tool. It has no built-in theme targets: it writes exactly the files
 you declare in `config.toml`.
 
@@ -133,10 +133,10 @@ wallpaper engine → color palette → palette.json → your templates
 ## Install and paint
 
 ```bash
-paru -S wallflux-bin                 # or wallflux-git
-wallflux daemon run                  # returns once the daemon reports ready
-wallflux set ~/walls/hero.jpg        # paint + palette + JSON + templates
-wallflux status
+paru -S lugwall-bin                 # or lugwall-git
+lugwall daemon run                  # returns once the daemon reports ready
+lugwall set ~/walls/hero.jpg        # paint + palette + JSON + templates
+lugwall status
 ```
 
 Live pixels need Hyprland (or another wlroots compositor with layer-shell).
@@ -144,5 +144,5 @@ Animated wallpapers need `mpvpaper`; a video's first frame needs `ffmpeg`; GPU
 acceleration needs a Vulkan loader and a hardware driver. Everything else works
 without them. Known boundaries are listed in [Limitations](./reference/limitations/).
 
-Next: [install Wallflux](./getting-started/installation/), then follow the
+Next: [install Lugwall](./getting-started/installation/), then follow the
 [quick start](./getting-started/quick-start/).

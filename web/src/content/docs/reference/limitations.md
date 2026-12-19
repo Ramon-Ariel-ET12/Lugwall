@@ -3,7 +3,7 @@ title: Limitations
 description: "Current boundaries: compositor support, optional tools, one palette at a time and verification scope."
 ---
 
-What Wallflux does not claim, and where the verification stopped. Nothing here is
+What Lugwall does not claim, and where the verification stopped. Nothing here is
 a plan; it is the current boundary.
 
 ## Compositor and playback
@@ -12,13 +12,13 @@ a plan; it is the current boundary.
   `zwlr_layer_shell_v1`).** The `live` feature is enabled by the packaged build.
   Without it (or without a compositor) the daemon runs degraded: assignments,
   palettes, the JSON export and templates all work, but nothing reaches the
-  screen. `wallflux status` reports `degraded` and the wallpaper backend.
+  screen. `lugwall status` reports `degraded` and the wallpaper backend.
 - **Workspace-following is Hyprland-specific.** The watcher reads
   `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock` and parses
   `focusedmon`/`workspace`/`moveworkspace`/`monitor*`/`createworkspace` events.
-  On another compositor, assign per monitor/workspace explicitly (`wallflux set`)
+  On another compositor, assign per monitor/workspace explicitly (`lugwall set`)
   and they stay applied; only automatic switching on workspace changes is lost.
-- **Animated wallpapers need `mpvpaper`.** Wallflux does not decode video itself:
+- **Animated wallpapers need `mpvpaper`.** Lugwall does not decode video itself:
   it hands the file to the player, one instance per monitor, and bridges the
   switch with a poster frame. Without `mpvpaper`, an animated assignment is an
   error reported by the wallpaper engine (still wallpapers are unaffected).
@@ -65,21 +65,21 @@ a plan; it is the current boundary.
 
 ## Color and themes
 
-- **The palette is Wallflux's own Material-style construction**, not a
+- **The palette is Lugwall's own Material-style construction**, not a
   byte-for-byte reproduction of Material You or of any other tool. Roles,
   ranges and the base16 mapping are documented in
   [Palette mapping](../../guides/palette/).
-- **Wallflux writes files; it does not reload applications.** A `post_hook` is
+- **Lugwall writes files; it does not reload applications.** A `post_hook` is
   how a bar, terminal or compositor is told to re-read its colors. Which file a
   program reads, and whether it needs a reload signal, is up to the entry you
   write.
 - **Icon and cursor themes are not generated.** A cursor or icon theme is
   artwork, not a palette; the shipped `cursor.theme`/`index.theme` examples only
   record the palette colors as metadata.
-- **The light/dark system preference is not written.** Wallflux used to call
+- **The light/dark system preference is not written.** Lugwall used to call
   `gsettings`; that integration is gone with the other desktop-specific code.
   Write the preference yourself with a template, or let the session's own
-  tooling do it (the `theme set` override only governs which assignment Wallflux
+  tooling do it (the `theme set` override only governs which assignment Lugwall
   publishes).
 
 ## Concurrency and multiple writers
@@ -88,8 +88,8 @@ a plan; it is the current boundary.
   startup pass and `theme set` serialise on a publish lock, so `palette.json`,
   the rendered files and the daemon's in-memory palette cannot describe
   different wallpapers.
-- **The CLI can write while the daemon runs.** `wallflux palette generate` and
-  `wallflux template render` write `palette.json` and the template outputs from
+- **The CLI can write while the daemon runs.** `lugwall palette generate` and
+  `lugwall template render` write `palette.json` and the template outputs from
   the caller's process; the daemon's lock cannot cover a second process. The two
   would overwrite each other with the last writer's palette (and may run a hook
   twice). Use one or the other when a chain is in flight.
@@ -101,7 +101,7 @@ a plan; it is the current boundary.
   flag, cancels active hooks and ffmpeg helpers, waits up to 6 s for a running
   paint (covering the 5 s Vulkan fence timeout), then stops external players; a paint that was blocked is skipped, so no
   player is orphaned. The
-  socket is bound before the first paint, and `wallflux daemon run` reports
+  socket is bound before the first paint, and `lugwall daemon run` reports
   readiness only after the startup palette and paint complete (bounded at 10 s);
   a slower chain continues in the background.
 
@@ -114,13 +114,13 @@ a plan; it is the current boundary.
   restore, the daemon chain, restarts, the variant override, workspace
   attribution and the CLI's local commands.
 - Every shipped template is rendered in CI against a real palette
-  (`crates/wallflux-colors/tests/shipped_templates.rs`), so a typo in the default
+  (`crates/lugwall-colors/tests/shipped_templates.rs`), so a typo in the default
   set cannot ship.
 - CPU/GPU equivalence is covered by hardware-gated tests: `gpu_correctness`
   checks scaling (upscale Lanczos3, downscale Triangle, crop, odd sizes, plus a
   1080p case), every transition effect and direction, easing curves, alpha
   handling, exact endpoints and exact circle masks across sizes/progress;
-  `wallflux-gpu`'s tests cover DMA-BUF modifier round-trips, invalid inputs,
+  `lugwall-gpu`'s tests cover DMA-BUF modifier round-trips, invalid inputs,
   cross-device/aliased textures, concurrent readback, device-loss errors and
   resource lifecycle; `live.rs` unit tests cover implicit/explicit slot
   bookkeeping; `engine_graphics` covers GPU headless paints, multi-monitor CPU

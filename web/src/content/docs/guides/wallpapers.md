@@ -13,17 +13,17 @@ switches through the compositor.
 Every paint stores an assignment, one TOML file per monitor:
 
 ```toml
-# ~/.config/wallflux/wallpapers/DP-1.toml
+# ~/.config/lugwall/wallpapers/DP-1.toml
 [workspaces]
 "1" = "/home/u/walls/hero.jpg"
 "3" = "/home/u/walls/forest.png"
 ```
 
 ```bash
-wallflux set ~/walls/hero.jpg                 # default workspace 1, first monitor
-wallflux set ~/walls/hero.jpg -m DP-1 -w 3    # a specific output and workspace
-wallflux wallpaper get -m DP-1 -w 3
-wallflux wallpaper list
+lugwall set ~/walls/hero.jpg                 # default workspace 1, first monitor
+lugwall set ~/walls/hero.jpg -m DP-1 -w 3    # a specific output and workspace
+lugwall wallpaper get -m DP-1 -w 3
+lugwall wallpaper list
 ```
 
 A workspace with no assignment keeps whatever is already on screen. The daemon
@@ -31,7 +31,7 @@ does not guess another workspace's image, because that would flash the wrong
 wallpaper during a compositor animation.
 
 The assignment directory is `[wallpaper] dir`
-(`$XDG_CONFIG_HOME/wallflux/wallpapers` by default). Writes are atomic.
+(`$XDG_CONFIG_HOME/lugwall/wallpapers` by default). Writes are atomic.
 Programmatic clients can update a whole monitor slot set in one operation with
 the [`wallpaper.set_batch` IPC method](../../reference/ipc/#methods); the CLI
 has no batch verb.
@@ -45,21 +45,21 @@ paint the wallpaper
       → render every configured template
 ```
 
-`wallflux set --wallpaper-only` stops after painting. `--only-if-missing` makes
+`lugwall set --wallpaper-only` stops after painting. `--only-if-missing` makes
 the call a no-op for a workspace that already has an assignment, which is what a
 seeding sweep needs.
 
 :::caution
 A second `set` is a second paint, including the transition. To refresh colors
-after a workspace switch, run `wallflux palette generate`: it regenerates the
+after a workspace switch, run `lugwall palette generate`: it regenerates the
 JSON and templates without painting again.
 :::
 
 ## Previews
 
 ```bash
-wallflux wallpaper preview ~/walls/other.jpg -m DP-1   # not persisted
-wallflux wallpaper preview-clear -m DP-1               # restore the assignment
+lugwall wallpaper preview ~/walls/other.jpg -m DP-1   # not persisted
+lugwall wallpaper preview-clear -m DP-1               # restore the assignment
 ```
 
 ## Transitions
@@ -72,7 +72,7 @@ easing = "ease-out"    # linear | ease-in | ease-out | ease-in-out
 ```
 
 `transition` is the animation of every paint: an explicit `set`, a preview and a
-workspace switch. `wallflux wallpaper transition [NAME]` prints or changes the
+workspace switch. `lugwall wallpaper transition [NAME]` prints or changes the
 running daemon's transition; add `--easing CURVE` (or pass only `--easing`) to
 change the progress curve. Without either option it prints both values, and the
 configuration file is the persistent source.
@@ -109,7 +109,7 @@ The effects are:
   A completed backend call is not proof of compositor presentation or vblank.
 
 :::note
-The compositor already animates a workspace switch. Wallflux animates that
+The compositor already animates a workspace switch. Lugwall animates that
 switch once; the daemon's two post-switch re-asserts are forced cut repaints
 (spaced by `settle / 2`) that correct a frame replaced by the compositor's
 pre-switch snapshot. Duplicate event-driven repaints of a target already showing
@@ -123,21 +123,21 @@ are skipped.
 backend = "auto"   # auto | cpu | gpu
 ```
 
-`WALLFLUX_GRAPHICS_BACKEND` overrides the key. The packaged build includes the
+`LUGWALL_GRAPHICS_BACKEND` overrides the key. The packaged build includes the
 GPU backend; a CPU-only build still renders every effect.
 
 - `auto` selects the GPU only when hardware rendering and DMA-BUF presentation
   (without a CPU round trip) are both available. If no hardware GPU is found, Vulkan is
   missing, the device is a software rasterizer, or the compositor advertises no
   common DMA-BUF format/modifier, the CPU backend runs and the reason is
-  reported in `wallflux status --json` under `graphics.fallback_reason`.
+  reported in `lugwall status --json` under `graphics.fallback_reason`.
 - `cpu` never loads Vulkan and writes frames through `wl_shm` as before.
 - `gpu` requires a hardware GPU. If initialization fails the daemon reports a
   clear error at startup instead of pretending to be accelerated. If the
   compositor lacks a shared DMA-BUF format, the GPU still renders and each
   frame is read back for `wl_shm` presentation; `graphics.presentation` says so.
 
-The backend is selected at daemon startup. `wallflux reload` updates wallpaper,
+The backend is selected at daemon startup. `lugwall reload` updates wallpaper,
 palette and template settings but keeps the running renderer; restart the daemon
 after changing `graphics.backend` or `[wallpaper] dir` (the assignments
 directory is fixed when the engine opens).
@@ -181,7 +181,7 @@ and circle masks are exact.
 
 ### Diagnostics and failures
 
-`wallflux status --json` includes a `graphics` object:
+`lugwall status --json` includes a `graphics` object:
 
 ```json
 {
@@ -206,7 +206,7 @@ and circle masks are exact.
 
 `presentation` is one of `dmabuf (explicit sync)`, `dmabuf (implicit sync)`,
 `wl_shm`, `wl_shm (gpu readback)`, `headless`, or `headless (gpu readback)`.
-The human-readable `wallflux status` prints `graphics: …` with the selected
+The human-readable `lugwall status` prints `graphics: …` with the selected
 renderer and presentation method.
 
 If a GPU render fails after startup (for example device loss), the engine logs
@@ -234,7 +234,7 @@ Allocation and unsupported-modifier failures never abort a paint.
 - If `status` shows `selected: "cpu"` unexpectedly, read `fallback_reason`:
   common causes are a missing Vulkan driver, a software-only device, a
   compositor without `linux-dmabuf`, or no common DRM format modifier.
-- Force the CPU path at any time with `WALLFLUX_GRAPHICS_BACKEND=cpu`.
+- Force the CPU path at any time with `LUGWALL_GRAPHICS_BACKEND=cpu`.
 
 :::note
 Measured on the development machine (Ryzen 5 5600G, Radeon Vega/RADV, Hyprland
@@ -249,9 +249,9 @@ because of submission/synchronisation overhead; `auto` is capability-based
 available. The three benchmark examples are reproducible:
 
 ```bash
-cargo run --release -p wallflux-wallpaper --features live,gpu --example graphics_bench
-cargo run --release -p wallflux-wallpaper --example transition_bench
-cargo run --release -p wallflux-colors --example palette_bench
+cargo run --release -p lugwall-wallpaper --features live,gpu --example graphics_bench
+cargo run --release -p lugwall-wallpaper --example transition_bench
+cargo run --release -p lugwall-colors --example palette_bench
 ```
 :::
 
@@ -261,7 +261,7 @@ With Hyprland, the daemon watches
 `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock` for
 `focusedmon`, `workspace`, `moveworkspace`, `monitor*`, `createworkspace` and
 `destroyworkspace` events, then repaints each monitor for its visible workspace.
-`WALLFLUX_SETTLE_MS` sets the settle window in milliseconds (default `500`); the
+`LUGWALL_SETTLE_MS` sets the settle window in milliseconds (default `500`); the
 two post-switch re-assert passes are spaced by `settle / 2` (default 250 ms).
 Monitor discovery runs `hyprctl monitors -j`, so `hyprctl` must be on `PATH`.
 
@@ -272,7 +272,7 @@ stay applied; only automatic following is lost. See
 ## Animated wallpapers
 
 GIF and video assignments are handed to `mpvpaper`, one instance per monitor.
-Wallflux does not decode video itself. A poster frame bridges the switch, and
+Lugwall does not decode video itself. A poster frame bridges the switch, and
 the palette is extracted from that poster (or the still image).
 
 Without `mpvpaper`, an animated assignment is reported as a wallpaper error;
@@ -282,6 +282,6 @@ still wallpapers are unaffected.
 
 A build without the `live` feature, or a session without a supported compositor,
 still stores assignments, generates palettes and renders templates — nothing
-reaches the screen. `wallflux status` reports `degraded: true` and names the
+reaches the screen. `lugwall status` reports `degraded: true` and names the
 wallpaper backend; the `graphics` block reports the selected renderer and
 presentation method (for example `headless` or `headless (gpu readback)`).

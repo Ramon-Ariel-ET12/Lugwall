@@ -1,6 +1,6 @@
-# Wallflux palette for Alacritty (TOML) — {{ mode }}. Source: {{ image }}
-# Installed by `wallflux template init`. Write it next to your alacritty.toml
-# and `import = ["~/.config/alacritty/wallflux.toml"]` from it.
+# Lugwall palette for Alacritty (TOML) — {{ mode }}. Source: {{ image }}
+# Installed by `lugwall template init`. Write it next to your alacritty.toml
+# and `import = ["~/.config/alacritty/lugwall.toml"]` from it.
 [colors.primary]
 background = "{{ colors.background.hex }}"
 foreground = "{{ colors.on_background.hex }}"

@@ -7,7 +7,7 @@ user-visible behavior or interface changes.
 ## Add a configuration key
 
 1. Add the field to the appropriate section struct in
-   `crates/wallflux-core/src/config.rs` (`WallpaperSection`, `GraphicsSection`,
+   `crates/lugwall-core/src/config.rs` (`WallpaperSection`, `GraphicsSection`,
    `PaletteSection`, `ThemeSection`, `TemplateSection`) with a `Default` value
    in its `impl Default`.
 2. Add validation in `Config::validate` if invalid values must fail; add
@@ -28,34 +28,34 @@ user-visible behavior or interface changes.
    - any guide whose behavior changes (both locales);
    - `CHANGELOG.md` and `web/src/content/docs/es/changelog.md` for user-visible
      changes.
-7. Add tests in `wallflux-core` (defaults, parsing, validation, path/env origin)
+7. Add tests in `lugwall-core` (defaults, parsing, validation, path/env origin)
    and at the consumer (reload/engine behavior).
 
 ## Add a wallpaper transition effect
 
 1. Add a variant to `Effect` in
-   `crates/wallflux-wallpaper/src/transition.rs`; extend `from_name`, `name`,
+   `crates/lugwall-wallpaper/src/transition.rs`; extend `from_name`, `name`,
    `is_instant` and the `NAME`/`NAMES` list used by `Effect::from_name` errors.
 2. Implement rendering in `Transition::render` (`match effect`). If the effect
    needs per-transition setup (buffers/tables), allocate it in
    `Transition::prepare` so the preparation cost stays outside the animation
    clock. Add a direction rule if the effect is directional.
 3. If GPU acceleration is supported:
-   - add the effect to `wallflux-gpu`'s `Effect` and `TransitionSpec` handling;
+   - add the effect to `lugwall-gpu`'s `Effect` and `TransitionSpec` handling;
    - implement the shader branch in
-     `crates/wallflux-gpu/shaders/effects.wgsl` and the descriptor/pipeline
+     `crates/lugwall-gpu/shaders/effects.wgsl` and the descriptor/pipeline
      dispatch in `vk.rs` (keep all `unsafe` there);
    - implement the matching render path in
-     `crates/wallflux-wallpaper/src/gpu_render.rs`;
+     `crates/lugwall-wallpaper/src/gpu_render.rs`;
    - keep CPU and GPU output within one 8-bit level; exact endpoints/masks.
 4. Extend tests:
    - transition unit tests in `transition.rs` (endpoints, monotonic masks,
      direction);
-   - `crates/wallflux-wallpaper/tests/gpu_correctness.rs` for hardware;
+   - `crates/lugwall-wallpaper/tests/gpu_correctness.rs` for hardware;
    - scheduler timing tests if timing semantics change;
    - `examples/transition_bench.rs` effect list;
-   - add names to config parsing tests in `wallflux-core` and CLI transition
-     tests in `wallflux`.
+   - add names to config parsing tests in `lugwall-core` and CLI transition
+     tests in `lugwall`.
 5. Update config/CLI/accepted-value lists in
    `web/src/content/docs/reference/configuration.md`,
    `web/src/content/docs/reference/cli.md`, `web/src/content/docs/guides/wallpapers.md`
@@ -64,12 +64,12 @@ user-visible behavior or interface changes.
 ## Add a template context value or filter
 
 1. Context values are built in `context_json` in
-   `crates/wallflux-colors/src/template/mod.rs`; this document is also
+   `crates/lugwall-colors/src/template/mod.rs`; this document is also
    `palette.json` and must round-trip through `Palette::from_json` when it is
    part of the palette contract. Update `Palette::to_json`/`from_json` if needed.
 2. Filters are registered in `install_filters` in the same module; render
    helpers live in `template/render.rs`. Both configured templates and
-   `render_string` (`wallflux palette render`) and hooks receive the same
+   `render_string` (`lugwall palette render`) and hooks receive the same
    environment.
 3. Preserve strict undefined behavior; do not add silent defaults for missing
    keys.
@@ -82,7 +82,7 @@ user-visible behavior or interface changes.
 ## Add an IPC method or event
 
 1. Add a method name constant to `ipc::methods` (and/or event constant to
-   `ipc::events`) in `crates/wallflux/src/ipc.rs`.
+   `ipc::events`) in `crates/lugwall/src/ipc.rs`.
 2. Implement dispatch in `Daemon::handle` (`daemon.rs`). Validate params and
    return `-32602` for bad request shapes/values; use `-32000` only for engine
    failures with `data.stage` when relevant.
@@ -104,7 +104,7 @@ user-visible behavior or interface changes.
 1. Add a normal UTF-8 text file under `assets/templates/` (natural file name, no
    special extension semantics). The PKGBUILDs and `release.sh` install
    `assets/templates/*`.
-2. The test `crates/wallflux-colors/tests/shipped_templates.rs` renders every
+2. The test `crates/lugwall-colors/tests/shipped_templates.rs` renders every
    file against a real palette and asserts no `{{` remains and a `#` appears;
    `palette.json` is separately validated as JSON. Update those expectations
    only if the example is intentionally different.

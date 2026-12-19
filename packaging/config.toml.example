@@ -1,15 +1,15 @@
-# Wallflux configuration — every key is optional; the values below are the
-# defaults. Wallflux ships templates, not integrations: it renders the files
+# Lugwall configuration — every key is optional; the values below are the
+# defaults. Lugwall ships templates, not integrations: it renders the files
 # *you* declare and knows nothing about GTK, KDE, Qt, Hyprland, a bar or a
 # terminal.
 #
-# Standard location: $XDG_CONFIG_HOME/wallflux/config.toml
-# (~/.config/wallflux/config.toml). Override the path with $WALLFLUX_CONFIG.
+# Standard location: $XDG_CONFIG_HOME/lugwall/config.toml
+# (~/.config/lugwall/config.toml). Override the path with $LUGWALL_CONFIG.
 # Leading ~ in any path is expanded against $HOME; a relative path is resolved
 # against the directory holding this file.
 
 [wallpaper]
-# dir = "~/.config/wallflux/wallpapers"   # default: $XDG_CONFIG_HOME/wallflux/wallpapers
+# dir = "~/.config/lugwall/wallpapers"   # default: $XDG_CONFIG_HOME/lugwall/wallpapers
 preload_threads = 0       # 0 = one per CPU
 transition = "slide"      # slide | fade | zoom | blur | wipe | circle | split | none
                           # (none alias: cut)
@@ -31,7 +31,7 @@ cache = true              # cache by source content; a hit skips decoding
 [theme]
 variant_mode = "auto"     # auto = follow the image brightness
                           # dark | light = force one assignment
-# templates_dir = "~/.config/wallflux/templates"   # default (or $WALLFLUX_TEMPLATES_DIR)
+# templates_dir = "~/.config/lugwall/templates"   # default (or $LUGWALL_TEMPLATES_DIR)
 
 # ===========================================================================
 # Templates — the whole theme layer. One entry per rendered file:
@@ -60,9 +60,9 @@ variant_mode = "auto"     # auto = follow the image brightness
 #   filters: lighten(c, amt) darken(c, amt) mix(a, b, amt) text_on(bg)
 # An undefined variable is an error, so a typo cannot produce a broken file.
 #
-# The same document is written to ~/.cache/wallflux/palette.json:
-#   wallflux palette render '<template>'      render against it, no image read
-#   wallflux template render                  re-render every entry from it
+# The same document is written to ~/.cache/lugwall/palette.json:
+#   lugwall palette render '<template>'      render against it, no image read
+#   lugwall template render                  re-render every entry from it
 #
 # ---------------------------------------------------------------------------
 # Examples — uncomment and adapt. These are NOT active defaults.
@@ -80,16 +80,16 @@ variant_mode = "auto"     # auto = follow the image brightness
 #
 # Qt (qt5ct/qt6ct read the palette from their own config):
 # [templates.qt6ct]
-# output_path = "~/.config/qt6ct/colors/wallflux.conf"
+# output_path = "~/.config/qt6ct/colors/lugwall.conf"
 #
 # KDE colour scheme:
 # [templates.kde]
-# output_path = "~/.local/share/color-schemes/Wallflux.colors"
+# output_path = "~/.local/share/color-schemes/Lugwall.colors"
 #
 # A bar (quickshell, ags, waybar+scss): written in place so the file watcher in
 # the bar reloads it live.
 # [templates.panel_scss]
-# output_path = "~/.cache/wallflux/colors.scss"
+# output_path = "~/.cache/lugwall/colors.scss"
 # in_place = true
 #
 # A JSON palette for a tool that prefers data over stylesheets:
@@ -98,15 +98,15 @@ variant_mode = "auto"     # auto = follow the image brightness
 #
 # Terminal emulators:
 # [templates.kitty]
-# output_path = "~/.config/kitty/wallflux.conf"
+# output_path = "~/.config/kitty/lugwall.conf"
 # post_hook = "pkill -USR1 kitty"
 # [templates.foot]
-# output_path = "~/.config/foot/wallflux.ini"
+# output_path = "~/.config/foot/lugwall.ini"
 # post_hook = "pkill -USR1 foot"
 #
-# zellij theme (select it with `theme "wallflux"` in config.kdl):
+# zellij theme (select it with `theme "lugwall"` in config.kdl):
 # [templates.zellij]
-# output_path = "~/.config/zellij/themes/wallflux.kdl"
+# output_path = "~/.config/zellij/themes/lugwall.kdl"
 #
 # A shared partial, included by other entries with `{% include "css_vars" %}`
 # (no output_path: it is rendered for the include, never written):
@@ -114,9 +114,9 @@ variant_mode = "auto"     # auto = follow the image brightness
 #
 # A CSS variables stylesheet (the same template with a destination):
 # [templates.vars]
-# output_path = "~/.cache/wallflux/vars.css"
+# output_path = "~/.cache/lugwall/vars.css"
 #
 # ===========================================================================
 # Minimal: no templates at all. The color engine still works
-# (`wallflux palette generate ~/wall.jpg`, `wallflux palette render '…'`) and
+# (`lugwall palette generate ~/wall.jpg`, `lugwall palette render '…'`) and
 # the palette JSON is still exported; nothing else needs to exist.

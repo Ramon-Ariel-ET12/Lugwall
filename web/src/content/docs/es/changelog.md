@@ -1,12 +1,12 @@
 ---
 title: Registro de cambios
-description: Historial de versiones de Wallflux, de la más reciente a la más antigua.
+description: Historial de versiones de Lugwall, de la más reciente a la más antigua.
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
 ---
 
-Todos los cambios notables de Wallflux se registran aquí. El formato sigue
+Todos los cambios notables de Lugwall se registran aquí. El formato sigue
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) y el proyecto usa
 [Versionado semántico](https://semver.org/spec/v2.0.0.html).
 
@@ -23,7 +23,7 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   una vez cuando `wallpaper_only` es falso. Informa entradas `applied`/`skipped`
   por asignación y los espacios `rendered`, y es compatible con los clientes
   existentes.
-- Retroalimentación DMA-BUF del compositor (`zwp_linux_dmabuf_v1` v4+): Wallflux
+- Retroalimentación DMA-BUF del compositor (`zwp_linux_dmabuf_v1` v4+): Lugwall
   lee los dispositivos DRM preferidos, la tabla de formatos/modificadores y las
   tranches de preferencia, empareja el dispositivo físico Vulkan mediante
   `VK_EXT_physical_device_drm`, respeta el orden de tranches al elegir un
@@ -41,7 +41,7 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   `split`, junto a `slide`, `fade` y `none`.
 - Una curva de suavizado independiente para las transiciones: `[wallpaper] easing`
   (`linear`, `ease-in`, `ease-out` por defecto, `ease-in-out`), sobrescribible con
-  `WALLFLUX_EASING` o en ejecución con `wallflux wallpaper transition --easing` y
+  `LUGWALL_EASING` o en ejecución con `lugwall wallpaper transition --easing` y
   el campo `easing` del método IPC `wallpaper.transition`. El valor por defecto
   mantiene el `ease-out` cúbico anterior.
 - Un ejemplo `hypr_lua.lua` para configuraciones de Hyprland 0.5x que usan el
@@ -49,10 +49,10 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 - Un ejemplo `transition_bench` en modo release que mide la preparación y el
   renderizado estable de cada efecto animado a 1080p, 1440p y 4K con fotogramas
   sintéticos. Ejecútalo con
-  `cargo run --release -p wallflux-wallpaper --example transition_bench`.
+  `cargo run --release -p lugwall-wallpaper --example transition_bench`.
 - Renderizado y presentación de fondos acelerados por hardware detrás de un nuevo
   ajuste `[graphics] backend = "auto" | "cpu" | "gpu"` (sobrescribible con
-  `WALLFLUX_GRAPHICS_BACKEND`). El nuevo crate opcional `wallflux-gpu` usa Vulkan
+  `LUGWALL_GRAPHICS_BACKEND`). El nuevo crate opcional `lugwall-gpu` usa Vulkan
   cargado dinámicamente (`ash`) para renderizar el ajuste cover-fit (Lanczos3 /
   Triangle), todos los efectos de transición, la preparación del desenfoque y
   copias de texturas, con todo el `unsafe` de Vulkan aislado detrás de tipos RAII.
@@ -63,7 +63,7 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   y sincronización DMA-BUF implícita en caso contrario. Si no hay un
   formato/modificador común, el renderizado GPU vuelve a lectura `wl_shm`; `auto`
   selecciona el backend CPU en su lugar y registra el motivo.
-- Diagnóstico gráfico en `wallflux status` y en el resultado IPC `status`: un
+- Diagnóstico gráfico en `lugwall status` y en el resultado IPC `status`: un
   nuevo objeto aditivo `graphics` informa backend solicitado/seleccionado, API,
   dispositivo, método de presentación, capacidades y motivo de respaldo. El
   estado legible añade una línea `graphics:`.
@@ -82,12 +82,22 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Cambiado
 
-- `wallflux daemon start`/`restart` reintentan el bloqueo de arranque durante una
-  ventana acotada si el demonio anterior está terminando; `wallflux config path`
-  respeta `--config`; `wallflux status` imprime el backend del fondo; el apagado
+- **Incompatible:** el proyecto se ha renombrado de Wallflux a Lugwall. Todos los
+  identificadores y rutas activos cambian con él: los crates del espacio de
+  trabajo son ahora `lugwall-core`, `lugwall-colors`, `lugwall-wallpaper`,
+  `lugwall-gpu` y `lugwall`; el binario y la CLI son `lugwall`; las rutas de
+  configuración, caché y ejecución usan `lugwall` (`~/.config/lugwall`,
+  `~/.cache/lugwall`, `$XDG_RUNTIME_DIR/lugwall/lugwall.sock`); las variables de
+  entorno usan el prefijo `LUGWALL_*`; y la unidad de usuario y los paquetes de
+  Arch son `lugwall.service`, `lugwall-bin` y `lugwall-git`. Las instalaciones
+  existentes deben mover sus datos y archivos a los nuevos nombres; no se
+  proporcionan alias de compatibilidad.
+- `lugwall daemon start`/`restart` reintentan el bloqueo de arranque durante una
+  ventana acotada si el demonio anterior está terminando; `lugwall config path`
+  respeta `--config`; `lugwall status` imprime el backend del fondo; el apagado
   espera hasta 6 s para unir el hilo de pintado (cubre el fence Vulkan de 5 s) y
   sella el hub de eventos tras el último aviso `stopping`.
-- Los resúmenes de animación con `WALLFLUX_DEBUG=1` ahora informan fotogramas
+- Los resúmenes de animación con `LUGWALL_DEBUG=1` ahora informan fotogramas
   renderizados, llamadas completadas al backend, ranuras omitidas, lateness al
   iniciar el renderizado y tiempos separados de preparación, renderizado,
   llamada al backend y reloj de animación. Las llamadas al backend son envíos,
@@ -97,23 +107,23 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   `switch_transition` añadida en 0.2.2 se ha eliminado; `transition: "none"`
   sigue haciendo un corte.
 
-- `wallflux-wallpaper` renderiza ahora a través de un trait `FrameRenderer`
+- `lugwall-wallpaper` renderiza ahora a través de un trait `FrameRenderer`
   neutral respecto al backend (referencia CPU y adaptador GPU) y comparte los
   fotogramas de entrada de las transiciones sin copia. La característica
   empaquetada `live` activa el soporte GPU; las compilaciones solo CPU siguen
   disponibles y cambiar `graphics.backend` exige reiniciar el demonio
   (`daemon.reload` conserva el renderizador en marcha).
-- `wallflux status` imprime el backend gráfico seleccionado y el método de
+- `lugwall status` imprime el backend gráfico seleccionado y el método de
   presentación; `--json` y la respuesta IPC `status` incluyen el objeto
   `graphics` completo.
 - La extracción de paleta y la decodificación de imágenes estáticas se quedan
   solo en CPU y son compartidas por ambos backends gráficos.
-- Wallflux distribuye ahora un único ejecutable `wallflux`. El demonio sigue
+- Lugwall distribuye ahora un único ejecutable `lugwall`. El demonio sigue
   siendo un proceso independiente en segundo plano y se ejecuta como el modo
-  oculto `wallflux __daemon` lanzado por `wallflux daemon run` (alias `start`) y
-  `wallflux daemon restart`; el binario separado `wallfluxd` ya no se compila ni
+  oculto `lugwall __daemon` lanzado por `lugwall daemon run` (alias `start`) y
+  `lugwall daemon restart`; el binario separado del demonio ya no se compila ni
   se instala. La unidad de usuario ejecuta ahora
-  `/usr/bin/wallflux __daemon --foreground`.
+  `/usr/bin/lugwall __daemon --foreground`.
 
 ### Eliminado
 
@@ -124,7 +134,7 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 - Los hooks de plantilla ya no insertan `{{ image }}`/`{{ wallpaper }}` sin
   procesar en `sh -c`: el renderizado expande esas variables mediante
-  `WALLFLUX_IMAGE`/`WALLFLUX_WALLPAPER` con manejo consciente del contexto de
+  `LUGWALL_IMAGE`/`LUGWALL_WALLPAPER` con manejo consciente del contexto de
   shell (incluidos heredocs y sustituciones de comandos anidadas), y hay un
   filtro `shell_quote` disponible. La salida estándar se drena y descarta con
   captura acotada de errores, los grupos de procesos se cancelan al agotar el
@@ -191,12 +201,12 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   salida; la cancelación de pintados se sigue por monitor.
 - Un cambio de espacio de trabajo ya no desliza el fondo por segunda vez cuando
   la paleta se regenera después del cambio. Los clientes deben refrescar los
-  colores con `wallflux palette generate` en lugar de llamar otra vez a
-  `wallflux set`.
-- `wallflux palette generate` respeta un override persistido con
-  `wallflux theme set`, así que regenerar una paleta no puede cambiar la variante
+  colores con `lugwall palette generate` en lugar de llamar otra vez a
+  `lugwall set`.
+- `lugwall palette generate` respeta un override persistido con
+  `lugwall theme set`, así que regenerar una paleta no puede cambiar la variante
   clara/oscura que se le indicó al demonio.
-- `wallflux daemon run` vuelve después de que terminen la paleta y el pintado
+- `lugwall daemon run` vuelve después de que terminen la paleta y el pintado
   iniciales (con un límite de 10 segundos), así que un cliente que arranca con el
   demonio no puede pintar un respaldo antes del primer pintado del demonio.
 - `--debug` ahora traza `set`, `preview` y `preview-clear`, así que un pintado que
@@ -213,7 +223,7 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   ejecuta `spirv-val --target-env vulkan1.1` sobre el shader generado.
 - El archivo de bloqueo actualiza `serde`, `serde_core` y `serde_derive` de
   1.0.229 (yanked) a 1.0.230.
-- Las sumas de comprobación de `wallflux-bin` vuelven a `SKIP` para un árbol sin
+- Las sumas de comprobación de `lugwall-bin` vuelven a `SKIP` para un árbol sin
   publicar, y el trabajo de recursos de publicación nombra ese error en lugar de
   fallar por una descarga ausente.
 - Los paquetes de Arch listan `vulkan-icd-loader`, `vulkan-radeon`,
@@ -221,7 +231,7 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   opcionales para la aceleración GPU (el respaldo CPU funciona sin ellas);
   `packaging/config.toml.example` documenta `[graphics]`.
 - Los paquetes, recursos de publicación, CI y la unidad de usuario instalan solo
-  `/usr/bin/wallflux`; el ejecutable obsoleto `/usr/bin/wallfluxd` desaparece.
+  `/usr/bin/lugwall`; el ejecutable separado obsoleto desaparece.
 - El sitio de documentación de versiones vive ahora en `web/` y lo compila y
   despliega el flujo de trabajo Docs; `docs/` contiene documentación del código
   fuente para colaboradores y el empaquetado instala las fuentes de
@@ -231,7 +241,7 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Añadido
 
-- `[wallpaper] switch_transition` (y `WALLFLUX_SWITCH_TRANSITION`) para animar los
+- `[wallpaper] switch_transition` (y `LUGWALL_SWITCH_TRANSITION`) para animar los
   repintados por eventos de espacio de trabajo por separado de un `set`
   explícito. Esta opción se eliminó de nuevo en 0.2.3; `transition` impulsa cada
   pintado.
@@ -250,7 +260,7 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   por eventos cortan; un `set` explícito conserva la transición configurada. Una
   prueba de regresión cuenta fotogramas del backend: uno para un cambio, muchos
   para un `set`.
-- `wallflux-git` produce una versión usable en un clon sin etiquetas o superficial
+- `lugwall-git` produce una versión usable en un clon sin etiquetas o superficial
   recurriendo al número de commits en lugar de a un `git describe` vacío.
 
 ### Cambiado
@@ -268,24 +278,24 @@ IPC.
 ### Cambiado
 
 - **Incompatible:** el espacio de trabajo pasa de ocho crates a cuatro:
-  `wallflux-core`, los motores independientes `wallflux-wallpaper` y
-  `wallflux-colors`, y la capa de aplicación `wallflux`.
-- **Incompatible:** `wf_theme` y sus integraciones de escritorio desaparecen.
-  Wallflux ya no aplica temas por sí mismo: una entrada `[templates.<name>]`
-  declara el archivo a renderizar y dónde escribirlo.
+  `lugwall-core`, los motores independientes `lugwall-wallpaper` y
+  `lugwall-colors`, y la capa de aplicación `lugwall`.
+- **Incompatible:** el crate de aplicación de temas de escritorio y sus
+  integraciones desaparecen. Lugwall ya no aplica temas por sí mismo: una
+  entrada `[templates.<name>]` declara el archivo a renderizar y dónde escribirlo.
 - **Incompatible:** se eliminaron los RPC `palette.get`, `palette.render`,
   `theme.apply`, `template.list` y `config.get`. La generación de paletas, la
   exportación JSON, el renderizado de plantillas y la lectura de configuración son
   comandos locales de la CLI.
 - **Incompatible:** se eliminaron `[daemon] autostart_theme` y `[palette] mode`.
   `[theme] variant_mode` es la única decisión claro/oscuro.
-- **Incompatible:** el empaquetado AUR se dividió en `wallflux-bin` (recurso de
-  versión precompilado) y `wallflux-git` (compila `master`). Ambos proporcionan y
-  entran en conflicto con `wallflux`.
-- El demonio solo aceptaba opciones mientras `wallflux` era dueño del ciclo de
+- **Incompatible:** el empaquetado AUR se dividió en `lugwall-bin` (recurso de
+  versión precompilado) y `lugwall-git` (compila `master`). Ambos proporcionan y
+  entran en conflicto con `lugwall`.
+- El demonio solo aceptaba opciones mientras `lugwall` era dueño del ciclo de
   vida (`daemon run`, `daemon restart`, `daemon status`, `daemon stop`). Desde el
   cambio sin publicar del ejecutable único, el demonio se ejecuta como el modo
-  oculto `wallflux __daemon`.
+  oculto `lugwall __daemon`.
 
 ### Añadido
 
@@ -295,12 +305,12 @@ IPC.
 - El catálogo de plantillas con precedencia usuario/sistema, siembra, restauración,
   errores por entrada, hooks y una prueba que renderiza cada plantilla incluida.
 - 17 ejemplos de plantillas por defecto instalados en
-  `/usr/share/wallflux/templates/`.
+  `/usr/share/lugwall/templates/`.
 - Una pasada de arranque del demonio que prepara y pinta el espacio visible, para
   que un reinicio ya no deje el fondo en blanco, además de un bloqueo de
   publicación para que el trabajador, el arranque y `theme set` no se intercalen.
 - `packaging/release.sh` compila y verifica el recurso de publicación, actualiza la
-  suma de comprobación de `wallflux-bin` y ambos archivos `.SRCINFO`, y admite un
+  suma de comprobación de `lugwall-bin` y ambos archivos `.SRCINFO`, y admite un
   modo `--dev` para la CI.
 
 ## [0.1.0] - 2026-12-09
@@ -313,8 +323,8 @@ IPC.
 - Documentación de arquitectura, configuración, IPC, mapeo de paleta,
   integraciones y limitaciones conocidas.
 
-[Sin publicar]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.2...master
-[0.2.2]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.1...v0.2.2
-[0.2.1]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/Ramon-Ariel-ET12/Wallflux/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/Ramon-Ariel-ET12/Wallflux/releases/tag/v0.1.0
+[Sin publicar]: https://github.com/Ramon-Ariel-ET12/Lugwall/compare/v0.2.2...master
+[0.2.2]: https://github.com/Ramon-Ariel-ET12/Lugwall/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/Ramon-Ariel-ET12/Lugwall/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/Ramon-Ariel-ET12/Lugwall/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Ramon-Ariel-ET12/Lugwall/releases/tag/v0.1.0

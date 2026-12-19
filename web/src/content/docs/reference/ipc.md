@@ -7,9 +7,9 @@ Only the commands that need the running daemon are served over IPC. Palette
 generation, JSON export, template rendering and configuration reads are local
 CLI work and have no RPC method.
 
-Socket path: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, mode `0600`. Without an
-absolute `XDG_RUNTIME_DIR` it falls back to `$HOME/.cache/wallflux/wallflux.sock`,
-then to `/run/user/<uid>/wallflux/wallflux.sock` (never a world-writable `/tmp`
+Socket path: `$XDG_RUNTIME_DIR/lugwall/lugwall.sock`, mode `0600`. Without an
+absolute `XDG_RUNTIME_DIR` it falls back to `$HOME/.cache/lugwall/lugwall.sock`,
+then to `/run/user/<uid>/lugwall/lugwall.sock` (never a world-writable `/tmp`
 path). A stale socket file is replaced only when it is owned by the current
 user and no live daemon answers `ping`; non-socket paths and symlinks are
 refused. Connections from another UID are rejected with `SO_PEERCRED`.
@@ -139,5 +139,5 @@ exit, and `{wallpaper, ready|degraded}` when compositor availability changes.
 
 ```bash
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"status","params":{}}' \
-  | socat - "UNIX-CONNECT:$XDG_RUNTIME_DIR/wallflux/wallflux.sock"
+  | socat - "UNIX-CONNECT:$XDG_RUNTIME_DIR/lugwall/lugwall.sock"
 ```

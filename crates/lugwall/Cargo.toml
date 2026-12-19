@@ -1,0 +1,37 @@
+[package]
+name = "lugwall"
+description = "Linux wallpaper, palette and template engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "lugwall"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lugwall"
+path = "src/bin/lugwall.rs"
+
+[features]
+# Live layer-shell presentation, forwarded to the wallpaper engine. Enabled by
+# the packaged build; without it the daemon degrades to assignments + colors.
+live = ["lugwall-wallpaper/live", "lugwall-wallpaper/gpu"]
+# Explicit GPU-only build (headless GPU rendering/readback).
+gpu = ["lugwall-wallpaper/gpu"]
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+thiserror.workspace = true
+libc.workspace = true
+lugwall-core = { path = "../lugwall-core" }
+lugwall-colors = { path = "../lugwall-colors" }
+lugwall-wallpaper = { path = "../lugwall-wallpaper" }
+
+[dev-dependencies]
+# `image` is only used to build wallpaper fixtures for the integration test.
+image.workspace = true

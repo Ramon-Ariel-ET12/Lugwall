@@ -13,17 +13,17 @@ del compositor.
 Cada pintado guarda una asignación, un archivo TOML por monitor:
 
 ```toml
-# ~/.config/wallflux/wallpapers/DP-1.toml
+# ~/.config/lugwall/wallpapers/DP-1.toml
 [workspaces]
 "1" = "/home/u/walls/hero.jpg"
 "3" = "/home/u/walls/forest.png"
 ```
 
 ```bash
-wallflux set ~/walls/hero.jpg                 # espacio 1, primer monitor
-wallflux set ~/walls/hero.jpg -m DP-1 -w 3    # salida y espacio concretos
-wallflux wallpaper get -m DP-1 -w 3
-wallflux wallpaper list
+lugwall set ~/walls/hero.jpg                 # espacio 1, primer monitor
+lugwall set ~/walls/hero.jpg -m DP-1 -w 3    # salida y espacio concretos
+lugwall wallpaper get -m DP-1 -w 3
+lugwall wallpaper list
 ```
 
 Un espacio de trabajo sin asignación conserva lo que ya está en pantalla. El
@@ -31,7 +31,7 @@ demonio no adivina la imagen de otro espacio, porque eso mostraría un fondo
 equivocado durante una animación del compositor.
 
 El directorio de asignaciones es `[wallpaper] dir`
-(`$XDG_CONFIG_HOME/wallflux/wallpapers` por defecto). Las escrituras son atómicas.
+(`$XDG_CONFIG_HOME/lugwall/wallpapers` por defecto). Las escrituras son atómicas.
 Los clientes programáticos pueden actualizar todo el conjunto de espacios de un
 monitor en una sola operación con el
 [método IPC `wallpaper.set_batch`](../../reference/ipc/#métodos); la CLI no tiene
@@ -46,21 +46,21 @@ pinta el fondo
       → renderiza cada plantilla configurada
 ```
 
-`wallflux set --wallpaper-only` termina después de pintar. `--only-if-missing`
+`lugwall set --wallpaper-only` termina después de pintar. `--only-if-missing`
 hace que la llamada no haga nada en un espacio que ya tiene asignación, que es lo
 que necesita un barrido de siembra.
 
 :::caution
 Un segundo `set` es un segundo pintado, incluida la transición. Para actualizar
 los colores después de cambiar de espacio de trabajo, ejecuta
-`wallflux palette generate`: regenera el JSON y las plantillas sin volver a pintar.
+`lugwall palette generate`: regenera el JSON y las plantillas sin volver a pintar.
 :::
 
 ## Previsualizaciones
 
 ```bash
-wallflux wallpaper preview ~/walls/other.jpg -m DP-1   # no se guarda
-wallflux wallpaper preview-clear -m DP-1               # restaura la asignación
+lugwall wallpaper preview ~/walls/other.jpg -m DP-1   # no se guarda
+lugwall wallpaper preview-clear -m DP-1               # restaura la asignación
 ```
 
 ## Transiciones
@@ -73,7 +73,7 @@ easing = "ease-out"    # linear | ease-in | ease-out | ease-in-out
 ```
 
 `transition` es la animación de cada pintado: un `set` explícito, una
-previsualización y un cambio de espacio de trabajo. `wallflux wallpaper transition
+previsualización y un cambio de espacio de trabajo. `lugwall wallpaper transition
 [NAME]` imprime o cambia la transición del demonio en ejecución; añade
 `--easing CURVE` (o pasa solo `--easing`) para cambiar la curva de progreso. Sin
 ninguna de las dos opciones imprime ambos valores, y el archivo de configuración
@@ -116,7 +116,7 @@ completada no demuestra que el compositor la haya presentado ni que haya
 coincidido con un vblank.
 
 :::note
-El compositor ya anima un cambio de espacio de trabajo. Wallflux anima ese
+El compositor ya anima un cambio de espacio de trabajo. Lugwall anima ese
 cambio una vez; las dos reafirmaciones posteriores del demonio son repintados
 forzados con corte (espaciados por `settle / 2`) que corrigen un fotograma
 sustituido por la instantánea previa del compositor. Los repintados duplicados
@@ -130,7 +130,7 @@ por eventos de un destino ya mostrado se omiten.
 backend = "auto"   # auto | cpu | gpu
 ```
 
-`WALLFLUX_GRAPHICS_BACKEND` sobrescribe la clave. La compilación empaquetada
+`LUGWALL_GRAPHICS_BACKEND` sobrescribe la clave. La compilación empaquetada
 incluye el backend GPU; una compilación solo CPU sigue renderizando todos los
 efectos.
 
@@ -138,7 +138,7 @@ efectos.
   por hardware y la presentación DMA-BUF (sin vuelta por CPU). Si no se encuentra una GPU
   física, falta Vulkan, el dispositivo es un rasterizador por software o el
   compositor no anuncia ningún formato/modificador DMA-BUF común, se ejecuta el
-  backend CPU y el motivo se informa en `wallflux status --json` dentro de
+  backend CPU y el motivo se informa en `lugwall status --json` dentro de
   `graphics.fallback_reason`.
 - `cpu` nunca carga Vulkan y escribe fotogramas por `wl_shm` como antes.
 - `gpu` exige una GPU física. Si falla la inicialización, el demonio informa un
@@ -147,7 +147,7 @@ efectos.
   fotograma se lee de vuelta para presentarlo por `wl_shm`;
   `graphics.presentation` lo indica.
 
-El backend se elige al arrancar el demonio. `wallflux reload` actualiza la
+El backend se elige al arrancar el demonio. `lugwall reload` actualiza la
 configuración de fondos, paleta y plantillas pero conserva el renderizador en
 marcha; reinicia el demonio tras cambiar `graphics.backend` o `[wallpaper] dir`
 (el directorio de asignaciones se fija al abrir el motor).
@@ -195,7 +195,7 @@ exactos.
 
 ### Diagnóstico y fallos
 
-`wallflux status --json` incluye un objeto `graphics`:
+`lugwall status --json` incluye un objeto `graphics`:
 
 ```json
 {
@@ -220,7 +220,7 @@ exactos.
 
 `presentation` es uno de `dmabuf (explicit sync)`, `dmabuf (implicit sync)`,
 `wl_shm`, `wl_shm (gpu readback)`, `headless` o `headless (gpu readback)`. El
-`wallflux status` legible imprime `graphics: …` con el renderizador seleccionado
+`lugwall status` legible imprime `graphics: …` con el renderizador seleccionado
 y el método de presentación.
 
 Si un renderizado GPU falla después del arranque (por ejemplo, pérdida del
@@ -251,7 +251,7 @@ pintado.
   `fallback_reason`: las causas habituales son un controlador Vulkan ausente, un
   dispositivo solo software, un compositor sin `linux-dmabuf` o ningún
   modificador de formato DRM común.
-- Fuerza la ruta CPU en cualquier momento con `WALLFLUX_GRAPHICS_BACKEND=cpu`.
+- Fuerza la ruta CPU en cualquier momento con `LUGWALL_GRAPHICS_BACKEND=cpu`.
 
 :::note
 Medido en la máquina de desarrollo (Ryzen 5 5600G, Radeon Vega/RADV, Hyprland
@@ -267,9 +267,9 @@ no en un heurístico de tamaño por carga, y `cpu` sigue disponible. Los tres
 ejemplos de benchmark son reproducibles:
 
 ```bash
-cargo run --release -p wallflux-wallpaper --features live,gpu --example graphics_bench
-cargo run --release -p wallflux-wallpaper --example transition_bench
-cargo run --release -p wallflux-colors --example palette_bench
+cargo run --release -p lugwall-wallpaper --features live,gpu --example graphics_bench
+cargo run --release -p lugwall-wallpaper --example transition_bench
+cargo run --release -p lugwall-colors --example palette_bench
 ```
 :::
 
@@ -279,7 +279,7 @@ Con Hyprland, el demonio observa
 `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock` y reacciona a
 los eventos `focusedmon`, `workspace`, `moveworkspace`, `monitor*`,
 `createworkspace` y `destroyworkspace`; después repinta cada monitor para su
-espacio visible. `WALLFLUX_SETTLE_MS` fija la ventana de asentamiento en
+espacio visible. `LUGWALL_SETTLE_MS` fija la ventana de asentamiento en
 milisegundos (por defecto `500`); las dos pasadas de reafirmación posterior a un
 cambio están espaciadas por `settle / 2` (250 ms por defecto). El descubrimiento
 de monitores ejecuta `hyprctl monitors -j`, así que `hyprctl` debe estar en `PATH`.
@@ -291,7 +291,7 @@ Consulta [Limitaciones](../../reference/limitations/).
 ## Fondos animados
 
 Los fondos GIF y de vídeo se entregan a `mpvpaper`, una instancia por monitor.
-Wallflux no decodifica vídeo por sí mismo. Un fotograma póster une el cambio y la
+Lugwall no decodifica vídeo por sí mismo. Un fotograma póster une el cambio y la
 paleta se extrae de ese póster (o de la imagen estática).
 
 Sin `mpvpaper`, una asignación animada se informa como error del motor de fondos;
@@ -301,7 +301,7 @@ las imágenes estáticas no se ven afectadas.
 
 Una compilación sin la característica `live`, o una sesión sin un compositor
 compatible, sigue guardando asignaciones, generando paletas y renderizando
-plantillas, pero nada llega a la pantalla. `wallflux status` informa
+plantillas, pero nada llega a la pantalla. `lugwall status` informa
 `degraded: true` y nombra el backend del fondo; el bloque `graphics` informa el
 renderizador seleccionado y el método de presentación (por ejemplo `headless` o
 `headless (gpu readback)`).

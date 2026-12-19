@@ -15,11 +15,11 @@ tests. Treat them as review checklist items when changing the implementation.
 
 ## Workspace switching and paint semantics
 
-- An explicit `wallflux set` paints once with the configured `[wallpaper]
+- An explicit `lugwall set` paints once with the configured `[wallpaper]
   transition`.
 - A workspace switch is one paint with the configured transition. The daemon
   then runs **two forced `Effect::Cut` re-assert passes**, spaced by
-  `settle / 2` (250 ms with the default `WALLFLUX_SETTLE_MS = 500`), to correct
+  `settle / 2` (250 ms with the default `LUGWALL_SETTLE_MS = 500`), to correct
   a frame replaced by the compositor's own workspace animation.
 - `Engine::repaint_active(active, None)` (event-driven) skips a target whose
   path and workspace already match `shown` and which is not marked `incomplete`.
@@ -39,7 +39,7 @@ tests. Treat them as review checklist items when changing the implementation.
 
 ## Transitions and timing
 
-- `Effect`, `Easing` and `Transition` live in `wallflux-wallpaper/src/transition.rs`.
+- `Effect`, `Easing` and `Transition` live in `lugwall-wallpaper/src/transition.rs`.
   `Engine` owns the animation loop; effects own pixel work.
 - `Transition::prepare` runs before the animation clock starts. Expensive setup
   (blur buffer, circle/zoom tables) is paid outside the timeline.
@@ -58,7 +58,7 @@ tests. Treat them as review checklist items when changing the implementation.
   `Palette::to_json` writes.
 - Undefined template variables are errors (`UndefinedBehavior::Strict`). A
   missing role or typo must fail rather than render an empty string.
-  `render_string` (`wallflux palette render`) uses the same environment and
+  `render_string` (`lugwall palette render`) uses the same environment and
   filters as configured template rendering.
 - Template entries are ordinary UTF-8 text files; the extension is not
   interpreted. Every configured entry is compiled into one MiniJinja
@@ -69,10 +69,10 @@ tests. Treat them as review checklist items when changing the implementation.
   `_` are allowed. Lookup is exact `<name>` then the first sorted
   `<name>.<ext>`; order is explicit `input_path` (if present) → user dir →
   system dirs. A missing explicit `input_path` falls back to catalog lookup.
-- An empty configuration writes no files: Wallflux has no built-in theme targets.
+- An empty configuration writes no files: Lugwall has no built-in theme targets.
 - Hooks run via `sh -c` only when rendered bytes changed, from the directory
   holding `config.toml`. `{{ image }}`/`{{ wallpaper }}` are shell-safe
-  environment expansions (`$WALLFLUX_IMAGE`/`$WALLFLUX_WALLPAPER`), never raw
+  environment expansions (`$LUGWALL_IMAGE`/`$LUGWALL_WALLPAPER`), never raw
   shell source. Other untrusted values use the `shell_quote` filter.
 - Hook timeout is 10 s with process-group kill, stdout is drained/discarded and
   stderr is capped at 64 KiB. `kill_active` stops running hooks on daemon
@@ -94,8 +94,8 @@ tests. Treat them as review checklist items when changing the implementation.
 ## Engine independence and data ownership
 
 - The wallpaper and color engines must not depend on each other; glue belongs in
-  `crates/wallflux/src/app.rs` or the pipeline/CLI.
-- Wallflux must not encode knowledge of specific desktop technologies (GTK,
+  `crates/lugwall/src/app.rs` or the pipeline/CLI.
+- Lugwall must not encode knowledge of specific desktop technologies (GTK,
   KDE, Qt, bars, terminals). Outputs are declared as `[templates.<name>]`
   entries; defaults live in configuration examples, not compiled tables.
 - Configuration paths resolve relative to the `config.toml` directory (never
@@ -139,7 +139,7 @@ tests. Treat them as review checklist items when changing the implementation.
 - GPU DMA-BUF slots are retired only after compositor release; explicit timeline
   slots stay associated with the session they were committed on; exported FDs
   are `FD_CLOEXEC` and checked. All Vulkan `unsafe` stays in
-  `crates/wallflux-gpu/src/vk.rs`; device calls serialize through one mutex and
+  `crates/lugwall-gpu/src/vk.rs`; device calls serialize through one mutex and
   wait for their fences.
 - CPU and GPU frames must remain within documented tolerances: at most one
   8-bit level difference on scaling/transitions, exact endpoints and circle

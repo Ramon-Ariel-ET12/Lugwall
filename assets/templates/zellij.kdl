@@ -1,9 +1,9 @@
-// Wallflux theme for zellij — {{ mode }}. Source: {{ image }}
-// Installed by `wallflux template init`. Write it to
-// ~/.config/zellij/themes/wallflux.kdl and select it with `theme "wallflux"`.
+// Lugwall theme for zellij — {{ mode }}. Source: {{ image }}
+// Installed by `lugwall template init`. Write it to
+// ~/.config/zellij/themes/lugwall.kdl and select it with `theme "lugwall"`.
 // Colour values must be quoted: zellij rejects a bare hex literal.
 themes {
-    wallflux {
+    lugwall {
         text_unselected {
             base "{{ colors.on_background.hex }}"
             background "{{ colors.background.hex }}"

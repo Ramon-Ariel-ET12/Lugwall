@@ -3,7 +3,7 @@ title: Templates
 description: Render text templates from the generated palette, with hooks, filters and a user/system catalog.
 ---
 
-A template is a UTF-8 text file with `{{ … }}` keywords. Wallflux resolves them
+A template is a UTF-8 text file with `{{ … }}` keywords. Lugwall resolves them
 against the generated palette and writes the result to the destination declared
 in `config.toml`. There is no list of known targets: a GTK stylesheet, a bar
 stylesheet, a terminal palette, a compositor config or a JSON file are all just
@@ -154,10 +154,10 @@ Hooks may use the template context too:
 `post_hook = "hyprctl keyword general:col.active_border 'rgba({{ colors.primary.hex_stripped }}ee)'"`.
 
 `{{ image }}` and `{{ wallpaper }}` are substituted as expansions of the
-environment variables `WALLFLUX_IMAGE` / `WALLFLUX_WALLPAPER`, never spliced into
+environment variables `LUGWALL_IMAGE` / `LUGWALL_WALLPAPER`, never spliced into
 shell source, so a filename containing quotes, `$()`, backticks, semicolons,
 spaces or newlines cannot execute commands (including in a heredoc body). The
-raw paths are also available directly as `$WALLFLUX_IMAGE`/`$WALLFLUX_WALLPAPER`
+raw paths are also available directly as `$LUGWALL_IMAGE`/`$LUGWALL_WALLPAPER`
 in hooks. For other untrusted values use the `shell_quote` filter, e.g.
 `{{ value | shell_quote }}`.
 
@@ -167,7 +167,7 @@ unchanged wallpaper. A failing hook is reported (`hooks` component, `ok: false`)
 and fails the theme pass.
 :::
 
-Theme publishing is transactional. Wallflux renders and resolves every entry
+Theme publishing is transactional. Lugwall renders and resolves every entry
 first, stages changed outputs (including `palette.json`) in their destination
 directories, then publishes them in order with pre-/post-hooks. A render error,
 hook failure or publication error rolls back every file the batch already
@@ -192,7 +192,7 @@ renderable from another entry, but never written:
 [templates.css_vars]
 
 [templates.panel]
-output_path = "~/.cache/wallflux/panel.scss"
+output_path = "~/.cache/lugwall/panel.scss"
 ```
 
 ```text
@@ -204,51 +204,51 @@ output_path = "~/.cache/wallflux/panel.scss"
 ```text
 configured input_path
     ↓ if the file is gone / not set
-~/.config/wallflux/templates/<name>[.<ext>]         (your copy)
+~/.config/lugwall/templates/<name>[.<ext>]         (your copy)
     ↓ if missing
-/usr/local/share/wallflux/templates/<name>[.<ext>]  ($XDG_DATA_DIRS)
+/usr/local/share/lugwall/templates/<name>[.<ext>]  ($XDG_DATA_DIRS)
     ↓ if missing
-/usr/share/wallflux/templates/<name>[.<ext>]
+/usr/share/lugwall/templates/<name>[.<ext>]
     ↓ if missing
 a clear error naming every directory that was tried
 ```
 
 - The package installs 17 default examples in
-  `/usr/share/wallflux/templates/`: GTK 3/4 (`gtk3.css`, `gtk4.css`), Qt
+  `/usr/share/lugwall/templates/`: GTK 3/4 (`gtk3.css`, `gtk4.css`), Qt
   (`qt5ct.conf`, `qt6ct.conf`), KDE (`kde.colors`), Hyprland's Lua palette
   (`hypr_lua.lua`), a bar (`waybar.css`), terminals (`kitty.conf`, `foot.ini`,
   `alacritty.toml`), multiplexers (`zellij.kdl`, `tmux.conf`), a shell palette
   (`shell.scss`), CSS variables (`css_vars.css`), a JSON palette
   (`palette.json`) and metadata descriptors (`cursor.theme`, `index.theme`).
   They are ordinary files: read, copy, edit.
-- `wallflux template init` copies the system examples into your template
+- `lugwall template init` copies the system examples into your template
   directory. Existing files are **never** overwritten (`--force` does). The
   daemon does the same once, when the user template directory does not exist
   yet, so a fresh install has something to customize.
 - Deleting your copy is safe: the next render falls back to the system default.
   A missing explicit `input_path` also falls back by entry name.
-- `wallflux template restore <name>` puts one default back over your copy;
+- `lugwall template restore <name>` puts one default back over your copy;
   `<name>` may be the entry name (`gtk3`) or the file name (`gtk3.css`).
 - A missing file fails the whole publish pass: nothing is written and files
   already staged for replacement are rolled back.
 
-`wallflux template list` shows every configured entry, the file it resolved to,
+`lugwall template list` shows every configured entry, the file it resolved to,
 where that file came from (`explicit`, `user`, `system`) and why an entry cannot
 render (`--defaults` also lists the available system examples).
 
 ## Rendering from an existing palette
 
-The palette is exported to `~/.cache/wallflux/palette.json` on every chain. That
+The palette is exported to `~/.cache/lugwall/palette.json` on every chain. That
 document is exactly the template context, so it can be edited or copied and used
 without the wallpaper:
 
 ```bash
-wallflux palette generate ~/walls/hero.jpg     # extract, export, render
-wallflux palette render 'bg={{ colors.background.hex }}'
-wallflux template render                       # re-render from palette.json
-wallflux template render gtk3 --palette /tmp/palette.json
+lugwall palette generate ~/walls/hero.jpg     # extract, export, render
+lugwall palette render 'bg={{ colors.background.hex }}'
+lugwall template render                       # re-render from palette.json
+lugwall template render gtk3 --palette /tmp/palette.json
 ```
 
-`wallflux palette generate` has the complementary switches: `--color '#rrggbb'`
+`lugwall palette generate` has the complementary switches: `--color '#rrggbb'`
 instead of an image, `--mode auto|dark|light`, `--no-cache`, and `--no-templates`
 to stop after the JSON export.

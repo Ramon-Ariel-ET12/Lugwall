@@ -4,12 +4,12 @@ description: Las restricciones que dieron forma a los límites de crates, los fo
 ---
 
 Estas son las decisiones que explican la forma del código. Cada una indica el
-motivo y la consecuencia que notarás al usar o cambiar Wallflux.
+motivo y la consecuencia que notarás al usar o cambiar Lugwall.
 
 ## Dos motores que no se conocen
 
-**Decisión.** `wallflux-wallpaper` y `wallflux-colors` dependen solo de
-`wallflux-core`. La capa de aplicación `wallflux` es el único crate que enlaza
+**Decisión.** `lugwall-wallpaper` y `lugwall-colors` dependen solo de
+`lugwall-core`. La capa de aplicación `lugwall` es el único crate que enlaza
 ambos.
 
 **Por qué.** El motor de color no tiene conocimiento del escritorio: extrae una
@@ -19,7 +19,7 @@ sin demonio ni compositor, y evita que un fallo de presentación deforme el mode
 de color.
 
 **Consecuencia.** Una función que abarca ambos motores (la cadena fondo → paleta →
-plantillas) pertenece a `wallflux`, no a ninguno de los motores.
+plantillas) pertenece a `lugwall`, no a ninguno de los motores.
 
 ## Los archivos se declaran, nunca se suponen
 
@@ -27,7 +27,7 @@ plantillas) pertenece a `wallflux`, no a ninguno de los motores.
 porque existe una entrada `[templates.<name>]`, y la entrada nombra tanto el origen
 como el destino.
 
-**Por qué.** Wallflux sabe renderizar texto para una paleta; no sabe qué hoja de
+**Por qué.** Lugwall sabe renderizar texto para una paleta; no sabe qué hoja de
 estilos lee una barra, una terminal o un compositor, ni si ese programa necesita
 una señal de recarga. Una tabla compilada de salidas GTK/KDE/Qt codificaría el
 diseño de otra aplicación y quedaría obsoleta.
@@ -41,7 +41,7 @@ lo decide.
 **Decisión.** Las plantillas usan MiniJinja con valores indefinidos estrictos. Una
 variable desconocida hace fallar la entrada con
 `template '<name>': undefined value`. El renderizador de archivos y el de cadenas
-(`wallflux palette render`) comparten el mismo entorno.
+(`lugwall palette render`) comparten el mismo entorno.
 
 **Por qué.** Una cadena vacía silenciosa produce un tema que parece roto sin
 ningún error. Una errata debe fallar antes de sobrescribir un archivo que funciona.
@@ -68,9 +68,9 @@ vuelta.
 
 ## La CLI es dueña del demonio
 
-**Decisión.** `wallflux` es la superficie de comandos, incluidos
+**Decisión.** `lugwall` es la superficie de comandos, incluidos
 `daemon run|restart|status|stop`, y es el único ejecutable. El demonio se ejecuta
-como el mismo ejecutable en un modo oculto `wallflux __daemon` que solo acepta
+como el mismo ejecutable en un modo oculto `lugwall __daemon` que solo acepta
 opciones de transporte y nunca un comando público.
 
 **Por qué.** Una sola interfaz evita dos implementaciones del mismo verbo. Un solo
@@ -78,12 +78,12 @@ ejecutable también elimina un segundo binario que compilar, instalar y mantener
 sincronizado, mientras que el modo oculto sigue haciendo identificable el proceso
 de larga duración en `ps`, `pgrep`, systemd y los registros.
 
-**Consecuencia.** `wallflux daemon run` (alias `start`) lanza el ejecutable actual
-`wallflux` con `__daemon --foreground` y una tubería de disponibilidad, y termina
+**Consecuencia.** `lugwall daemon run` (alias `start`) lanza el ejecutable actual
+`lugwall` con `__daemon --foreground` y una tubería de disponibilidad, y termina
 con el resultado real de arranque del hijo. La disponibilidad se publica después
 de la paleta y el pintado iniciales, con un límite de 10 segundos, así que un
 cliente puede arrancar de inmediato sin repintar sobre el demonio. La unidad de
-usuario ejecuta `/usr/bin/wallflux __daemon --foreground` directamente para que
+usuario ejecuta `/usr/bin/lugwall __daemon --foreground` directamente para que
 systemd supervise el proceso demonio. Ejecuta uno u otro, no ambos.
 
 ## Las superficies se quedan en su hilo creador
@@ -113,7 +113,7 @@ extra. Las reafirmaciones existen para corregir un fotograma que el compositor
 sustituyó por su instantánea anterior; no deben animar.
 
 **Consecuencia.** Los clientes que quieren colores nuevos después de un cambio
-deben llamar a `wallflux palette generate`, no a `wallflux set`. Una transición
+deben llamar a `lugwall palette generate`, no a `lugwall set`. Una transición
 interrumpida por una petición nueva marca el monitor como incompleto para que el
 siguiente repintado no pueda omitirse.
 
@@ -154,8 +154,8 @@ transición en curso de otro monitor.
 
 **Decisión.** El renderizado se divide en un trait `FrameRenderer` neutral
 respecto al backend con dos implementaciones: el renderizador de referencia CPU
-en `wallflux-wallpaper` y un renderizador GPU opcional en el nuevo crate
-`wallflux-gpu`, seleccionado al arrancar el demonio según `[graphics] backend`.
+en `lugwall-wallpaper` y un renderizador GPU opcional en el nuevo crate
+`lugwall-gpu`, seleccionado al arrancar el demonio según `[graphics] backend`.
 La ruta GPU usa Vulkan directo mediante `ash` (cargado dinámicamente en tiempo de
 ejecución) con renderizado headless y presentación `linux-dmabuf`; no usa `wgpu`,
 EGL ni una swapchain.
@@ -170,7 +170,7 @@ sincronización explícita. Vulkan directo con `ash` no necesita bibliotecas del
 sistema en compilación (carga `libvulkan.so.1` dinámicamente y vuelve a CPU si
 falta), expone modificadores de formato DRM y sincronización explícita, y
 mantiene pocas dependencias. Todo el `unsafe` de Vulkan está confinado en
-`wallflux-gpu/src/vk.rs`; los ioctls de syncobj DRM para presentación explícita
+`lugwall-gpu/src/vk.rs`; los ioctls de syncobj DRM para presentación explícita
 viven en un pequeño módulo en `live.rs`. La decodificación y la extracción de
 paleta se quedan en CPU: la paleta trabaja sobre una miniatura de 160 px donde una
 transferencia cuesta más que el cálculo, y la decodificación es la etapa de

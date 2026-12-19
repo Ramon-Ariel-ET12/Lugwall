@@ -1,12 +1,12 @@
 ---
 title: Palette mapping
-description: How Wallflux derives the dark and light assignments and the base16 companion.
+description: How Lugwall derives the dark and light assignments and the base16 companion.
 ---
 
 The color engine produces two assignments (dark and light) from one source color,
 plus a 16-slot base16 companion. This page documents how each value is derived,
 so a template author knows what to expect. The same document is exported to
-`~/.cache/wallflux/palette.json` and used as the template context.
+`~/.cache/lugwall/palette.json` and used as the template context.
 
 ## Source color
 

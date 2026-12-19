@@ -7,9 +7,9 @@ Solo los comandos que necesitan el demonio en ejecución se sirven por IPC. La
 generación de paletas, la exportación JSON, el renderizado de plantillas y la
 lectura de configuración son trabajo local de la CLI y no tienen método RPC.
 
-Ruta del socket: `$XDG_RUNTIME_DIR/wallflux/wallflux.sock`, modo `0600`. Sin un
-`XDG_RUNTIME_DIR` absoluto cae a `$HOME/.cache/wallflux/wallflux.sock` y después
-a `/run/user/<uid>/wallflux/wallflux.sock` (nunca una ruta `/tmp` escribible por
+Ruta del socket: `$XDG_RUNTIME_DIR/lugwall/lugwall.sock`, modo `0600`. Sin un
+`XDG_RUNTIME_DIR` absoluto cae a `$HOME/.cache/lugwall/lugwall.sock` y después
+a `/run/user/<uid>/lugwall/lugwall.sock` (nunca una ruta `/tmp` escribible por
 todos). Un archivo de socket obsoleto solo se reemplaza cuando pertenece al
 usuario actual y ningún demonio vivo responde a `ping`; las rutas que no son
 sockets y los enlaces simbólicos se rechazan. Las conexiones de otro UID se
@@ -144,5 +144,5 @@ cuando cambia la disponibilidad del compositor.
 
 ```bash
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"status","params":{}}' \
-  | socat - "UNIX-CONNECT:$XDG_RUNTIME_DIR/wallflux/wallflux.sock"
+  | socat - "UNIX-CONNECT:$XDG_RUNTIME_DIR/lugwall/lugwall.sock"
 ```

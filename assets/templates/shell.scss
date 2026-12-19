@@ -1,5 +1,5 @@
-// Wallflux SCSS variables for shells and bars — {{ mode }}. Source: {{ image }}
-// Installed by `wallflux template init`. Write it in place (in_place = true) so
+// Lugwall SCSS variables for shells and bars — {{ mode }}. Source: {{ image }}
+// Installed by `lugwall template init`. Write it in place (in_place = true) so
 // a file watcher in the shell reloads it live.
 $background: {{ colors.background.hex }};
 $foreground: {{ colors.on_background.hex }};

@@ -1,4 +1,4 @@
--- Wallflux palette for Hyprland's Lua config — {{ mode }}.
+-- Lugwall palette for Hyprland's Lua config — {{ mode }}.
 -- Source: {{ image }}
 -- Write it to e.g. ~/.config/hypr/generated/color.lua and `require` it from
 -- hyprland.lua. Reload with `hyprctl reload` (see the post_hook example).

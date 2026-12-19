@@ -1,0 +1,15 @@
+[package]
+name = "lugwall-gpu"
+description = "Safe Vulkan GPU rendering backend for Lugwall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ash.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }
