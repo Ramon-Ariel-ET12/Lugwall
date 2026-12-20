@@ -42,6 +42,9 @@ pub struct MpvpaperPlayer {
     pub options: String,
     children:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::process::Child>>>,
+    /// Children that were asked to stop and are reaped by the background
+    /// thread (with SIGTERM -> SIGKILL escalation), never by the paint thread.
+    stopping: std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, std::process::Child)>>>,
     reaper_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reaper: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -51,6 +54,7 @@ impl Default for MpvpaperPlayer {
         Self {
             options: "no-audio --loop --fs --panscan=1.0 --hwdec=auto-safe".into(),
             children: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            stopping: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             reaper_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reaper: std::sync::Mutex::new(None),
         }
@@ -68,6 +72,11 @@ impl Drop for MpvpaperPlayer {
         }
         if let Ok(mut kids) = self.children.lock() {
             for (_, mut child) in kids.drain() {
+                kill_child(&mut child);
+            }
+        }
+        if let Ok(mut stopping) = self.stopping.lock() {
+            for (_, mut child) in stopping.drain(..) {
                 kill_child(&mut child);
             }
         }
@@ -100,13 +109,39 @@ impl MpvpaperPlayer {
                 return;
             }
             let kids = std::sync::Arc::clone(&self.children);
+            let stopping = std::sync::Arc::clone(&self.stopping);
             let stop = std::sync::Arc::clone(&self.reaper_stop);
             let handle = std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     if let Ok(mut map) = kids.lock() {
                         map.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if let Ok(mut pending) = stopping.lock() {
+                        let now = std::time::Instant::now();
+                        let mut idx = 0;
+                        while idx < pending.len() {
+                            let (asked, child) = &mut pending[idx];
+                            let exited = matches!(child.try_wait(), Ok(Some(_)));
+                            if exited {
+                                pending.remove(idx);
+                                continue;
+                            }
+                            if now.saturating_duration_since(*asked)
+                                >= std::time::Duration::from_millis(500)
+                            {
+                                let pid = child.id() as i32;
+                                if pid > 1 {
+                                    #[cfg(unix)]
+                                    unsafe {
+                                        libc::kill(-pid, libc::SIGKILL);
+                                    }
+                                }
+                                let _ = child.kill();
+                            }
+                            idx += 1;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             });
             *slot = Some(handle);
@@ -125,12 +160,26 @@ impl Player for MpvpaperPlayer {
 
     fn stop(&self, monitor: &str) {
         // Only our own child (and the process group we created for it) is
-        // terminated: never kill unrelated mpvpaper instances by name.
-        let mut kids = crate::locks::lock(&self.children);
-        if let Some(mut child) = kids.remove(monitor) {
-            kill_child(&mut child);
+        // terminated: never kill unrelated mpvpaper instances by name. Signal
+        // it and hand it to the reaper so the paint thread never blocks in wait.
+        let removed = {
+            let mut kids = crate::locks::lock(&self.children);
+            kids.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
+            kids.remove(monitor)
+        };
+        if let Some(child) = removed {
+            self.start_reaper();
+            let pid = child.id() as i32;
+            if pid > 1 {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-pid, libc::SIGTERM);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill();
+            crate::locks::lock(&self.stopping).push((std::time::Instant::now(), child));
         }
-        kids.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
     }
 
     fn play(&self, monitor: &str, path: &str) -> Result<(), PlayerError> {

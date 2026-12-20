@@ -50,7 +50,7 @@ stage is reported through the `pipeline.failed` event with `stage:"color"`).
 | `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restores the assignment) |
 | `theme.get` | — | `{variant, override, variant_mode}` |
 | `theme.set` | `{variant: "dark"\|"light"\|"auto"}` | `{variant, applied, resolved, override}` |
-| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, graphics{…}, last_pipeline{…}}` |
+| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, graphics{…}, runtime{…}, last_pipeline{…}}` |
 | `cache.info` | — | `{palette{entries,bytes}, posters{…}, palette_json{path,bytes}, state_bytes}` |
 | `cache.clear` | `{scope: "palette"\|"posters"\|"all"}` | `{removed}` |
 | `daemon.reload` | — | `{ok}` |
@@ -89,6 +89,92 @@ existing field:
 The fields for a CPU selection are present with `api`/`device` as `null` and
 the capabilities `false`. `daemon.reload` does not switch the renderer; restart
 the daemon to apply a changed `graphics.backend`.
+
+`status.runtime` is additive diagnostics for the concurrent transition engine:
+
+```json
+{
+  "counters": {
+    "started_transitions": 12,
+    "completed_transitions": 12,
+    "failed_transitions": 0,
+    "released_transitions": 12,
+    "prepared_requests": 12,
+    "failed_requests": 0,
+    "stale_events": 0,
+    "unmapped_events": 0,
+    "overload_events": 0,
+    "max_concurrent_transitions": 4,
+    "max_pending_requests": 4,
+    "presented_frames": 84,
+    "backpressure_retries": 0,
+    "gpu_fallbacks": 0
+  },
+  "prep_in_flight": 0,
+  "frame_cache_entries": 3,
+  "preloaded_cache_entries": 4,
+  "outputs": {
+    "HDMI-A-1": {
+      "output_id": "HDMI-A-1",
+      "active_transitions": [
+        {
+          "sequence_id": 14,
+          "output_id": "HDMI-A-1",
+          "source_workspace": "4",
+          "destination_workspace": "3",
+          "source_workspace_id": 4,
+          "destination_workspace_id": 3,
+          "source_wallpaper": "/home/u/walls/ws4.jpg",
+          "destination_wallpaper": "/home/u/walls/ws3.jpg",
+          "started_at_ms": 120345,
+          "duration_ms": 200,
+          "current_progress": 0.45,
+          "lifecycle_state": "running",
+          "effect": "slide",
+          "easing": "linear",
+          "direction": "backward",
+          "rendered_frames": 6,
+          "presented_frames": 6,
+          "last_frame_interval_ms": 16.7,
+          "max_frame_interval_ms": 17.1,
+          "request_kind": "workspace"
+        }
+      ],
+      "pending_transitions": 0,
+      "last_received_sequence": 15,
+      "last_activated_sequence": 14,
+      "last_completed_sequence": 13,
+      "requested_workspace": "3",
+      "presented_workspace": "4",
+      "presented_wallpaper": "/home/u/walls/ws4.jpg",
+      "presented_sequence": 13,
+      "incomplete": false,
+      "frame_callback_ready": true,
+      "playing_path": null,
+      "active_peak": 5,
+      "active_render_targets": 2
+    }
+  }
+}
+```
+
+Outputs expose sequence counters, active/pending counts, presented
+workspace/wallpaper/sequence, frame-callback readiness, player path, peak
+concurrency and active render target count. Every active transition exposes its
+immutable identity (sequence, output, source/destination workspace and paths),
+start time, duration, progress, lifecycle state (`created`, `running`,
+`completed`, `released`, or exceptional `failed`), effect/easing/direction,
+frame counts and frame-interval diagnostics. Counters let clients distinguish
+preparation failures, overloaded pending queues and GPU fallbacks from active
+animation progress. `started_transitions`/`completed_transitions`/
+`released_transitions` balance once an output settles; started transitions are
+never cancelled by newer workspace events.
+
+Workspace events are assigned monotonic sequence ids at ingestion and admitted in
+that order per output even when preparation finishes out of order. A `4 → 3 → 4`
+burst runs both transitions concurrently and settles on workspace 4's wallpaper;
+`wallpaper.changed`/`palette.changed` are published for the newest committed
+destination, never for an older late completion.
 
 `wallpaper.set` with `wallpaper_only` paints and assigns without generating a
 palette or rendering templates, and publishes no `palette.changed` /

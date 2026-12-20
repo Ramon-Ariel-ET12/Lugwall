@@ -100,55 +100,111 @@ segundos al hilo de pintado (cubre el fence Vulkan de 5 s), después detiene los
 reproductores externos y sella el hub de eventos con el último aviso
 `stopping`.
 
-## Una animación por cambio de espacio de trabajo
+## Espacios secuenciales, transiciones concurrentes
 
-**Decisión.** Un cambio anima una vez, con la `[wallpaper] transition`
-configurada. Las dos reafirmaciones posteriores del demonio son cortes forzados
-(espaciados por `settle / 2`); los repintados duplicados por eventos de un destino
-ya mostrado se omiten.
+**Decisión.** Cada evento de espacio se captura al llegar como una instantánea
+inmutable con secuencia monótona, salida, id de espacio capturado e identidad de
+preparación. Por salida, la activación sigue el orden de secuencia de los eventos
+incluso si la preparación asíncrona termina en otro orden. Una vez admitida,
+cada transición tiene instantáneas inmutables de origen/destino, su propio reloj
+de tiempo transcurrido y un ciclo explícito `Created → Running → Completed →
+Released`. Un evento nuevo nunca cancela, reinicia ni sobrescribe una transición
+activa; hasta 16 transiciones pueden ejecutarse a la vez en una salida, con hasta
+64 peticiones pendientes ordenadas.
 
-**Por qué.** El compositor ya anima el cambio. Un segundo pintado completo repite
-la transición después de que el espacio cambió, y se percibe como un deslizamiento
-extra. Las reafirmaciones existen para corregir un fotograma que el compositor
-sustituyó por su instantánea anterior; no deben animar.
+**Por qué.** Los fallos reportados venían de acoplar el estado de animación a la
+petición de espacio más reciente: cambios rápidos se cancelaban entre sí, un hilo
+de pintado bloqueado serializaba trabajo ajeno y una consulta tardía del espacio
+activo podía sustituir la identidad de una ráfaga `4 → 3 → 4`. La admisión
+ordenada y ciclos independientes mantienen correcto el orden lógico mientras las
+animaciones se solapan. Los fallos de preparación conservan su identidad original
+y nunca pintan medios de otro espacio.
 
-**Consecuencia.** Los clientes que quieren colores nuevos después de un cambio
-deben llamar a `lugwall palette generate`, no a `lugwall set`. Una transición
-interrumpida por una petición nueva marca el monitor como incompleto para que el
-siguiente repintado no pueda omitirse.
+**Consecuencia.** Toda transición iniciada alcanza un estado terminal. Varias
+animaciones avanzan cada tick sin esperarse; un conjunto activo lleno encola
+peticiones preparadas en orden y el exceso de pendientes es un error explícito y
+contado de sobrecarga, no una cola sin límite. La preparación usa un grupo de
+trabajadores acotado; decodificar/extraer pósteres nunca corre en el hilo de
+pintado. El demonio tiene un hilo de pintado dedicado y otro de sincronización de
+tema, y el observador envía eventos directo al motor. Las reafirmaciones de corte
+se difieren hasta que la salida no tiene animaciones activas.
 
-## Las transiciones renderizan; el motor anima
+## Un compositor de salida con capas opacas inmutables
 
-**Decisión.** `transition::Transition` posee el trabajo por píxel de cada efecto
-y las entradas compartidas: fotogramas, geometría, dirección, progreso y
-suavizado. `Engine` posee el bucle de animación: planificación, cancelación,
-selección del fotograma anterior, presentación en el backend y fotograma final.
-Los efectos son variantes de un enum resueltas con un `match`, no una jerarquía
-de traits ni un registro. La preparación cara de cada efecto (tablas y búferes de
-`blur`, `zoom`, `circle`) se ejecuta en `Transition::prepare` antes de arrancar el
-reloj.
+**Decisión.** Un monitor tiene una superficie física de presentación y un solo
+compositor. Cada transición posee estado de render privado e instantáneas
+inmutables `Arc<Frame>` de origen y destino. Las capas se ordenan por secuencia;
+como todos los efectos actuales producen fotogramas opacos de pantalla completa,
+la capa de mayor secuencia es el fotograma compuesto visible y se presenta un
+único fotograma coherente por salida por llamada de fotograma disponible. Una
+transición nueva captura el compuesto presentado actual como su origen.
+`completed_top` guarda el destino completado más reciente, de modo que una
+finalización antigua tardía no sobrescribe un fondo final más nuevo. Solo la
+transición visible en curso se renderiza por tick; las capas antiguas siguen
+avanzando lógicamente y completan/se liberan de forma independiente.
 
-**Por qué.** Un efecto nuevo debe añadir un renderizador y pruebas sin duplicar el
-bucle, la cadencia, la cancelación ni la interacción con Wayland. La misma
-separación mantiene el trabajo específico de cada efecto fuera del estado del
-motor.
+**Por qué.** Que muchas transiciones enviaran fotogramas completos a la misma
+superficie competiría por búferes y dejaría ganar un final antiguo. La
+composición opaca por capa superior es determinista, evita pases de mezcla
+múltiples por tick para los efectos actuales y conserva continuidad visual con la
+instantánea de origen. Los fotogramas con conteo de referencias y un objetivo
+privado por transición mantienen vivos CPU/GPU tras el desalojo de caché sin
+aliasing.
 
-**Consecuencia.** El módulo privado `pacing::FrameScheduler` es una función pura
-del tiempo transcurrido: plazos nominales de 60 Hz, progreso a partir de
-`elapsed / duration_ms`, muestras atrasadas omitidas en lugar de renderizarse
-obsoletas, y un fotograma final exacto programado en `duration_ms`. Los tiempos
-se dividen en etapas: `Transition::prepare` se ejecuta antes del reloj de la
-animación, y el renderizado síncrono de cada fotograma y su llamada a
-`SurfaceBackend::show` retrasan ese fotograma y la finalización total. Por tanto,
-`duration_ms` es un objetivo de la línea temporal, no una garantía de principio a
-fin ni de presentación física; una llamada al backend completada no demuestra que
-el compositor la haya presentado. La cancelación se comprueba antes de la
-preparación, después de la preparación y antes de cada fotograma; un pintado
-sustituido nunca envía un primer fotograma obsoleto, mantiene `last_frame` en el
-fotograma enviado anteriormente y deja el monitor marcado como incompleto. La
-cancelación de pintados se sigue por monitor, más una época global para
-peticiones que no nombran salida; un pintado en un monitor ya no corta la
-transición en curso de otro monitor.
+**Consecuencia.** La duración sigue siendo objetivo de línea temporal, no
+garantía de presentación física. Los fotogramas finales se reintentan con
+contrapresión hasta aceptarse o hasta que el límite de estancamiento de 5 s falle
+la transición; los intermedios pueden omitirse. Las instantáneas solo usan
+objetivos privados; los diagnósticos (`status.runtime`) exponen progreso, ciclo
+de vida, conteos e intervalos por salida y transición.
+
+## Las llamadas de fotograma son de la salida, no de la transición
+
+**Decisión.** El backend Wayland en vivo posee llamadas `wl_surface.frame` por
+salida (etiquetadas con id de salida, secuencia y generación). Cada commit pide
+una llamada antes de `commit`; la salida se abre para el siguiente fotograma
+cuando llega el `Done` correspondiente o tras un respaldo de 50 ms. La
+adquisición de ranuras SHM/DMA-BUF no bloquea e informa contrapresión; el
+planificador reintenta con plazo explícito de 2 ms sin dormir ni sondear en la
+ruta de pintado. El ciclo de medios/reproductor es independiente: los
+reproductores arrancan solo para el destino animado confirmado más reciente, la
+parada se difiere mientras una transición activa referencia la ruta en
+reproducción y el reciclado se hace fuera del hilo de pintado.
+
+**Por qué.** Una transición no debe poseer ni reemplazar el estado de las
+llamadas: perder o atribuir mal una llamada durante el trasiego de transiciones
+congelaba la animación, y bloquear en un anillo de ranuras lleno bloqueaba todas
+las transiciones activas de esa salida. Atar la reproducción a una transición
+mataba prematuramente reproductores necesarios o arrancaba reproductores obsoletos
+para peticiones sustituidas.
+
+**Consecuencia.** Una llamada perdida o una ranura ocupada no pueden congelar
+permanentemente las animaciones; otras salidas siguen avanzando. Los fotogramas
+GPU/CPU permanecen como instantáneas inmutables con conteo de referencias y
+objetivos por transición, retirados cuando ya no los referencia ninguna
+presentación/instantánea. Los fallos GPU siguen volviendo a CPU y registran
+`fallback_reason`.
+
+## Las transiciones renderizan; el motor planifica
+
+**Decisión.** `transition::Transition` posee el trabajo por píxel y las entradas
+compartidas; `Engine` posee la admisión ordenada, relojes independientes por
+tiempo transcurrido, finalización/liberación del ciclo, selección de composición,
+reintentos de contrapresión y presentación. Los efectos siguen siendo variantes
+resueltas con `match`, y `Transition::prepare` ejecuta la configuración propia del
+efecto antes de arrancar el reloj.
+
+**Por qué.** Añadir un efecto no debe duplicar admisión, cadencia, composición ni
+comportamiento Wayland. Mantener los relojes independientes del conteo de
+fotogramas hace que una transición ocluida o con contrapresión termine igualmente
+en su propia línea temporal.
+
+**Consecuencia.** El antiguo modelo de cancelación de pintado único y las épocas
+de generación desaparecen. `pacing::FrameScheduler` sigue siendo un ayudante puro
+de 60 Hz para pruebas/métricas, mientras el progreso en vivo se calcula con
+tiempo transcurrido; los duplicados se limitan a eventos consecutivos idénticos
+para la misma salida, y `duration_ms` no es garantía de presentación extremo a
+extremo.
 
 ## Los backends gráficos comparten un flujo
 

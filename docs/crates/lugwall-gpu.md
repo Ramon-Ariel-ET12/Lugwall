@@ -95,7 +95,10 @@ enforces:
   - transition jobs prepare and render on GPU; animated frames render into a
     work target and copy into the DMA-BUF presentation buffer;
   - `Frame::Gpu(Texture)` lets the live backend attach a DMA-BUF without CPU
-    readback; `readback()` is the fallback for `wl_shm (gpu readback)`.
+    readback; `readback()` is the fallback for `wl_shm (gpu readback)`. Texture
+    handles are reference-counted (`Arc<TextureInner>`), so active transition
+    snapshots and presentation buffers retain their textures across cache
+    eviction; dropping the last handle frees the GPU resource.
 - `backend::select_graphics` calls `Gpu::new_with_preferred_devices` with DRM
   devices read from compositor DMA-BUF feedback and filters modifier lists by
   `GpuInfo::drm_devices`.

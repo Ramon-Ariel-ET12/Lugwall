@@ -8,7 +8,7 @@ daemon process, JSON-RPC IPC, the pipeline worker and durable state.
 | Module | Responsibility |
 |---|---|
 | `app.rs` | Engine glue: build `Catalog`/`TemplateEntry` from config, call `lugwall_colors::generate`, render/publish, read `palette.json`, seed user templates, ensure wallpapers dir. |
-| `pipeline.rs` | `Pipeline` worker and queues: set/batch/preview/repaint/startup jobs, coalescing, chain execution, palette publication, event emission, reload, transition/easing updates, variant override, worker shutdown. |
+| `pipeline.rs` | `Pipeline` threads and queues: async engine requests, paint thread (transition stepping/presentation/re-asserts), theme sync thread, RPC/worker jobs, coalescing, chain execution, palette publication, event emission, reload, animation updates, variant override, shutdown. |
 | `daemon.rs` | Hidden `__daemon` entry point, `Daemon` RPC handler, status JSON, reload, theme get/set, startup readiness pipe, signals, startup/shutdown orchestration. |
 | `ipc.rs` | JSON-RPC framing, `Client`, `Server`, `Handler` trait, `EventHub`/`EventOperation`, connection/subscriber limits, socket path and startup lock, peer credential checks, method/event constants. |
 | `state.rs` | `AppliedState` (`state.json`): variant, override, last pipeline summary/seq, atomic serialized updates, corrupt-file recovery. |
@@ -39,46 +39,73 @@ daemon; it writes `palette.json` then renders templates unless `--no-templates`.
 ## Pipeline (`pipeline.rs`)
 
 `Pipeline::new(config, state_path, hub, variant_override)` selects the graphics
-runtime via `backend::select_graphics`, opens the engine with
-`Engine::open_with_graphics`, refreshes monitor sizes, applies transition/easing
-settings, preloads still images, creates the poster dir and spawns one worker
-thread.
+runtime via `backend::select_graphics`, opens `Arc<Engine>`, refreshes monitor
+sizes, applies transition/easing settings, preloads still images, creates the
+poster dir, and starts three threads: the application worker, the paint thread
+(`paint_loop`) and the workspace theme-sync thread (`theme_loop`).
 
 ### Jobs
 
-`Job` variants: `Set`, `SetBatch`, `ApplyCurrent { switch }`,
+`Job` variants: `Set`, `SetBatch`, `ApplyCurrent { switch }`, `Reconcile`,
 `StartupPaint { done }`, `Preview`, `Stop`. Queue capacity is 64.
 
-Worker loop:
+Application worker loop:
 
-- drains up to 64 queued jobs and builds a `Drain` plan;
-- coalesces repeated `Set`s per `(monitor, workspace)` (older waiter receives
-  `"superseded by a newer wallpaper request"`), keeps newest preview per monitor
-  (`"preview superseded by a newer request"`), merges pending switches;
-- runs operations in arrival order while preserving order between Sets,
-  previews and repaints;
+- drains up to 64 queued RPC/legacy jobs and builds a `Drain` plan;
+- coalesces repeated queued `Set`s per `(monitor, workspace)` (older waiter
+  receives `"superseded by a newer wallpaper request"`), keeps newest queued
+  preview per monitor (`"preview superseded by a newer request"`);
+- runs operations in arrival order;
 - before a startup batch with no `Set`, calls `prime_palette()` so readiness
-  covers palette generation;
-- after a repaint, sets `reasserts_left = 2` and schedules passes at
-  `settle / 2` intervals. Each pass calls
-  `apply_current_repaint(active, true)` → `Engine::repaint_active(active,
-  Some(Effect::Cut))`, a forced cut repaint. (The engine's skip-if-already-shown
-  applies only to `effect: None` event-driven passes.)
+  covers palette generation, then submits startup cut transitions and waits for
+  their preparation/completion bounded by the startup timeout;
 - on `Job::Stop`/stopping, breaks; final sweep calls `stop_all_players()`.
+
+Workspace events bypass this queue: `Pipeline::request_switch` captures a
+`WorkspaceEvent` with monotonic sequence and timestamp immediately and submits
+it to the engine, so a slow palette/template chain or running animation never
+blocks event ingestion or reorders logical switches.
+
+Paint loop (`paint_loop`):
+
+- loops on `Engine::step_presentations(Instant::now())`; wakes on engine condvar
+  notifications or the earliest `next_deadline`/re-assert due time;
+- forwards `WallpaperCommitted` events for workspace transitions to the theme
+  sync thread;
+- schedules two deferred `Effect::Cut` re-asserts (`RequestKind::Reassert`)
+  after `settle / 2` for workspace/startup transitions; re-asserts are deferred
+  while any transition is pending/active on that output and are ordinary new
+  transitions that never cancel older ones;
+- on stop, calls `abort_for_shutdown("daemon stopping")` so every pending/active
+  transition reaches an explicit terminal state.
+
+Theme loop (`theme_loop`):
+
+- drains coalesced `ThemeCommand::Sync { output_id, workspace, path,
+  palette_path }` notices and runs `colors_then_templates` under `publish_lock`,
+  emitting `wallpaper.changed`, `palette.changed`, `theme.changed` for the final
+  destination. It never touches the paint thread or Wayland surfaces.
 
 ### Set and batch
 
-- `set_wallpaper_with` enqueues `Job::Set`, waits for a reply.
+- `set_wallpaper_with` enqueues `Job::Set`, waits for a reply. `run_chain`
+  validates the path, submits a `RequestKind::Set` paint request, waits for
+  `Prepared`/`Failed` from the paint thread (never driving frames), then runs
+  the palette/template chain.
 - `set_wallpapers_batch` enqueues `Job::SetBatch`; `run_batch` validates
-  workspaces (non-empty, no control characters, unique), validates skipped
-  entries, discovers the active workspace unless degraded, calls
-  `Engine::set_wallpapers_batch` (one atomic per-monitor persistence, active slot
-  paint at most once), then runs palette/templates at most once for the active
-  workspace.
-- `run_chain`: wallpaper stage → persist stage outcome → optional palette stage
-  (`app::generate` using persisted variant override or config variant mode) →
-  JSON + template publish (`app::publish`, transactional) → persist state.
-  `wallpaper_only` stops after painting and reports `palette_ran = false`.
+  workspaces (non-empty, unique), validates skipped entries, discovers the active
+  workspace unless degraded, calls `Engine::set_wallpapers_batch_async` (one
+  atomic per-monitor persistence, active slot submitted asynchronously), waits
+  for the preparation result, rolls back assignments on failure, then runs
+  palette/templates at most once for the active workspace.
+- `run_preview` submits a `Preview` request (or stops the player when there is
+  nothing to restore), waits for terminal completion, and never persists
+  assignments.
+- `run_chain`: wallpaper stage (async prepare/admit) → persist stage outcome →
+  optional palette stage (`app::generate` using persisted variant override or
+  config variant mode) → JSON + template publish (`app::publish`, transactional)
+  → persist state. `wallpaper_only` stops after painting and reports
+  `palette_ran = false`.
 
 ### Publication and reload
 
@@ -150,16 +177,20 @@ unknown names return an error (`wallpaper.transition` maps this to `-32602`).
   `degraded`, `animated_supported`, `player`, `engines { wallpaper,
   wallpaper_backend, color, theme }` (wallpaper is `degraded (no compositor)`
   when degraded; stages report ready/failed/skipped from persisted detail),
-  `graphics` (see `graphics_json`, same fields as IPC reference) and
-  `last_pipeline` (`seq` plus per-stage `ok/detail/elapsed_ms`).
+  `graphics` (see `graphics_json`, same fields as IPC reference),
+  `runtime` (additive per-output/transition diagnostics and counters from
+  `Engine::diagnostics`) and `last_pipeline` (`seq` plus per-stage
+  `ok/detail/elapsed_ms`).
 - `reload()` returns config load or publish failures as engine failures
   (`-32000`); invalid method parameters and unknown transition/easing/scope
   return `-32602`. Successful reload publishes `{daemon, reloaded}`.
 - Shutdown: `on_shutdown` calls `perform_shutdown` once: stop pipeline/players
-  (`stop_players` also cancels global cancel flag, kills active hooks, waits up
-  to 6 s for worker join), seal hub with `stopping`, wake accept loop; `Server`
-  waits for shutdown side effects and unlinks socket before dropping startup
-  lock. `daemon.quit` returns `{ok:true}` before side effects.
+  (`stop_players` cancels the global cancel flag, calls
+  `Engine::request_stop`/`abort_for_shutdown`, kills active hooks, wakes/joins
+  paint, worker and theme threads within the 6 s window), seal hub with
+  `stopping`, wake accept loop; `Server` waits for shutdown side effects and
+  unlinks socket before dropping startup lock. `daemon.quit` returns `{ok:true}`
+  before side effects.
 
 ## IPC (`ipc.rs`)
 
@@ -203,6 +234,9 @@ unknown names return an error (`wallpaper.transition` maps this to `-32602`).
 ## Tests
 
 `crates/lugwall/tests/integration.rs` drives real daemon/CLI processes in a
-sandboxed environment (temp HOME/XDG, stub PATH, fake compositor env). Unit tests
-inside modules cover CLI parsing, IPC framing/event ordering, pipeline drain
-coalescing, state, startup arguments and config. See [Testing](../testing.md).
+sandboxed environment (temp HOME/XDG, stub PATH, fake compositor env, fake
+event socket) including rapid overlapping workspace switches and final theme
+sync. Unit tests inside modules cover CLI parsing, IPC framing/event ordering,
+pipeline drain/coalescing, state, startup arguments and config. The wallpaper
+engine carries mandatory deterministic concurrency tests A–H in
+`crates/lugwall-wallpaper/src/tests.rs`. See [Testing](../testing.md).

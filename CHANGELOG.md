@@ -10,6 +10,30 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Added
 
+- Concurrent wallpaper transition engine: per-output ordered admission,
+  multiple independently advancing transitions on the same output (bounded at
+  16 active and 64 pending), immutable source/destination snapshots, elapsed-time
+  clocks and explicit `Created → Running → Completed → Released` lifecycles
+  (`Failed` only for shutdown, output removal, renderer failure or a 5 s stall).
+  A deterministic newest-opaque-layer compositor presents one coherent frame per
+  output and prevents older transitions from overwriting newer destinations.
+- Additive `status.runtime` diagnostics: per-output sequence counters,
+  active/pending counts, presented workspace/wallpaper/sequence, frame-callback
+  readiness, player path, active render-target count, lifecycle counters and
+  per-transition progress/identity/frame-interval data.
+- Bounded asynchronous media preparation (`PrepService`, four workers, queue cap
+  128) with identity-tagged results, off the paint thread; a transition's source
+  and destination media stay alive across cache eviction.
+- Per-output Wayland frame-callback pacing with a 50 ms fallback and non-blocking
+  SHM/DMA-BUF slot acquisition with explicit 2 ms retry scheduling; media/player
+  lifecycle is independent from transitions, with deferred player stop while an
+  active transition references the playing path and off-thread `mpvpaper`
+  reaping.
+- Mandatory deterministic concurrency tests A–H (4→3→4, rapid traversal,
+  independent clocks, reverse preparation completion, repeated alternation,
+  mixed media, multi-monitor isolation, stress with backpressure) and an
+  end-to-end rapid-workspace daemon test.
+
 - `wallpaper.set_batch` IPC method for a single monitor's workspace slot set:
   validates the monitor, unique workspaces and every path up front, persists all
   assignments with one atomic write, paints only the active workspace (once) and
@@ -71,6 +95,14 @@ Version 0.2.3 is in the tree but not tagged yet.
   and `palette_bench` (why palette extraction stays on CPU).
 
 ### Changed
+
+- Workspace events are captured at ingestion as immutable sequence-tagged
+  snapshots (workspace id, output, timestamp) and submitted directly to the
+  engine; a delayed active-workspace query can no longer replace the event's
+  identity. Activation preserves event order even when asynchronous preparation
+  completes out of order. The daemon separates the paint owner thread from the
+  palette/template and theme-sync threads, and post-switch re-assert cuts wait
+  until no transition is active on the output.
 
 - **Breaking:** the project was renamed from Wallflux to Lugwall. Every active
   identifier and path changed with it: the workspace crates are now
@@ -134,6 +166,14 @@ Version 0.2.3 is in the tree but not tagged yet.
   targets.
 
 ### Fixed
+
+- Rapid workspace switching no longer freezes or drops transitions, and a
+  `4 → 3 → 4` sequence (or longer `1 → 2 → … → 7` traversal) always finishes
+  with the last workspace's wallpaper instead of a stale destination. Running
+  transitions are never cancelled or reset by newer events; preparation
+  failures keep the previous display and never attach another workspace's
+  media; re-assert cuts no longer interrupt an active animation; and video/GIF
+  players are not stopped prematurely during a transition or left orphaned.
 
 - Explicit-sync slots now retain the timeline session they were committed on
   across surface resets and GPU-slot retirement; old slots are never checked

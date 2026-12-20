@@ -24,12 +24,22 @@ layer. The engines do not depend on each other.
 
 **Wallpaper engine.** It answers one question: *which image is on screen on this
 output, and what does it look like*. Assignments live in one TOML file per
-monitor under the wallpapers directory. Painting happens on the thread that
-created the Wayland surfaces (paints from other threads never reach the screen),
-so the application layer queues every paint to that thread. Two forced cut
-re-asserts, spaced by half a settle period, correct a frame the compositor's own
-workspace animation replaced with its pre-switch snapshot; duplicate
-event-driven repaints of a target already showing are skipped.
+monitor under the wallpapers directory. Workspace events are captured as
+immutable sequence-tagged snapshots at ingestion; per output, requests are
+admitted in event order even when asynchronous media preparation completes out
+of order. Started transitions have independent elapsed clocks, immutable
+source/destination snapshots and explicit
+`Created → Running → Completed → Released` lifecycles: several can run
+concurrently on one output (bounded at 16 active, 64 pending) and a new event
+never cancels, resets or overwrites an older animation. A deterministic
+per-output compositor orders full-screen opaque layers by sequence id, presents
+one coherent frame per available Wayland frame callback, and keeps the newest
+completed destination authoritative so a late older completion cannot overwrite
+it. Only the visible running transition is rendered per tick; occluded
+animations keep advancing logically and release independently. Preparation and
+transition frames run off the paint thread in a bounded worker pool, and media
+players follow the newest committed destination with deferred stop while an
+active transition still references the playing path.
 
 Rendering and presentation are separate behind `render::FrameRenderer`. The CPU
 implementation is the reference; the GPU implementation (`gpu_render::GpuRenderer`
@@ -75,11 +85,13 @@ caller's process. The daemon exists for what a one-shot process cannot do:
 own the layer-shell surfaces, drive animated wallpapers, and follow workspace
 switches so the visible workspace's colors are the ones published.
 
-Inside the daemon, one worker thread owns the wallpaper→palette→templates chain
-and the paint thread. Concurrent `wallpaper.set` calls coalesce: the worker
-drains the queue, applies the newest request and answers every waiter
-(superseded requests receive an explicit error), so a slow palette render never
-blocks the IPC accept loop.
+Inside the daemon, a dedicated paint thread owns the engine's single
+presentation loop, while a separate worker handles RPC jobs and palette/template
+chains and a theme-sync thread updates colors for the final committed workspace.
+The watcher submits workspace events directly to the engine instead of waiting
+behind palette work. Concurrent explicit `wallpaper.set` requests still coalesce
+when queued, but started workspace transitions are never cancelled; a slow
+palette render or hook never blocks animation frames.
 
 ## Daemon lifecycle
 

@@ -5,51 +5,102 @@ tests. Treat them as review checklist items when changing the implementation.
 
 ## Thread and surface affinity
 
-- `Engine` surfaces, SHM slots, DMA-BUF slots and `wl_surface` commits happen on
-  the thread that created the Wayland objects. The workspace watcher and IPC
-  connection threads never paint; they enqueue work to the pipeline worker.
+- `Engine` surfaces, SHM slots, DMA-BUF slots, frame callbacks and `wl_surface`
+  commits happen on the dedicated paint thread that owns
+  `Engine::step_presentations`. The workspace watcher, IPC threads and
+  palette/theme worker never paint; they submit requests/notices.
 - External players (`mpvpaper`) are owned by the daemon; stopping a monitor or
-  the daemon stops its children so no player is orphaned.
+  the daemon stops its children so no player is orphaned. A single player per
+  monitor is reconciled from the newest committed destination, with teardown
+  handled off the paint thread.
 - `locks::lock/read/write` recover from poisoned locks intentionally; do not
   introduce `unwrap()` on a lock that a paint thread can hold.
 
-## Workspace switching and paint semantics
+## Workspace event identity and admission
 
-- An explicit `lugwall set` paints once with the configured `[wallpaper]
-  transition`.
-- A workspace switch is one paint with the configured transition. The daemon
-  then runs **two forced `Effect::Cut` re-assert passes**, spaced by
-  `settle / 2` (250 ms with the default `LUGWALL_SETTLE_MS = 500`), to correct
-  a frame replaced by the compositor's own workspace animation.
-- `Engine::repaint_active(active, None)` (event-driven) skips a target whose
-  path and workspace already match `shown` and which is not marked `incomplete`.
-  Passing `Some(effect)` forces the paint regardless; that is why the re-asserts
-  are forced cuts.
-- A transition cut short by a newer request marks that monitor `incomplete` so
-  the next repaint cannot be skipped. `shows()` records the target before
-  animating, preventing duplicate compositor events from aborting their own
-  switch.
-- Cancellation is tracked per monitor plus a global epoch for requests without a
-  named output. A paint on one monitor must not cancel another monitor's
-  transition. A superseded paint aborts before submitting a stale first frame,
-  keeps `last_frame` on the previously submitted frame and leaves the monitor
-  incomplete.
-- A workspace with no assignment keeps whatever is already on screen; the daemon
-  never guesses another workspace's image.
+- Every workspace event is captured at ingestion as an immutable snapshot with a
+  monotonically increasing sequence id, output association, captured workspace
+  id/label, event timestamp and resolved wallpaper path. A delayed global
+  active-workspace query is never substituted for the captured workspace id.
+- Events for the output are admitted in sequence order even when asynchronous
+  media preparation completes out of order. Preparation results carry the
+  sequence/output/path identity; a failed preparation is reported explicitly and
+  keeps the previous display instead of guessing another workspace's image.
+- Only consecutive duplicate events for the same output/workspace/path are
+  coalesced (Hyprland emits `workspace` and `workspacev2` for one switch).
+  `4 → 3 → 4` starts both the 3 and the final 4 transitions.
+- Explicit `lugwall set` paints with the configured `[wallpaper] transition` and
+  persists the assignment after validation/preparation succeeds. Workspace
+  switches also use the configured transition; a workspace with no assignment
+  keeps what is already on screen.
+- A workspace switch triggers two forced `Effect::Cut` re-assert transitions
+  after the settle interval to correct a frame replaced by the compositor's own
+  animation. Re-asserts are deferred while any transition is active on the
+  output, have newer sequence ids, and never cancel an older transition.
+- `shown` is the target intent; `incomplete` marks a failed/backpressured final
+  presentation so a later correction cannot skip it. A partial blend from an
+  older transition is never treated as the final destination of a newer event.
 
-## Transitions and timing
+## Concurrent transitions and composition
 
-- `Effect`, `Easing` and `Transition` live in `lugwall-wallpaper/src/transition.rs`.
-  `Engine` owns the animation loop; effects own pixel work.
-- `Transition::prepare` runs before the animation clock starts. Expensive setup
-  (blur buffer, circle/zoom tables) is paid outside the timeline.
-- `pacing::FrameScheduler` uses nominal 60 Hz deadlines, skips overdue samples
-  instead of stretching the timeline, and schedules the exact incoming frame at
-  progress `1.0` at `duration_ms`.
-- `duration_ms` is a timeline target, not an end-to-end or compositor
-  presentation guarantee. A completed backend call is not proof of display.
-- Cancellation is checked before preparation, after preparation and before each
-  frame.
+- Every started transition has immutable source/destination snapshots (path,
+  workspace, animated flag, palette path, `Arc<Frame>`), its own clock,
+  progress, render job/target and lifecycle
+  `Created → Running → Completed → Released`. `Failed` is only for exceptional
+  shutdown, output removal, unrecoverable renderer failure or a 5 s presentation
+  stall; it is followed by `Released`.
+- No new event may cancel, freeze, reset, restart, replace or overwrite a
+  started transition. `Engine` has no latest-state-wins cancellation generation
+  for active animations.
+- Multiple transitions are active concurrently per output (cap 16 active, 64
+  pending per output). A full active set leaves prepared requests queued in
+  sequence order; pending overflow returns an explicit overload error and is
+  counted, never an unbounded queue. Every started transition reaches a terminal
+  state.
+- Progress is elapsed-time based: `(now - started_at) / duration`. All active
+  transitions advance every scheduler step and complete independently, even
+  when visually occluded. Only the highest-sequence layer is visible because
+  every current effect renders a full-screen opaque frame; older layers cannot
+  overwrite a newer destination. `completed_top` records the newest completed
+  destination, and late older completions never replace it.
+- A new transition's source snapshot is the output's currently presented
+  composite frame (blank on first paint), and its source workspace is the
+  previously activated destination workspace. Newer layers never mutate the
+  snapshots of older transitions.
+- `duration_ms` is a timeline target, not an end-to-end display guarantee.
+- Re-asserts/startup use forced cuts; an event storm cannot replay an animation
+  that is already heading to the same target.
+
+## Frame pacing, backpressure and resources
+
+- One paint thread owns presentation for all outputs; transitions never own
+  frame callbacks. The live backend keeps per-output callback sequence state,
+  requests `wl_surface.frame` before each commit, and falls back to 50 ms pacing
+  when a callback is lost. One coherent frame per output is presented per tick.
+- Buffer/GPU slot acquisition is non-blocking and returns `Backpressure` when
+  all triple-buffered slots are busy; the scheduler retries at an explicit 2 ms
+  retry deadline. It never sleeps/polls inside the paint path, never reuses an
+  unreleased buffer, and never waits on an unavailable GPU slot/buffer. A
+  backpressured final frame is retried until presented or the 5 s stall bound
+  fails the transition; other outputs continue advancing.
+- `Frame`/`FrameRenderer` snapshots are immutable `Arc` frames. Each transition
+  owns its mutable render scratch target; recycling an old presented frame is
+  allowed only when `Arc::try_unwrap` proves no transition/snapshot still holds
+  it. GPU budget/limit errors fail explicitly and trigger CPU fallback; no
+  texture is destroyed while referenced by an active transition.
+- `disable_gpu` clears renderer caches, detaches CPU/GPU backends and records
+  `fallback_reason`/`gpu_fallbacks`; GPU fallback presents the latest accepted
+  destination on CPU rather than an older layer.
+- Media lifecycle is separate from transition lifecycle: preparation/decoding
+  runs in a bounded worker pool off the paint thread, active transitions retain
+  the frames they need regardless of cache eviction, an external player starts
+  only for the newest completed animated destination, and stopping is deferred
+  while any active transition still references the playing path. One player
+  exists per output; superseded requests never start one. Player teardown is
+  reaped off the paint thread.
+- Shutdown/output removal are the only lifecycle cancellation exceptions: they
+  move pending/active entries to `Failed`/`Released` explicit terminal states
+  and stop their players.
 
 ## Palette and template contract
 
@@ -132,15 +183,21 @@ tests. Treat them as review checklist items when changing the implementation.
   ignored. Decoded image/preload/frame/poster caches are bounded (`Bounded`).
 - Image decoding and palette extraction stay on CPU for both CPU and GPU
   renderers, so palettes are identical across backends. The palette samples a
-  ≤160×160 thumbnail.
+  ≤160×160 thumbnail. Media preparation runs in a bounded worker pool (queue
+  cap 128, four workers) and never decodes synchronously on the paint thread.
 - GPU render failures fall back to CPU at runtime and record `fallback_reason`;
   DMA-BUF presentation failure falls back to `wl_shm` readback per output;
   failed explicit-sync setup retries implicit DMA-BUF.
 - GPU DMA-BUF slots are retired only after compositor release; explicit timeline
   slots stay associated with the session they were committed on; exported FDs
   are `FD_CLOEXEC` and checked. All Vulkan `unsafe` stays in
-  `crates/lugwall-gpu/src/vk.rs`; device calls serialize through one mutex and
-  wait for their fences.
+  `crates/lugwall-gpu/src/vk.rs`; device operations serialize through one mutex
+  and wait for their fences, while the engine never holds per-output/transition
+  state locks across renderer/backend calls.
 - CPU and GPU frames must remain within documented tolerances: at most one
   8-bit level difference on scaling/transitions, exact endpoints and circle
   masks, identical palettes.
+- Runtime diagnostics (`status.runtime`) expose per-output sequence counters,
+  active/pending counts, presented state, frame callback readiness, player path,
+  active render target counts and per-transition identity/progress/lifecycle;
+  `LUGWALL_DEBUG` logs start/completion/failure events, not per-frame noise.

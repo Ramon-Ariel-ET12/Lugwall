@@ -23,13 +23,23 @@ fina. Los motores no dependen entre sí.
 
 **Motor de fondos.** Responde una pregunta: *qué imagen se ve en esta salida y
 cómo es*. Las asignaciones viven en un archivo TOML por monitor dentro del
-directorio de fondos. El pintado ocurre en el hilo que creó las superficies
-Wayland (los pintados desde otros hilos nunca llegan a la pantalla), así que la
-capa de aplicación encola cada pintado a ese hilo. Dos reafirmaciones forzadas
-con corte, espaciadas por medio periodo de asentamiento, corrigen un fotograma que
-la animación de espacios de trabajo del compositor sustituyó por su instantánea
-anterior; los repintados duplicados por eventos de un destino ya mostrado se
-omiten.
+directorio de fondos. Los eventos de espacio se capturan al llegar como
+instantáneas inmutables etiquetadas con secuencia; por salida, las peticiones se
+admiten en orden de evento aunque la preparación asíncrona de medios termine en
+otro orden. Las transiciones iniciadas tienen relojes independientes por tiempo
+transcurrido, instantáneas inmutables de origen/destino y ciclos explícitos
+`Created → Running → Completed → Released`: varias pueden correr a la vez en una
+salida (límite de 16 activas y 64 pendientes) y un evento nuevo nunca cancela,
+reinicia ni sobrescribe una animación anterior. Un compositor determinista por
+salida ordena capas opacas de pantalla completa por secuencia, presenta un único
+fotograma coherente por llamada de fotograma disponible y mantiene autoritativo
+el destino completado más reciente para que una finalización antigua tardía no
+lo sobrescriba. Solo la transición visible en curso se renderiza por tick; las
+animaciones ocluidas siguen avanzando lógicamente y se liberan de forma
+independiente. La preparación y los fotogramas de transición corren fuera del
+hilo de pintado en un grupo de trabajadores acotado, y los reproductores siguen
+al destino confirmado más reciente con parada diferida mientras una transición
+activa referencia la ruta en reproducción.
 
 El renderizado y la presentación están separados detrás de
 `render::FrameRenderer`. La implementación CPU es la referencia; la
@@ -78,12 +88,14 @@ para lo que un proceso puntual no puede hacer: ser dueño de las superficies
 layer-shell, mover fondos animados y seguir los cambios de espacio de trabajo para
 que los colores del espacio visible sean los publicados.
 
-Dentro del demonio, un hilo trabajador es dueño de la cadena
-fondo→paleta→plantillas y del hilo de pintado. Las llamadas concurrentes a
-`wallpaper.set` se agrupan: el trabajador vacía la cola, aplica la petición más
-reciente y responde a todos los que esperan (las peticiones sustituidas reciben
-un error explícito), así que un renderizado lento de paleta nunca bloquea el
-bucle de aceptación IPC.
+Dentro del demonio, un hilo de pintado dedicado posee el único bucle de
+presentación del motor, mientras un trabajador separado atiende trabajos RPC y
+cadenas de paleta/plantillas y un hilo de sincronización de tema actualiza los
+colores del último espacio confirmado. El observador envía los eventos de espacio
+directamente al motor en lugar de esperar detrás del trabajo de paleta. Las
+peticiones explícitas concurrentes `wallpaper.set` se agrupan en cola, pero las
+transiciones de espacio ya iniciadas nunca se cancelan; un renderizado lento de
+paleta o un hook nunca bloquea los fotogramas de animación.
 
 ## Ciclo de vida del demonio
 

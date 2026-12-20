@@ -95,50 +95,104 @@ never paint directly.
 the paint thread (covering the 5 s Vulkan fence timeout), then stops external
 players and seals the event hub with the final `stopping` notice.
 
-## One animation per workspace switch
+## Workspaces are sequential, transitions are concurrent
 
-**Decision.** A switch animates once, with the configured
-`[wallpaper] transition`. The daemon's two post-switch re-asserts are forced cuts
-(spaced by `settle / 2`); duplicate event-driven repaints of a target already
-showing are skipped.
+**Decision.** Each workspace event is captured at ingestion as an immutable
+snapshot with a monotonic sequence id, output, captured workspace id and
+preparation identity. Per output, activation follows event sequence order even
+when asynchronous preparation finishes out of order. Once admitted, every
+transition has immutable source/destination snapshots, its own elapsed clock and
+an explicit `Created → Running → Completed → Released` lifecycle. A new event
+never cancels, resets or overwrites an active transition; up to 16 transitions
+can run concurrently on one output, with up to 64 ordered pending requests.
 
-**Why.** The compositor already animates the switch. A second full paint replays
-the transition after the workspace has changed, which reads as an extra slide.
-The re-asserts exist to correct a frame the compositor replaced with its
-pre-switch snapshot; they must not animate.
+**Why.** The reported failures came from coupling animation state to the newest
+workspace request: rapid switches cancelled each other, a blocked paint thread
+serialized unrelated work, and a late active-workspace query could replace the
+identity of a `4 → 3 → 4` event burst. Ordered admission plus independent
+lifecycles keeps the logical event order correct while letting animations
+overlap. Preparation failures carry the original identity and never paint
+another workspace's media.
 
-**Consequence.** Clients that want fresh colors after a switch must call
-`lugwall palette generate`, not `lugwall set`. A transition cut short by a new
-request marks the monitor incomplete so the next repaint cannot skip it.
+**Consequence.** Every started transition reaches a terminal state. Multiple
+animations advance every tick without waiting for one another; a full active set
+queues prepared requests in order and pending overflow is an explicit counted
+overload error, not an unbounded queue. Preparation uses a bounded worker pool;
+decoding/poster extraction never runs on the paint thread. The daemon has a
+dedicated paint thread and a separate theme-sync thread so palette/template work
+cannot stall animation, and the watcher submits events directly to the engine.
+Post-switch cut re-asserts are deferred until the output has no active
+animation.
 
-## Transitions render, the engine animates
+## One output compositor with immutable opaque layers
 
-**Decision.** `transition::Transition` owns per-effect pixel work and the shared
-frame inputs, geometry, direction, progress and easing. `Engine` owns the
-animation loop: scheduling, cancellation, previous-frame selection, backend
-presentation and the final frame. Effects are enum variants rendered by a
-`match`, not a trait hierarchy or registry. Expensive effect setup (`blur`,
-`zoom`, `circle` tables and buffers) runs in `Transition::prepare` before the
-clock starts.
+**Decision.** A monitor has one physical presentation surface and one compositor.
+Every transition owns private render state and immutable `Arc<Frame>` source and
+destination snapshots. Layers are ordered by sequence id; because all current
+effects produce full-screen opaque frames, the highest-sequence layer is the
+visible composed frame and exactly one coherent frame is presented per output
+per available compositor callback. A newer transition captures the currently
+presented composite as its source snapshot. `completed_top` records the newest
+completed destination, so a late older completion cannot overwrite a newer
+final wallpaper. Only the visible running transition is rendered per tick; older
+layers continue advancing logically and complete/release independently.
 
-**Why.** A new effect should add a renderer and tests without duplicating the
-loop, frame pacing, cancellation or Wayland interaction. The same separation
-keeps effect-specific work out of engine state.
+**Why.** Letting many transitions each submit fullscreen frames to the same
+surface would race on buffers and let an older final frame win. Opaque top-wins
+composition is deterministic, requires no per-tick multi-pass blending for the
+current effect set, and preserves visual continuity through the captured source
+snapshot. Reference-counted frames and a private scratch target per transition
+keep GPU/CPU resources alive across cache eviction without aliasing.
 
-**Consequence.** The private `pacing::FrameScheduler` is a pure function of
-elapsed time: nominal 60 Hz deadlines, progress from `elapsed / duration_ms`,
-overdue samples skipped instead of rendered stale, and an exact final frame
-scheduled at `duration_ms`. Timing is staged: `Transition::prepare` runs before
-the animation clock, and each rendered frame's synchronous render and
-`SurfaceBackend::show` call delay that frame and the final completion. Thus
-`duration_ms` is a timeline target, not an end-to-end or physical-display
-guarantee; a completed backend call is not proof of compositor presentation.
-Cancellation is checked before preparation, after preparation and before every
-frame; a superseded paint never submits a stale first frame, keeps
-`last_frame` on the previously submitted frame and leaves the monitor marked
-incomplete. Paint cancellation is tracked per monitor, plus a global epoch for
-requests that name no output; a paint on one monitor no longer cuts another
-monitor's running transition short.
+**Consequence.** Duration remains a timeline target, not a guarantee of physical
+presentation. Final frames are retried on backpressure until accepted or a 5 s
+stall bound fails the transition; intermediate frames can be skipped.
+`FrameRenderer::clone_frame`/private targets are the only snapshot mechanisms;
+shared mutable targets are not allowed. Diagnostics (`status.runtime`) identify
+per-output and per-transition progress, lifecycle, frame counts and frame
+intervals.
+
+## Frame callbacks belong to outputs, not transitions
+
+**Decision.** The live Wayland backend owns per-output `wl_surface.frame`
+callbacks (tagged with output id, callback sequence and generation). Every
+commit requests a callback before `commit`; the output opens for its next frame
+when the matching `Done` arrives or after a 50 ms fallback. SHM/DMA-BUF slot
+acquisition is non-blocking and reports backpressure; the scheduler retries at an
+explicit 2 ms deadline without sleeping or polling inside the paint path. Media/
+player lifecycle is independent: players start only for the newest committed
+animated destination, stop is deferred while any active transition references
+the playing path, and teardown is reaped off the paint thread.
+
+**Why.** A transition must not own or replace callback state: losing or
+attributing a callback across transition churn was a freeze source, and blocking
+on a full slot ring blocked every active transition on that output. Tying
+playback directly to a transition prematurely killed players needed by outgoing
+animations or started stale players for superseded requests.
+
+**Consequence.** A missed callback or busy slot cannot permanently freeze all
+animations; other outputs continue advancing. GPU/CPU frames remain immutable
+reference-counted snapshots with per-transition targets and deferred removal
+once no presentation or snapshot references them. GPU failures still fall back
+to CPU and record `fallback_reason`.
+
+## Transitions render, the engine schedules
+
+**Decision.** `transition::Transition` owns per-effect pixel work and shared
+frame inputs; `Engine` owns ordered admission, independent elapsed-time clocks,
+lifecycle completion/release, composition selection, backpressure retries and
+backend presentation. Effects remain enum variants resolved with a `match`, and
+`Transition::prepare` runs effect-specific setup before the clock starts.
+
+**Why.** Adding an effect should not duplicate admission, pacing, composition or
+Wayland behaviour. Keeping clocks independent of frame count means an occluded or
+backpressured transition still finishes on its own timeline.
+
+**Consequence.** The old single-paint cancellation model and paint-generation
+epochs are gone. `pacing::FrameScheduler` remains a pure 60 Hz timing helper for
+tests/metrics, while live progress is computed from elapsed wall time;
+duplicates are limited to consecutive identical workspace events for the same
+output, and `duration_ms` is not an end-to-end display guarantee.
 
 ## Graphics backends share one pipeline
 

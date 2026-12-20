@@ -1,0 +1,430 @@
+//! Public request, event and diagnostic types for the transition engine.
+//!
+//! Transitions are immutable-input, independent lifecycles. Every request has
+//! a sequence id capturing the original workspace event; admission is ordered
+//! by sequence, while animation clocks run concurrently.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use serde::Serialize;
+
+use crate::render::Frame;
+use crate::transition::{Direction, Easing, Effect};
+
+/// Lifecycle of a transition. `Failed` is terminal and reserved for
+/// unrecoverable renderer/presentation failures and output removal/shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionState {
+    Created,
+    Running,
+    Completed,
+    Failed,
+    Released,
+}
+
+/// Why a request was created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    /// A Hyprland workspace event captured at ingestion.
+    Workspace,
+    /// Explicit `wallpaper.set`/`lugwall set`.
+    Set,
+    /// Ephemeral preview.
+    Preview,
+    /// Forced first paint on daemon startup.
+    Startup,
+    /// Forced Cut correction after the compositor's workspace animation.
+    Reassert,
+}
+
+/// Immutable snapshot of a workspace event captured at ingestion.
+#[derive(Debug, Clone)]
+pub struct WorkspaceEvent {
+    pub sequence_id: u64,
+    pub output_id: String,
+    pub workspace_id: i32,
+    pub workspace: String,
+    pub received_at: Instant,
+}
+
+/// A request to put `path` on `output_id`. The engine resolves no workspace
+/// identity from global state later: the captured fields travel with the job.
+#[derive(Debug, Clone)]
+pub struct PaintRequest {
+    pub sequence_id: u64,
+    pub output_id: String,
+    pub workspace: Option<String>,
+    pub workspace_id: Option<i32>,
+    pub path: String,
+    pub effect: Effect,
+    /// Explicit direction, or `None` to derive from the previous destination
+    /// workspace at ordered activation time.
+    pub direction: Option<Direction>,
+    pub duration_ms: u64,
+    pub easing: Easing,
+    pub kind: RequestKind,
+    /// Persist this path as the assignment for `(output, workspace)` once
+    /// preparation succeeds and the transition is admitted.
+    pub persist_assignment: bool,
+    /// Original event timestamp when the request came from a workspace event.
+    pub received_at: Option<Instant>,
+}
+
+/// What `set_wallpaper` / preparation produced for the application layer.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetOutcome {
+    pub monitor: String,
+    pub workspace: String,
+    pub path: PathBuf,
+    pub animated: bool,
+    /// Image the color engine should use (still path or poster path).
+    pub palette_path: PathBuf,
+}
+
+/// State of one request result tracked for waiters and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestState {
+    Prepared,
+    Completed,
+    Failed,
+}
+
+/// Result attached to a request sequence. `Prepared` carries the media outcome
+/// as soon as the request is admitted; `Completed`/`Failed` refine it once the
+/// transition reaches its terminal state.
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestResult {
+    pub sequence_id: u64,
+    pub output_id: String,
+    pub workspace: Option<String>,
+    pub workspace_id: Option<i32>,
+    pub path: String,
+    pub state: RequestState,
+    pub outcome: Option<SetOutcome>,
+    pub error: Option<String>,
+    pub kind: RequestKind,
+}
+
+/// Structured transition/request lifecycle event emitted by a step.
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    RequestPrepared {
+        sequence_id: u64,
+        output_id: String,
+        workspace: Option<String>,
+        workspace_id: Option<i32>,
+        path: String,
+        animated: bool,
+        palette_path: PathBuf,
+        kind: RequestKind,
+    },
+    TransitionStarted {
+        sequence_id: u64,
+        output_id: String,
+        source_workspace: Option<String>,
+        destination_workspace: Option<String>,
+        source_workspace_id: Option<i32>,
+        destination_workspace_id: Option<i32>,
+        source_path: String,
+        destination_path: String,
+        effect: Effect,
+        easing: Easing,
+        direction: Direction,
+        duration_ms: u64,
+        kind: RequestKind,
+        started_at: Instant,
+    },
+    TransitionCompleted {
+        sequence_id: u64,
+        output_id: String,
+        source_workspace: Option<String>,
+        destination_workspace: Option<String>,
+        source_workspace_id: Option<i32>,
+        destination_workspace_id: Option<i32>,
+        source_path: String,
+        destination_path: String,
+        palette_path: PathBuf,
+        animated: bool,
+        kind: RequestKind,
+        started_at: Instant,
+        completed_at: Instant,
+        rendered_frames: u32,
+        presented_frames: u32,
+        progress: f64,
+    },
+    TransitionFailed {
+        sequence_id: u64,
+        output_id: String,
+        destination_workspace: Option<String>,
+        destination_workspace_id: Option<i32>,
+        destination_path: String,
+        error: String,
+    },
+    TransitionReleased {
+        sequence_id: u64,
+        output_id: String,
+    },
+    RequestFailed {
+        sequence_id: u64,
+        output_id: String,
+        workspace: Option<String>,
+        workspace_id: Option<i32>,
+        path: String,
+        error: String,
+        kind: RequestKind,
+    },
+    /// The newest completed destination for an output changed. Theme/palette
+    /// work follows this event, never an older transition that finished late.
+    WallpaperCommitted {
+        sequence_id: u64,
+        output_id: String,
+        workspace: Option<String>,
+        workspace_id: Option<i32>,
+        path: String,
+        palette_path: PathBuf,
+        animated: bool,
+        presented: bool,
+        kind: RequestKind,
+    },
+}
+
+/// Result of `Engine::step_presentations`.
+#[derive(Debug, Default)]
+pub struct StepReport {
+    pub events: Vec<EngineEvent>,
+    pub active_transitions: usize,
+    pub pending_requests: usize,
+}
+
+/// Counters accumulated since engine creation.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EngineCounters {
+    pub started_transitions: u64,
+    pub completed_transitions: u64,
+    pub failed_transitions: u64,
+    pub released_transitions: u64,
+    pub prepared_requests: u64,
+    pub failed_requests: u64,
+    pub dropped_events: u64,
+    pub stale_events: u64,
+    pub unmapped_events: u64,
+    pub overload_events: u64,
+    pub max_concurrent_transitions: usize,
+    pub max_pending_requests: usize,
+    pub presented_frames: u64,
+    pub backpressure_retries: u64,
+    pub gpu_fallbacks: u64,
+}
+
+/// Diagnostic view of one live transition.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransitionDiagnostics {
+    pub sequence_id: u64,
+    pub output_id: String,
+    pub source_workspace: Option<String>,
+    pub destination_workspace: Option<String>,
+    pub source_workspace_id: Option<i32>,
+    pub destination_workspace_id: Option<i32>,
+    pub source_wallpaper: String,
+    pub destination_wallpaper: String,
+    #[serde(skip)]
+    pub started_at: Option<Instant>,
+    pub started_at_ms: u64,
+    pub duration_ms: u64,
+    pub current_progress: f64,
+    pub lifecycle_state: TransitionState,
+    pub effect: String,
+    pub easing: String,
+    pub direction: String,
+    pub rendered_frames: u32,
+    pub presented_frames: u32,
+    pub last_frame_interval_ms: f64,
+    pub max_frame_interval_ms: f64,
+    pub request_kind: RequestKind,
+}
+
+/// Per-output diagnostic view.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct OutputDiagnostics {
+    pub output_id: String,
+    pub active_transitions: Vec<TransitionDiagnostics>,
+    pub pending_transitions: usize,
+    pub last_received_sequence: u64,
+    pub last_activated_sequence: u64,
+    pub last_completed_sequence: u64,
+    pub requested_workspace: Option<String>,
+    pub presented_workspace: Option<String>,
+    pub presented_wallpaper: Option<String>,
+    pub presented_sequence: Option<u64>,
+    pub incomplete: bool,
+    pub frame_callback_ready: bool,
+    pub playing_path: Option<String>,
+    pub active_peak: usize,
+    pub active_render_targets: usize,
+}
+
+/// Complete engine runtime diagnostics.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EngineDiagnostics {
+    pub outputs: BTreeMap<String, OutputDiagnostics>,
+    pub counters: EngineCounters,
+    pub prep_in_flight: usize,
+    pub frame_cache_entries: usize,
+    pub preloaded_cache_entries: usize,
+}
+
+/// Immutable snapshot of a wallpaper's identity and pixels. Frames are
+/// reference-counted and never mutated after a transition receives them.
+#[derive(Clone)]
+pub(crate) struct WallpaperSnapshot {
+    pub path: String,
+    pub workspace: Option<String>,
+    pub workspace_id: Option<i32>,
+    pub animated: bool,
+    pub palette_path: PathBuf,
+    pub frame: std::sync::Arc<Frame>,
+}
+
+impl std::fmt::Debug for WallpaperSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WallpaperSnapshot")
+            .field("path", &self.path)
+            .field("workspace", &self.workspace)
+            .field("animated", &self.animated)
+            .finish()
+    }
+}
+
+/// Private render state for one active transition.
+pub(crate) struct ActiveTransition {
+    pub sequence_id: u64,
+    pub output_id: String,
+    pub source: WallpaperSnapshot,
+    pub destination: WallpaperSnapshot,
+    pub effect: Effect,
+    pub direction: Direction,
+    pub easing: Easing,
+    pub duration: std::time::Duration,
+    pub started_at: Instant,
+    pub state: TransitionState,
+    pub width: u32,
+    pub height: u32,
+    /// Renderer job, present until the transition reaches completion or fails.
+    pub render: Option<Box<dyn crate::render::FrameTransition>>,
+    /// Last successfully presented frame owned by this transition.
+    pub front: Option<std::sync::Arc<Frame>>,
+    /// Reusable scratch frame and the progress rendered into it.
+    pub scratch: Option<Frame>,
+    pub scratch_progress: Option<f64>,
+    pub next_due: Instant,
+    /// True when the final destination is currently being retried through
+    /// presentation backpressure.
+    pub final_pending: bool,
+    pub final_presented: bool,
+    pub rendered_frames: u32,
+    pub presented_frames: u32,
+    pub last_presented_at: Option<Instant>,
+    pub last_frame_interval: Option<std::time::Duration>,
+    pub max_frame_interval: Option<std::time::Duration>,
+    pub last_reported_progress: f64,
+    pub request_kind: RequestKind,
+    /// A destination already played by the external player: don't paint its
+    /// poster over the live player surface.
+    pub live_player_match: bool,
+}
+
+impl ActiveTransition {
+    pub fn raw_progress(&self, now: Instant) -> f64 {
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        (elapsed.as_secs_f64() / self.duration.as_secs_f64()).clamp(0.0, 1.0)
+    }
+
+    pub fn next_sample_deadline(&self, now: Instant) -> Instant {
+        let duration = self.duration;
+        if duration.is_zero() {
+            return now;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed >= duration {
+            return self.started_at + duration;
+        }
+        let period = crate::transition::frame_period();
+        let next_slot = (elapsed.as_nanos() / period.as_nanos().max(1)) as u64 + 1;
+        let due = self.started_at + period * (next_slot as u32).min(100_000);
+        due.min(self.started_at + duration)
+    }
+
+    /// Pure time-based progress; lifecycle transitions are applied by the
+    /// engine when the clock reaches a boundary.
+    pub fn progress_at(&self, now: Instant) -> f64 {
+        self.raw_progress(now)
+    }
+
+    /// Record one successfully presented frame for frame-interval diagnostics.
+    pub fn note_presented(&mut self, now: Instant) {
+        if let Some(previous) = self.last_presented_at {
+            let interval = now.saturating_duration_since(previous);
+            self.last_frame_interval = Some(interval);
+            self.max_frame_interval = Some(match self.max_frame_interval {
+                Some(existing) => existing.max(interval),
+                None => interval,
+            });
+        }
+        self.last_presented_at = Some(now);
+        self.presented_frames = self.presented_frames.saturating_add(1);
+    }
+
+    pub fn diagnostics(&self, now: Instant, epoch: Instant) -> TransitionDiagnostics {
+        let elapsed = now.saturating_duration_since(epoch).as_millis() as u64;
+        let started_ms = self.started_at.saturating_duration_since(epoch).as_millis() as u64;
+        let _ = elapsed;
+        TransitionDiagnostics {
+            sequence_id: self.sequence_id,
+            output_id: self.output_id.clone(),
+            source_workspace: self.source.workspace.clone(),
+            destination_workspace: self.destination.workspace.clone(),
+            source_workspace_id: self.source.workspace_id,
+            destination_workspace_id: self.destination.workspace_id,
+            source_wallpaper: self.source.path.clone(),
+            destination_wallpaper: self.destination.path.clone(),
+            started_at: Some(self.started_at),
+            started_at_ms: started_ms,
+            duration_ms: self.duration.as_millis() as u64,
+            current_progress: self.progress_at(now),
+            lifecycle_state: self.state,
+            effect: self.effect.name().into(),
+            easing: self.easing.name().into(),
+            direction: match self.direction {
+                Direction::Forward => "forward",
+                Direction::Backward => "backward",
+                Direction::Flat => "flat",
+            }
+            .into(),
+            rendered_frames: self.rendered_frames,
+            presented_frames: self.presented_frames,
+            last_frame_interval_ms: self
+                .last_frame_interval
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0),
+            max_frame_interval_ms: self
+                .max_frame_interval
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0),
+            request_kind: self.request_kind,
+        }
+    }
+}
+
+/// One deterministic opaque-layer compositor operation. Layers are ordered
+/// from oldest to newest; the newest full-opaque layer is the visible one.
+pub(crate) fn visible_layer_sequence(layers: impl IntoIterator<Item = u64>) -> Option<u64> {
+    layers.into_iter().max()
+}

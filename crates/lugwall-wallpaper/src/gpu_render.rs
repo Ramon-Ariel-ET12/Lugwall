@@ -87,6 +87,13 @@ impl FrameRenderer for GpuRenderer {
         Ok(Frame::Gpu(self.gpu.blank(width, height)?))
     }
 
+    fn clone_frame(&self, src: &Frame) -> Result<Frame, RenderError> {
+        let Frame::Gpu(tex) = src else {
+            return Err(RenderError::Backend("GPU clone needs a GPU frame".into()));
+        };
+        Ok(Frame::Gpu(self.gpu.copy_texture(tex)?))
+    }
+
     fn create_target(&self, width: u32, height: u32) -> Result<Frame, RenderError> {
         Ok(Frame::Gpu(self.gpu.create_target(width, height)?))
     }

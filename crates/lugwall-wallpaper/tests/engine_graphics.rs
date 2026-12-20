@@ -82,6 +82,10 @@ impl FrameRenderer for FailingRenderer {
         self.cpu.blank(width, height)
     }
 
+    fn clone_frame(&self, src: &Frame) -> Result<Frame, RenderError> {
+        self.cpu.clone_frame(src)
+    }
+
     fn create_target(&self, width: u32, height: u32) -> Result<Frame, RenderError> {
         self.cpu.create_target(width, height)
     }
@@ -317,6 +321,10 @@ impl FrameRenderer for MidFailRenderer {
 
     fn blank(&self, width: u32, height: u32) -> Result<Frame, RenderError> {
         self.cpu.blank(width, height)
+    }
+
+    fn clone_frame(&self, src: &Frame) -> Result<Frame, RenderError> {
+        self.cpu.clone_frame(src)
     }
 
     fn create_target(&self, width: u32, height: u32) -> Result<Frame, RenderError> {

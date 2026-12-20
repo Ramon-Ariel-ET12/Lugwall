@@ -23,6 +23,9 @@ pub struct Monitor {
     pub height: u32,
     /// Active workspace id.
     pub workspace: i32,
+    /// True when this is the compositor's focused monitor.
+    #[serde(default)]
+    pub focused: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +44,8 @@ struct MonitorJson {
     height: u32,
     #[serde(default, rename = "activeWorkspace")]
     active_workspace: Option<ActiveWorkspace>,
+    #[serde(default)]
+    focused: bool,
 }
 
 /// Parse `hyprctl monitors -j` output. Entries without a name are skipped.
@@ -55,6 +60,7 @@ pub fn parse_monitors_json(text: &str) -> Result<Vec<Monitor>, MonitorError> {
             width: m.width,
             height: m.height,
             workspace: m.active_workspace.map(|w| w.id).unwrap_or(0),
+            focused: m.focused,
         })
         .collect())
 }

@@ -1,0 +1,219 @@
+//! Asynchronous media preparation.
+//!
+//! Decoding still images and extracting posters for GIF/video wallpapers are
+//! the expensive, fallible parts of starting a transition. They run in a
+//! bounded worker pool so the presentation thread only builds renderer frames
+//! and advances animation clocks. Every job carries the identity of the event
+//! that created it; completion order does not decide transition order.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+
+use crate::decode::{self, is_animated, Decoded};
+use crate::player;
+
+/// Input for one background preparation job.
+#[derive(Debug, Clone)]
+pub struct PrepJob {
+    pub sequence_id: u64,
+    pub output_id: String,
+    pub path: String,
+    pub poster_dir: PathBuf,
+}
+
+/// Media ready to be turned into renderer frames on the presentation thread.
+#[derive(Debug, Clone)]
+pub struct PreparedMedia {
+    /// Decoded still image, or the decoded poster/first frame of an animated
+    /// wallpaper. Immutable and shared with active transitions.
+    pub image: Arc<Decoded>,
+    /// Image the color engine should sample (still file or poster path).
+    pub palette_path: PathBuf,
+    /// True for GIF/video media handed to the external player.
+    pub animated: bool,
+}
+
+/// A single completed preparation result, still tagged with its event identity.
+#[derive(Debug, Clone)]
+pub struct PrepResult {
+    pub sequence_id: u64,
+    pub output_id: String,
+    pub path: String,
+    pub result: Result<PreparedMedia, String>,
+}
+
+/// Media preparation implementation; injectable for deterministic tests.
+pub trait Preparer: Send + Sync {
+    fn prepare(&self, job: &PrepJob) -> Result<PreparedMedia, String>;
+}
+
+/// Production preparer: header-validated decode or ffmpeg poster extraction.
+#[derive(Debug, Default)]
+pub struct NativePreparer;
+
+impl Preparer for NativePreparer {
+    fn prepare(&self, job: &PrepJob) -> Result<PreparedMedia, String> {
+        let animated = is_animated(&job.path);
+        if animated {
+            let poster = player::ensure_poster(&job.poster_dir, Path::new(&job.path))
+                .map_err(|e| e.to_string())?;
+            let image = decode::load(&poster.to_string_lossy()).map_err(|e| e.to_string())?;
+            Ok(PreparedMedia {
+                image,
+                palette_path: poster,
+                animated: true,
+            })
+        } else {
+            let image = decode::load(&job.path).map_err(|e| e.to_string())?;
+            Ok(PreparedMedia {
+                image,
+                palette_path: PathBuf::from(&job.path),
+                animated: false,
+            })
+        }
+    }
+}
+
+struct JobQueue {
+    jobs: VecDeque<PrepJob>,
+    closed: bool,
+    cap: usize,
+}
+
+type Wake = (Mutex<JobQueue>, Condvar);
+
+/// Bounded worker pool for media preparation.
+pub struct PrepService {
+    queue: Arc<Wake>,
+    results: Mutex<Receiver<PrepResult>>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl PrepService {
+    pub fn start(
+        preparer: Arc<dyn Preparer>,
+        worker_count: usize,
+        queue_cap: usize,
+        on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let workers = worker_count.clamp(1, 8);
+        let queue = Arc::new((
+            Mutex::new(JobQueue {
+                jobs: VecDeque::with_capacity(queue_cap.max(1)),
+                closed: false,
+                cap: queue_cap.max(1),
+            }),
+            Condvar::new(),
+        ));
+        let (result_tx, result_rx) = mpsc::channel::<PrepResult>();
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let result_tx = result_tx.clone();
+            let preparer = Arc::clone(&preparer);
+            let on_ready = on_ready.clone();
+            handles.push(std::thread::spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*queue;
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    loop {
+                        if let Some(job) = guard.jobs.pop_front() {
+                            break Some(job);
+                        }
+                        if guard.closed {
+                            break None;
+                        }
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                };
+                let Some(job) = job else {
+                    break;
+                };
+                let result = preparer.prepare(&job);
+                let prepared = PrepResult {
+                    sequence_id: job.sequence_id,
+                    output_id: job.output_id,
+                    path: job.path,
+                    result,
+                };
+                if result_tx.send(prepared).is_err() {
+                    break;
+                }
+                if let Some(cb) = &on_ready {
+                    cb();
+                }
+            }));
+        }
+        drop(result_tx);
+        Self {
+            queue,
+            results: Mutex::new(result_rx),
+            workers: Mutex::new(handles),
+        }
+    }
+
+    /// Queue one preparation job without blocking. A full queue is explicit
+    /// backpressure for the caller, never a hidden sleep on the paint thread.
+    pub fn submit(&self, job: PrepJob) -> Result<(), String> {
+        let (lock, cvar) = &*self.queue;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.closed {
+            return Err("preparation service is shut down".into());
+        }
+        if guard.jobs.len() >= guard.cap {
+            return Err("preparation queue is full".into());
+        }
+        guard.jobs.push_back(job);
+        cvar.notify_one();
+        Ok(())
+    }
+
+    /// Take one completed result if available.
+    pub fn try_recv(&self) -> Option<PrepResult> {
+        let rx = match self.results.lock() {
+            Ok(rx) => rx,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        rx.try_recv().ok()
+    }
+
+    pub fn shutdown(&mut self) {
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.closed = true;
+            cvar.notify_all();
+        }
+        let workers = {
+            let mut guard = match self.workers.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *guard)
+        };
+        for handle in workers {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PrepService {
+    fn drop(&mut self) {
+        // Wake every worker and reap them; never leave detached threads behind.
+        self.shutdown();
+    }
+}

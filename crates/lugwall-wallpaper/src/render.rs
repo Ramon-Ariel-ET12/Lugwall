@@ -126,6 +126,9 @@ pub trait FrameRenderer: Send + Sync {
     fn kind(&self) -> RendererKind;
     fn cover_fit(&self, src: &Decoded, dst_w: u32, dst_h: u32) -> Result<Frame, RenderError>;
     fn blank(&self, width: u32, height: u32) -> Result<Frame, RenderError>;
+    /// Deep, independent copy of an immutable frame snapshot. CPU frames copy
+    /// their pixels; GPU frames copy the texture without reading back to CPU.
+    fn clone_frame(&self, src: &Frame) -> Result<Frame, RenderError>;
     /// Allocate a work target for transition frames.
     fn create_target(&self, width: u32, height: u32) -> Result<Frame, RenderError>;
     #[allow(clippy::too_many_arguments)]
@@ -273,6 +276,14 @@ impl FrameRenderer for CpuRenderer {
     fn blank(&self, width: u32, height: u32) -> Result<Frame, RenderError> {
         let len = crate::decode::checked_frame_bytes(width, height).map_err(RenderError::Size)?;
         Ok(Frame::Cpu(Arc::new(vec![0u8; len])))
+    }
+
+    fn clone_frame(&self, src: &Frame) -> Result<Frame, RenderError> {
+        match src {
+            Frame::Cpu(bytes) => Ok(Frame::Cpu(Arc::new(bytes.as_ref().clone()))),
+            #[cfg(feature = "gpu")]
+            Frame::Gpu(_) => Err(RenderError::Backend("CPU clone needs a CPU frame".into())),
+        }
     }
 
     fn create_target(&self, width: u32, height: u32) -> Result<Frame, RenderError> {

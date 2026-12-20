@@ -50,14 +50,28 @@ JSON-RPC connection (`ipc::Client`) with a 60 s reply timeout.
 
 - **IPC accept loop** (`ipc::Server::run`): binds the Unix socket and spawns one
   thread per connection (bounded at `MAX_CONNECTIONS = 64`).
-- **Pipeline worker thread** (`pipeline.rs`): the only thread that calls
-  `Engine::set_wallpaper`, previews, repaints and the palette/template chain.
-  Painting must happen on the thread that created the Wayland surfaces; the
-  watcher and RPC threads only enqueue jobs or signal the worker.
-- **Wayland event dispatch**: surfaces, SHM/DMA-BUF slots and layer-shell state
-  are created and driven on the engine/paint thread.
+- **Pipeline worker thread** (`pipeline.rs`): handles CLI/RPC jobs (`Set`,
+  `SetBatch`, `Preview`, `Startup`, `ApplyCurrent`/`Reconcile`, reload/variant
+  work), persists state, and runs palette/template chains. It submits paint
+  requests to the engine and waits only for preparation/admission; it never
+  drives transition frames.
+- **Theme sync thread** (`pipeline.rs`): consumes `WallpaperCommitted` notices
+  from the paint thread for workspace events and regenerates the palette/theme
+  for the final destination without blocking animation.
+- **Paint thread** (`pipeline.rs`): the single presentation owner. It owns
+  `Engine::step_presentations`, checks backend `frame_ready`, presents at most
+  one coherent frame per output per available compositor callback, advances all
+  active transitions, and schedules deferred `Reassert` cuts once an output is
+  idle. All Wayland surfaces, SHM/DMA-BUF slots and GPU renderer calls happen
+  here; watcher/worker/IPC threads never paint.
+- **Preparation workers** (`prep.rs`): a bounded pool of four workers decodes
+  stills and extracts/decodes GIF/video posters off the paint thread. Every
+  result carries the sequence/output/path identity of its request.
 - **Workspace watcher thread** (`watch::watch`): reads the Hyprland event socket
   and sends `Switch` values to the pipeline; reconnects with bounded backoff.
+  The watcher callback captures the event's monotonic sequence and timestamp
+  immediately and resolves the captured workspace id, never a delayed global
+  active-workspace query.
 - **Signal thread** (`daemon.rs`): SIGHUP calls `Daemon::reload`; SIGTERM/SIGINT
   run the orderly shutdown path.
 - **Event hub dispatcher** (`ipc::EventHub`): serializes sequenced event batches
@@ -67,26 +81,35 @@ Locks in `lugwall-wallpaper/src/locks.rs` ignore poisoning (`unwrap_or_else`)
 so one panicking paint does not wedge the daemon. `Pipeline` adds:
 
 - `publish_lock`: serializes palette generation + JSON/template publication
-  across the worker, startup pass and `theme set`.
-- `pending_switch`: coalesces workspace switches when the bounded job queue is
-  full, so the watcher never blocks.
-- `stopping`: checked by the worker before starting new paints.
+  across the worker, startup pass, theme sync thread and `theme set`.
+- `stopping`: checked by the worker, paint thread and theme thread before
+  starting new work.
 
 ### Coalescing and ordering
 
-The pipeline queue is bounded (`JOB_QUEUE_CAP = 64`). The worker drains up to
-`DRAIN_BATCH_MAX = 64` jobs and compiles an ordered plan:
+The pipeline job queue is bounded (`JOB_QUEUE_CAP = 64`). Explicit queued RPC
+jobs are drained into an ordered plan (`DRAIN_BATCH_MAX = 64`):
 
-- a newer `Set` for the same `(monitor, workspace)` supersedes the older waiter,
-  which receives an explicit `"superseded by a newer wallpaper request"` error;
-- previews are newest-per-monitor and superseded waiters get an error;
-- repaint switches are applied in arrival order; one batch produces at most one
-  paint per named target, plus discovery when a monitor list changed.
+- a newer queued `Set` for the same `(monitor, workspace)` supersedes an older
+  queued waiter (which receives `"superseded by a newer wallpaper request"`);
+- queued previews are newest-per-monitor and superseded waiters get an error;
+- workspace events are **not** queued through the worker: `Pipeline::request_switch`
+  captures `WorkspaceEvent { sequence_id, output_id, workspace_id, workspace,
+  received_at }` at ingestion and submits directly to the async engine, so the
+  event stream is not blocked by palette/template work or an older animation;
+- only consecutive duplicate events for the same output/workspace/path are
+  dropped (Hyprland emits both `workspace` and `workspacev2` for one switch);
+- the engine admits requests per output in sequence order even when preparation
+  completes out of order. Only not-yet-started requests are coalesced; a
+  started transition is never cancelled, reset or overwritten by a newer event.
 
 Each worker operation allocates an `EventOperation` sequence (`seq`) when it
 starts. Events belonging to one operation share that sequence; the hub
 dispatcher delivers batches in sequence order. Persisted `last_pipeline.seq`
-keeps the counter monotonic across restarts.
+keeps the counter monotonic across restarts. Workspace transitions reach the
+theme thread through the engine's `WallpaperCommitted` event for the newest
+visible sequence, so an older transition completing late cannot reorder
+palette/theme updates.
 
 ## Data ownership
 
@@ -134,9 +157,11 @@ Startup (`daemon::serve`):
 Shutdown (`Daemon::perform_shutdown` + `Pipeline::stop_players`):
 
 1. `daemon.quit` reply is sent before shutdown side effects run.
-2. Request stop, cancel helpers/hooks/ffmpeg, enqueue `Job::Stop`, wait up to
-   6 s for the worker thread (covering the 5 s Vulkan fence timeout), kill any
-   remaining hooks.
+2. Request stop, cancel helpers/hooks/ffmpeg, call `Engine::request_stop`
+   (which fails/releases every pending/active transition into its terminal
+   state), enqueue `Job::Stop`, wake and join the paint/theme threads, wait up
+   to 6 s for the worker thread (covering the 5 s Vulkan fence timeout), kill
+   any remaining hooks.
 3. Stop all `mpvpaper` children.
 4. Seal the event hub with `engine.status_changed{daemon,stopping}`.
 5. Unlink the socket while still holding the startup lock, then release it.

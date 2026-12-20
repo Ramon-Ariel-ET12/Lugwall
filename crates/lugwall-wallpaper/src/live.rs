@@ -64,6 +64,13 @@ struct Output {
     surface: Option<wl_surface::WlSurface>,
     layer: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     configured: bool,
+    /// Output-owned frame callback sequence: every commit asks for one
+    /// `wl_surface.frame` callback; `frame_ready` opens only after it fires or
+    /// the bounded fallback elapses. Transitions never own this state.
+    callback_seq: u64,
+    callback_pending: bool,
+    callback_done: bool,
+    callback_pending_since: Option<Instant>,
     /// Persistent triple-buffered SHM backing store (`SLOTS = 3`). Creating a
     /// pool and buffer per animation frame is both slow (~2.5 s for a 21-frame
     /// slide) and incorrect: a buffer destroyed right after commit may be
@@ -85,10 +92,17 @@ struct Output {
 /// Frame slots inside one shared-memory pool, reused across every animation.
 const SLOTS: usize = 3;
 
-/// How long `acquire_slot` waits for the compositor to release a slot before
-/// returning backpressure (the frame is dropped; an unreleased buffer is never
-/// reused).
-const SLOT_WAIT: Duration = Duration::from_millis(3);
+/// If a compositor never delivers the output's frame callback (wedged display,
+/// minimized output, protocol edge), pacing falls back after this bound instead
+/// of freezing every active transition forever.
+const FRAME_CALLBACK_FALLBACK: Duration = Duration::from_millis(50);
+
+/// `wl_callback` user data: which output/generation a frame callback belongs to.
+#[derive(Clone, Copy, Debug)]
+struct FrameCallbackTag {
+    output_id: u64,
+    seq: u64,
+}
 
 struct ShmSlots {
     file: std::fs::File,
@@ -950,6 +964,12 @@ impl SurfaceBackend for WaylandBackend {
             live.detach_gpu();
         }
     }
+
+    fn frame_ready(&self, monitor: &str) -> bool {
+        let mut live = crate::locks::lock(&self.inner);
+        live.pump();
+        live.frame_ready(monitor)
+    }
 }
 
 fn debug_log(msg: &str) {
@@ -965,6 +985,7 @@ fn is_transient_slot_error(error: &str) -> bool {
     error.contains("no free GPU buffer slot")
         || error.contains("no free SHM buffer slot")
         || error.contains("still in use")
+        || error.contains("drm syncobj wait")
 }
 
 fn map_present_error(error: String) -> crate::render::RenderError {
@@ -976,6 +997,61 @@ fn map_present_error(error: String) -> crate::render::RenderError {
 }
 
 impl Live {
+    /// Ask the compositor for one frame callback owned by `output_id` before a
+    /// commit. The previous callback (if any) is superseded by the sequence id:
+    /// a late Done from an old generation is ignored for pacing.
+    fn request_frame_callback(&mut self, output_id: u64, surface: &wl_surface::WlSurface) {
+        let Some(idx) = self.index_of(output_id) else {
+            return;
+        };
+        let seq = {
+            let out = &mut self.state.outputs[idx];
+            out.callback_seq = out.callback_seq.wrapping_add(1);
+            out.callback_pending = true;
+            out.callback_done = false;
+            out.callback_pending_since = Some(Instant::now());
+            out.callback_seq
+        };
+        let qh = self.qh.clone();
+        surface.frame(&qh, FrameCallbackTag { output_id, seq });
+    }
+
+    /// True when this output may commit its next composed frame. Pumps the
+    /// Wayland connection without blocking; a missing callback falls back after
+    /// a bounded interval so a lost callback can never freeze active animations.
+    fn frame_ready(&mut self, monitor: &str) -> bool {
+        if !self.ready {
+            return true;
+        }
+        let Some(idx) = self.find_output(monitor) else {
+            return true;
+        };
+        let out = &mut self.state.outputs[idx];
+        if !out.callback_pending {
+            return true;
+        }
+        if out.callback_done {
+            out.callback_pending = false;
+            out.callback_done = false;
+            out.callback_pending_since = None;
+            return true;
+        }
+        if out
+            .callback_pending_since
+            .map(|t| t.elapsed() >= FRAME_CALLBACK_FALLBACK)
+            .unwrap_or(false)
+        {
+            debug_log(&format!(
+                "frame callback timed out on '{monitor}'; using fallback pacing"
+            ));
+            out.callback_pending = false;
+            out.callback_done = false;
+            out.callback_pending_since = None;
+            return true;
+        }
+        false
+    }
+
     fn reap_retired(&mut self) {
         for idx in 0..self.state.outputs.len() {
             let mut keep = Vec::new();
@@ -1228,52 +1304,42 @@ impl Live {
         };
         surface.attach(Some(&buffer), 0, 0);
         surface_damage(&surface, 0, 0, width_i32, height_i32);
+        self.request_frame_callback(output_id, &surface);
         surface.commit();
         self.flush()
     }
 
     #[cfg(feature = "gpu")]
     fn acquire_gpu_slot(&mut self, output_id: u64) -> Result<usize, String> {
-        let deadline = Instant::now() + SLOT_WAIT;
-        loop {
-            {
-                let idx = self
-                    .index_of(output_id)
-                    .ok_or("output removed while acquiring GPU slot")?;
-                let slots = self.state.outputs[idx]
-                    .gpu_slots
-                    .as_ref()
-                    .ok_or("no GPU slots")?;
-                for k in 0..slots.slots.len() {
-                    let s = (slots.next + k) % slots.slots.len();
-                    let slot = &slots.slots[s];
-                    let free = match &slots.sync {
-                        Some(shared) => match shared.release.get(s) {
-                            Some(timeline) => {
-                                slot_reusable(slot.released, slot.release_point, true, |point| {
-                                    shared
-                                        .drm
-                                        .signaled(timeline.handle, point)
-                                        .map_err(|e| format!("drm syncobj wait: {e}"))
-                                })?
-                            }
-                            None => false,
-                        },
-                        None => {
-                            slot_reusable(slot.released, slot.release_point, false, |_| Ok(false))?
-                        }
-                    };
-                    if free {
-                        return Ok(s);
+        let idx = self
+            .index_of(output_id)
+            .ok_or("output removed while acquiring GPU slot")?;
+        let slots = self.state.outputs[idx]
+            .gpu_slots
+            .as_ref()
+            .ok_or("no GPU slots")?;
+        for k in 0..slots.slots.len() {
+            let s = (slots.next + k) % slots.slots.len();
+            let slot = &slots.slots[s];
+            let free = match &slots.sync {
+                Some(shared) => match shared.release.get(s) {
+                    Some(timeline) => {
+                        slot_reusable(slot.released, slot.release_point, true, |point| {
+                            shared
+                                .drm
+                                .signaled(timeline.handle, point)
+                                .map_err(|e| format!("drm syncobj wait: {e}"))
+                        })?
                     }
-                }
+                    None => false,
+                },
+                None => slot_reusable(slot.released, slot.release_point, false, |_| Ok(false))?,
+            };
+            if free {
+                return Ok(s);
             }
-            if Instant::now() >= deadline {
-                return Err("no free GPU buffer slot".into());
-            }
-            self.pump();
-            std::thread::sleep(Duration::from_millis(1));
         }
+        Err("no free GPU buffer slot".into())
     }
 
     #[cfg(feature = "gpu")]
@@ -1579,6 +1645,9 @@ impl Live {
             surface.destroy();
         }
         self.state.outputs[idx].configured = false;
+        self.state.outputs[idx].callback_pending = false;
+        self.state.outputs[idx].callback_done = false;
+        self.state.outputs[idx].callback_pending_since = None;
     }
 
     /// Dispatch with a real deadline: poll the Wayland fd after preparing the
@@ -1744,6 +1813,7 @@ impl Live {
         }
         surface.attach(Some(&buffer), 0, 0);
         surface_damage(&surface, 0, 0, width_i32, height_i32);
+        self.request_frame_callback(output_id, &surface);
         surface.commit();
         if let Some(shm) = self.state.outputs[idx].shm.as_mut() {
             shm.next = (slot + 1) % SLOTS;
@@ -1752,25 +1822,15 @@ impl Live {
         Ok(())
     }
 
-    /// Pick a slot the compositor has released, preferring `next`. Waits at
-    /// most [`SLOT_WAIT`] for a release event, then returns a backpressure
-    /// error: an unreleased buffer is never overwritten.
+    /// Pick a free released slot immediately. Backpressure is reported to the
+    /// scheduler so it can retry on a later tick; the paint thread never sleeps
+    /// here and a busy slot ring is never overwritten.
     fn acquire_slot(&mut self, output_id: u64) -> Result<usize, String> {
-        let deadline = Instant::now() + SLOT_WAIT;
-        loop {
-            let idx = self
-                .index_of(output_id)
-                .ok_or("output removed while acquiring SHM slot")?;
-            let shm = self.state.outputs[idx].shm.as_ref().ok_or("no shm")?;
-            if let Some(slot) = free_shm_slot(&shm.released, shm.next) {
-                return Ok(slot);
-            }
-            if Instant::now() >= deadline {
-                return Err("no free SHM buffer slot".into());
-            }
-            self.pump();
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let idx = self
+            .index_of(output_id)
+            .ok_or("output removed while acquiring SHM slot")?;
+        let shm = self.state.outputs[idx].shm.as_ref().ok_or("no shm")?;
+        free_shm_slot(&shm.released, shm.next).ok_or_else(|| "no free SHM buffer slot".to_string())
     }
 
     /// Create (or recreate after a resize) the triple-buffered pool.
@@ -1933,6 +1993,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         surface: None,
                         layer: None,
                         configured: false,
+                        callback_seq: 0,
+                        callback_pending: false,
+                        callback_done: false,
+                        callback_pending_since: None,
                         shm: None,
                         retired_shm: Vec::new(),
                         #[cfg(feature = "gpu")]
@@ -2061,6 +2125,25 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
     ) {
         if matches!(event, wl_callback::Event::Done { .. }) {
             state.roundtrip_done = true;
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, FrameCallbackTag> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        tag: &FrameCallbackTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            if let Some(out) = state.outputs.iter_mut().find(|o| o.id == tag.output_id) {
+                if out.callback_pending && out.callback_seq == tag.seq {
+                    out.callback_done = true;
+                }
+            }
         }
     }
 }
@@ -2473,6 +2556,9 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
                 let output_id = state.outputs[idx].id;
                 state.outputs[idx].closed = true;
                 state.outputs[idx].configured = false;
+                state.outputs[idx].callback_pending = false;
+                state.outputs[idx].callback_done = false;
+                state.outputs[idx].callback_pending_since = None;
                 #[cfg(feature = "gpu")]
                 {
                     state.outputs[idx].sync = None;

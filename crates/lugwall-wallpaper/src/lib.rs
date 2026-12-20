@@ -1,15 +1,16 @@
 //! Lugwall wallpaper engine.
 //!
-//! This crate owns everything about putting pixels on a screen: per-monitor and
-//! per-workspace assignments, still-image decoding and preloading, transition
-//! blending, animated playback through an external player, the Hyprland
-//! workspace watcher, and presentation behind [`SurfaceBackend`]
-//! ([`backend::default_backend`] picks the live layer-shell backend when the
-//! `live` feature is on and a compositor answers, else [`NullBackend`]:
-//! degraded mode, where assignments still work).
+//! This crate owns everything about placing pixels on a screen: per-monitor and
+//! per-workspace assignments, still-image decoding and preloading, concurrent
+//! transition lifecycles, animated playback through an external player, the
+//! Hyprland workspace watcher, and presentation behind [`SurfaceBackend`].
 //!
-//! It does not know what a palette is: the color engine samples the path
-//! returned by [`Engine::palette_input`] on its own.
+//! Transitions are admitted in request-sequence order, own immutable source and
+//! destination snapshots and independent elapsed-time clocks, and are advanced
+//! and composed by a single presentation owner per output. The core engine is
+//! synchronous and time-injected ([`Engine::step_presentations`]); the daemon
+//! drives it from its dedicated paint thread, and tests drive it with a virtual
+//! clock.
 
 pub mod assign;
 pub mod backend;
@@ -20,15 +21,26 @@ pub mod gpu_render;
 pub mod live;
 pub mod locks;
 pub mod monitor;
+#[allow(dead_code)]
 mod pacing;
 pub mod player;
+pub mod prep;
 pub mod render;
+mod scene;
 pub mod transition;
 pub mod watch;
 
-use std::collections::HashMap;
+pub use prep::{NativePreparer, PrepJob, PrepResult, PreparedMedia, Preparer};
+pub use scene::{
+    EngineCounters, EngineDiagnostics, EngineEvent, OutputDiagnostics, PaintRequest, RequestKind,
+    RequestResult, RequestState, SetOutcome, StepReport, TransitionDiagnostics, TransitionState,
+    WorkspaceEvent,
+};
+
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -36,14 +48,34 @@ use thiserror::Error;
 use crate::assign::Assignments;
 use crate::decode::{is_animated, load, Decoded};
 use crate::player::{palette_source_for, PaletteSource, Player};
+use crate::prep::PrepService;
 use crate::render::{CpuRenderer, Frame, FrameRenderer, GraphicsInfo, RenderError, RendererKind};
+use crate::scene::{visible_layer_sequence, ActiveTransition, WallpaperSnapshot};
+use crate::transition::{Direction, Easing, Effect};
 
 /// Decoded source images kept warm (four 1080p wallpapers ≈ 25 MB).
 const PRELOADED_CAP: usize = 4;
 /// Cover-fitted frames kept warm (one per monitor plus one in flight).
 const FRAME_CACHE_CAP: usize = 3;
-/// Video poster frames kept warm (the current video and the previous one).
-const POSTER_CAP: usize = 2;
+
+/// Maximum concurrently animating transitions on one output. Started
+/// transitions are never cancelled to make room; extra prepared requests wait
+/// in the ordered admission queue until an active slot is released.
+pub const MAX_ACTIVE_TRANSITIONS_PER_OUTPUT: usize = 16;
+/// Maximum prepared/preparing requests queued behind the active transitions of
+/// one output. Overflow is explicit backpressure (reported and counted), never
+/// silent replacement of a running transition.
+pub const MAX_PENDING_REQUESTS_PER_OUTPUT: usize = 64;
+/// Number of background media preparation workers.
+pub const PREP_WORKERS: usize = 4;
+/// Bounded preparation job queue.
+pub const PREP_QUEUE_CAP: usize = 128;
+/// A visible transition that cannot present a frame for this long is failed
+/// rather than freezing every animation on the output.
+const MAX_PRESENTATION_STALL: Duration = Duration::from_secs(5);
+/// Retry spacing when the compositor has no frame callback / free buffer yet.
+/// This is an explicit scheduler retry, not a blocking wait inside presentation.
+const FRAME_RETRY: Duration = Duration::from_millis(2);
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -57,6 +89,16 @@ pub enum EngineError {
     NoCompositor(String),
     #[error("unknown monitor '{0}'")]
     UnknownMonitor(String),
+    #[error("daemon is stopping")]
+    Stopping,
+    #[error("engine overloaded: {0}")]
+    Overloaded(String),
+    #[error("stale event sequence {sequence} (last received {last})")]
+    StaleSequence { sequence: u64, last: u64 },
+    #[error("preparation failed: {0}")]
+    Preparation(String),
+    #[error("renderer: {0}")]
+    Render(String),
 }
 
 /// Presentation sink for decoded frames.
@@ -65,15 +107,10 @@ pub trait SurfaceBackend: Send + Sync {
     /// True when frames actually reach a screen.
     fn available(&self) -> bool;
     /// Present `frame`, already cover-fit to `width`×`height` and in the
-    /// engine's frame order: ARGB8888 little-endian (B,G,R,A in memory), which
-    /// is what `wl_shm` expects. The live backend writes it directly; other
-    /// backends may interpret the bytes freely.
+    /// engine's frame order: ARGB8888 little-endian (B,G,R,A in memory).
     fn show(&self, monitor: &str, frame: &[u8], width: u32, height: u32);
 
-    /// Present a backend-native frame. The default implementation converts to
-    /// CPU bytes (a readback for GPU frames) and calls [`Self::show`]; a live
-    /// backend that shares the GPU context overrides this to attach a DMA-BUF
-    /// buffer directly without a round trip through CPU memory.
+    /// Present a backend-native frame.
     fn present_frame(
         &self,
         monitor: &str,
@@ -99,9 +136,15 @@ pub trait SurfaceBackend: Send + Sync {
         }
     }
 
-    /// Release any GPU presentation resources after the engine falls back to
-    /// the CPU renderer. Backends without GPU state do nothing.
+    /// Release GPU presentation resources after the engine falls back to CPU.
     fn detach_gpu(&self) {}
+
+    /// True when output `monitor` may accept the next composed frame. The
+    /// default is always ready (headless/test backends); the live backend
+    /// gates this on the output-owned `wl_surface.frame` callback.
+    fn frame_ready(&self, _monitor: &str) -> bool {
+        true
+    }
 }
 
 /// Trace helper: `LUGWALL_DEBUG=1` makes engine decisions visible on stderr.
@@ -114,14 +157,12 @@ pub(crate) fn debug_log(msg: &str) {
     }
 }
 
-/// Headless backend: records the last frame per monitor. Used in tests and in
-/// degraded mode (where [`Engine::degraded`] reports presentation unavailable).
-/// A recorded frame: (width, height, B,G,R,A bytes).
 type RecordedFrame = (u32, u32, Vec<u8>);
 
+/// Headless backend: records the last frame per monitor.
 #[derive(Debug, Default)]
 pub struct NullBackend {
-    frames: std::sync::Mutex<HashMap<String, RecordedFrame>>,
+    frames: Mutex<HashMap<String, RecordedFrame>>,
 }
 
 impl NullBackend {
@@ -144,28 +185,11 @@ impl SurfaceBackend for NullBackend {
     }
 }
 
-/// What `set_wallpaper` did, for the daemon pipeline.
-#[derive(Debug, Clone)]
-pub struct SetOutcome {
-    pub monitor: String,
-    pub workspace: String,
-    pub path: PathBuf,
-    pub animated: bool,
-    /// Image the color engine should use (still path or poster path).
-    pub palette_path: PathBuf,
-}
-
 /// Insertion-ordered cache with a hard entry cap.
-///
-/// A decoded 1080p wallpaper is ~6 MB and a cover-fitted frame ~8 MB, so an
-/// unbounded map is a memory leak with a friendly name: the daemon used to grow
-/// by ~12 MB for every workspace it had ever displayed (measured 54 MB → 164 MB
-/// after visiting nine). The caps keep the hot pair — what is on screen and what
-/// is coming next — and let everything else be decoded again.
 #[derive(Debug)]
 struct Bounded<V> {
     cap: usize,
-    map: std::collections::HashMap<FrameKey, V>,
+    map: HashMap<FrameKey, V>,
     order: std::collections::VecDeque<FrameKey>,
 }
 
@@ -175,13 +199,9 @@ struct FrameKey {
     path: String,
     w: u32,
     h: u32,
-    /// Identity of the file's *content* (length + mtime). Without it, replacing
-    /// an image in place (`cp new.jpg hero.jpg`) kept serving the old pixels
-    /// from every cache until the daemon restarted.
     stamp: u64,
 }
 
-/// Cheap content identity for a file: length plus modification time.
 fn file_stamp(path: &str) -> u64 {
     use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(path) {
@@ -203,7 +223,6 @@ impl FrameKey {
         }
     }
 
-    /// Key for a cache that is not per-monitor or per-size.
     fn cache(path: &str) -> Self {
         Self {
             monitor: String::new(),
@@ -219,7 +238,7 @@ impl<V: Clone> Bounded<V> {
     fn new(cap: usize) -> Self {
         Self {
             cap,
-            map: std::collections::HashMap::with_capacity(cap),
+            map: HashMap::with_capacity(cap),
             order: std::collections::VecDeque::with_capacity(cap),
         }
     }
@@ -253,186 +272,143 @@ impl<V: Clone> Bounded<V> {
         self.order.clear();
     }
 
-    /// Drop every entry whose key fails `keep` (used when an output disappears).
     fn retain(&mut self, keep: impl Fn(&FrameKey) -> bool) {
         self.map.retain(|key, _| keep(key));
         self.order.retain(|key| keep(key));
     }
 }
 
-/// The wallpaper engine.
-pub struct Engine {
-    assignments: std::sync::Mutex<Assignments>,
-    preloaded: RwLock<Bounded<Arc<Decoded>>>,
-    posters: RwLock<Bounded<Arc<Decoded>>>,
-    poster_dir: PathBuf,
-    player: Arc<dyn Player>,
-    backend: Arc<dyn SurfaceBackend>,
-    renderer: RwLock<Arc<dyn FrameRenderer>>,
-    graphics: RwLock<GraphicsInfo>,
-    transition: std::sync::Mutex<TransitionSettings>,
-    /// Known output sizes (pixels). Refreshed from the compositor;
-    /// presentation falls back to image size when unknown.
-    sizes: std::sync::Mutex<HashMap<String, (u32, u32)>>,
-    /// Last cover-fit frame per (monitor, path, content stamp, w, h):
-    /// repeated paints (the workspace watcher repaints several times per
-    /// switch) then cost only the presentation copy. Keyed by path and file
-    /// stamp rather than by the decoded `Arc` address, because a freed image's
-    /// address can be reused by a later decode (see `frame_for`).
-    frame_cache: std::sync::Mutex<Bounded<Arc<Frame>>>,
-    /// Last frame presented per monitor. Transitions animate from what is on
-    /// screen rather than from black.
-    last_frame: std::sync::Mutex<HashMap<String, Arc<Frame>>>,
-    /// Animated wallpaper currently handed to the external player, per monitor.
-    /// Kept so a repaint for the same video does not paint a poster frame over
-    /// it and a switch to a still wallpaper stops the player.
-    playing: std::sync::Mutex<HashMap<String, String>>,
-    /// Workspace each monitor last showed, for slide direction.
-    shown_ws: std::sync::Mutex<HashMap<String, i32>>,
-    /// Monitors whose last transition was cut short by a newer paint request.
-    /// The frame on screen is a partial blend, so the next repaint for the same
-    /// target must not be skipped as "already shown".
-    incomplete: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Paint generations: a newer request for a monitor supersedes that
-    /// monitor's running animation, while an unrelated monitor's paint must not
-    /// cancel it. `global` is bumped by a paint request that names no output
-    /// (daemon reload, an unattributed compositor event) and supersedes all.
-    paint_gen: std::sync::Mutex<PaintGenerations>,
-    /// What each monitor is currently showing, so a repaint that catches a
-    /// transient/unmapped workspace keeps the current image instead of guessing.
-    shown: std::sync::Mutex<HashMap<String, String>>,
-    /// Daemon shutdown requested: never start a new external player/paint.
-    stop_requested: std::sync::atomic::AtomicBool,
-    /// The last paint ended because presentation backpressure dropped a frame.
-    last_backpressure: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    prepare_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    last_metrics: std::sync::Mutex<Option<AnimationMetrics>>,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct TransitionSettings {
-    effect: transition::Effect,
+    effect: Effect,
     duration_ms: u64,
-    easing: transition::Easing,
+    easing: Easing,
 }
 
 impl Default for TransitionSettings {
     fn default() -> Self {
         Self {
-            effect: transition::Effect::Slide,
+            effect: Effect::Slide,
             duration_ms: transition::DEFAULT_DURATION_MS,
-            easing: transition::Easing::default(),
+            easing: Easing::default(),
         }
     }
 }
 
-#[derive(Debug, Default)]
-struct PaintGenerations {
-    global: u64,
-    monitors: HashMap<String, u64>,
+#[derive(Clone)]
+struct PendingRequest {
+    request: PaintRequest,
+    prepared: Option<Result<PreparedMedia, String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PaintToken {
-    global: u64,
-    monitor: u64,
+#[derive(Clone)]
+struct CompletedLayer {
+    sequence_id: u64,
+    snapshot: WallpaperSnapshot,
+    kind: RequestKind,
 }
 
-/// Threshold above which a rendered frame counts as a late start.
-const LATE_START_TOLERANCE: Duration = Duration::from_millis(1);
-
-/// Metrics observed by the engine for one paint.
-///
-/// Scheduler decisions are not counted here: `rendered_frames` is incremented
-/// only after `Transition::render` returns and `backend_calls` only after
-/// `SurfaceBackend::show` returns. A successful `show` is a completed backend
-/// call, not proof that the compositor or display presented the frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct AnimationMetrics {
-    rendered_frames: u32,
-    backend_calls: u32,
-    skipped_slots: u32,
-    late_frame_starts: u32,
-    max_start_lateness: Duration,
-    render_time: Duration,
-    backend_call_time: Duration,
-    preparation_time: Duration,
-    animation_elapsed: Duration,
-    cancelled: bool,
+struct OutputRuntime {
+    output_id: String,
+    active: Vec<ActiveTransition>,
+    pending: BTreeMap<u64, PendingRequest>,
+    completed_top: Option<CompletedLayer>,
+    presented_frame: Option<Arc<Frame>>,
+    presented_path: Option<String>,
+    presented_workspace: Option<String>,
+    presented_workspace_id: Option<i32>,
+    presented_sequence: Option<u64>,
+    presented_animated: bool,
+    presented_palette_path: PathBuf,
+    last_received_sequence: u64,
+    last_activated_sequence: u64,
+    last_completed_sequence: u64,
+    last_activated_workspace: Option<String>,
+    last_activated_workspace_id: Option<i32>,
+    last_activated_path: Option<String>,
+    requested_workspace: Option<String>,
+    incomplete: bool,
+    needs_fallback_present: bool,
+    retry_at: Option<Instant>,
+    stall_since: Option<Instant>,
+    last_frame_ready: bool,
+    playing_path: Option<String>,
+    active_peak: usize,
 }
 
-impl AnimationMetrics {
-    /// Record the lateness observed when actual rendering starts.
-    fn note_render_start(&mut self, elapsed: Duration, deadline: Duration) -> Duration {
-        let lateness = elapsed.saturating_sub(deadline);
-        if lateness > LATE_START_TOLERANCE {
-            self.late_frame_starts += 1;
+impl OutputRuntime {
+    fn new(output_id: &str) -> Self {
+        Self {
+            output_id: output_id.to_string(),
+            active: Vec::new(),
+            pending: BTreeMap::new(),
+            completed_top: None,
+            presented_frame: None,
+            presented_path: None,
+            presented_workspace: None,
+            presented_workspace_id: None,
+            presented_sequence: None,
+            presented_animated: false,
+            presented_palette_path: PathBuf::new(),
+            last_received_sequence: 0,
+            last_activated_sequence: 0,
+            last_completed_sequence: 0,
+            last_activated_workspace: None,
+            last_activated_workspace_id: None,
+            last_activated_path: None,
+            requested_workspace: None,
+            incomplete: false,
+            needs_fallback_present: false,
+            retry_at: None,
+            stall_since: None,
+            last_frame_ready: true,
+            playing_path: None,
+            active_peak: 0,
         }
-        self.max_start_lateness = self.max_start_lateness.max(lateness);
-        lateness
     }
+}
 
-    fn add_render(&mut self, duration: Duration) {
-        self.rendered_frames += 1;
-        self.render_time += duration;
-    }
+type WakeCouple = Arc<(Mutex<u64>, Condvar)>;
+type WakeHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
-    fn add_backend_call(&mut self, duration: Duration) {
-        self.backend_calls += 1;
-        self.backend_call_time += duration;
-    }
-
-    fn total_preparation_and_animation(&self) -> Duration {
-        self.preparation_time + self.animation_elapsed
-    }
-
-    fn log(&self, target_ms: u64) {
-        debug_log(&format!(
-            "animation: rendered_frames={} backend_calls={} skipped_slots={} late_frame_starts={} max_start_lateness={:.1}ms render_time={:.1}ms backend_call_time={:.1}ms preparation_time={:.1}ms animation_elapsed={:.1}ms total_prep_animation={:.1}ms target={}ms cancelled={}",
-            self.rendered_frames,
-            self.backend_calls,
-            self.skipped_slots,
-            self.late_frame_starts,
-            self.max_start_lateness.as_secs_f64() * 1000.0,
-            self.render_time.as_secs_f64() * 1000.0,
-            self.backend_call_time.as_secs_f64() * 1000.0,
-            self.preparation_time.as_secs_f64() * 1000.0,
-            self.animation_elapsed.as_secs_f64() * 1000.0,
-            self.total_preparation_and_animation().as_secs_f64() * 1000.0,
-            target_ms,
-            self.cancelled
-        ));
-    }
+/// The wallpaper engine. All methods are thread-safe: request submission and
+/// diagnostics can run from IPC/watcher threads while the dedicated paint
+/// thread calls [`Engine::step_presentations`]. Only one thread may step at a
+/// time, and all Wayland/backend interaction happens from that thread.
+pub struct Engine {
+    assignments: Mutex<Assignments>,
+    preloaded: RwLock<Bounded<Arc<Decoded>>>,
+    poster_dir: PathBuf,
+    player: Arc<dyn Player>,
+    backend: Arc<dyn SurfaceBackend>,
+    renderer: RwLock<Arc<dyn FrameRenderer>>,
+    graphics: RwLock<GraphicsInfo>,
+    transition: Mutex<TransitionSettings>,
+    sizes: Mutex<HashMap<String, (u32, u32)>>,
+    frame_cache: Mutex<Bounded<Arc<Frame>>>,
+    outputs: Mutex<HashMap<String, Arc<Mutex<OutputRuntime>>>>,
+    next_sequence: AtomicU64,
+    stop_requested: AtomicBool,
+    counters: Mutex<EngineCounters>,
+    results: Mutex<BTreeMap<u64, RequestResult>>,
+    prep: PrepService,
+    stepping: Mutex<()>,
+    wake: WakeCouple,
+    results_wake: WakeCouple,
+    wake_hook: WakeHook,
+    epoch: Instant,
+    last_step: Mutex<Instant>,
 }
 
 impl Engine {
-    /// Tell the engine the daemon is shutting down so no paint or player can
-    /// start after the shutdown sweep.
-    pub fn request_stop(&self) {
-        self.stop_requested
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.request_repaint();
-    }
-
-    pub fn is_stopping(&self) -> bool {
-        self.stop_requested
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
     pub fn open(
         dir: &Path,
         poster_dir: PathBuf,
         player: Arc<dyn Player>,
         backend: Arc<dyn SurfaceBackend>,
     ) -> Result<Self, EngineError> {
-        let presentation = if backend.available() {
-            if backend.name() == "wayland" {
-                "wl_shm"
-            } else {
-                "headless"
-            }
+        let presentation = if backend.available() && backend.name() == "wayland" {
+            "wl_shm"
         } else {
             "headless"
         };
@@ -447,8 +423,6 @@ impl Engine {
         )
     }
 
-    /// Open the engine with an explicit renderer and diagnostics chosen by
-    /// [`backend::select_graphics`].
     pub fn open_with_graphics(
         dir: &Path,
         poster_dir: PathBuf,
@@ -457,43 +431,353 @@ impl Engine {
         renderer: Arc<dyn FrameRenderer>,
         graphics: GraphicsInfo,
     ) -> Result<Self, EngineError> {
+        Self::open_with_graphics_and_preparer(
+            dir,
+            poster_dir,
+            player,
+            backend,
+            renderer,
+            graphics,
+            Arc::new(NativePreparer),
+        )
+    }
+
+    pub fn open_with_preparer(
+        dir: &Path,
+        poster_dir: PathBuf,
+        player: Arc<dyn Player>,
+        backend: Arc<dyn SurfaceBackend>,
+        preparer: Arc<dyn Preparer>,
+    ) -> Result<Self, EngineError> {
+        let presentation = "headless";
+        let info = GraphicsInfo::cpu("cpu", backend.name(), presentation);
+        Self::open_with_graphics_and_preparer(
+            dir,
+            poster_dir,
+            player,
+            backend,
+            Arc::new(CpuRenderer),
+            info,
+            preparer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_graphics_and_preparer(
+        dir: &Path,
+        poster_dir: PathBuf,
+        player: Arc<dyn Player>,
+        backend: Arc<dyn SurfaceBackend>,
+        renderer: Arc<dyn FrameRenderer>,
+        graphics: GraphicsInfo,
+        preparer: Arc<dyn Preparer>,
+    ) -> Result<Self, EngineError> {
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let results_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let wake_hook: WakeHook = Arc::new(Mutex::new(None));
+        let on_ready: Option<Arc<dyn Fn() + Send + Sync>> = {
+            let wake = Arc::clone(&wake);
+            let hook = Arc::clone(&wake_hook);
+            Some(Arc::new(move || {
+                {
+                    let (lock, cvar) = &*wake;
+                    let mut g = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    *g = g.wrapping_add(1);
+                    cvar.notify_all();
+                }
+                if let Some(cb) = locks::lock(&hook).as_ref() {
+                    cb();
+                }
+            }))
+        };
+        let prep = PrepService::start(preparer, PREP_WORKERS, PREP_QUEUE_CAP, on_ready);
         Ok(Self {
-            assignments: std::sync::Mutex::new(Assignments::load(dir)?),
+            assignments: Mutex::new(Assignments::load(dir)?),
             preloaded: RwLock::new(Bounded::new(PRELOADED_CAP)),
-            posters: RwLock::new(Bounded::new(POSTER_CAP)),
             poster_dir,
             player,
             backend,
             renderer: RwLock::new(renderer),
             graphics: RwLock::new(graphics),
-            transition: std::sync::Mutex::new(TransitionSettings::default()),
-            sizes: std::sync::Mutex::new(HashMap::new()),
-            frame_cache: std::sync::Mutex::new(Bounded::new(FRAME_CACHE_CAP)),
-            last_frame: std::sync::Mutex::new(HashMap::new()),
-            shown_ws: std::sync::Mutex::new(HashMap::new()),
-            incomplete: std::sync::Mutex::new(std::collections::HashSet::new()),
-            playing: std::sync::Mutex::new(HashMap::new()),
-            paint_gen: std::sync::Mutex::new(PaintGenerations::default()),
-            shown: std::sync::Mutex::new(HashMap::new()),
-            stop_requested: std::sync::atomic::AtomicBool::new(false),
-            last_backpressure: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            prepare_hook: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            last_metrics: std::sync::Mutex::new(None),
+            transition: Mutex::new(TransitionSettings::default()),
+            sizes: Mutex::new(HashMap::new()),
+            frame_cache: Mutex::new(Bounded::new(FRAME_CACHE_CAP)),
+            outputs: Mutex::new(HashMap::new()),
+            next_sequence: AtomicU64::new(1),
+            stop_requested: AtomicBool::new(false),
+            counters: Mutex::new(EngineCounters::default()),
+            results: Mutex::new(BTreeMap::new()),
+            prep,
+            stepping: Mutex::new(()),
+            wake,
+            results_wake,
+            wake_hook,
+            epoch: Instant::now(),
+            last_step: Mutex::new(Instant::now()),
         })
+    }
+
+    /// Paint loop wake hook (called when a request is submitted, preparation
+    /// finishes or shutdown is requested).
+    pub fn set_wake_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *locks::lock(&self.wake_hook) = Some(hook);
+    }
+
+    fn notify_wake(&self) {
+        {
+            let (lock, cvar) = &*self.wake;
+            let mut g = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *g = g.wrapping_add(1);
+            cvar.notify_all();
+        }
+        if let Some(cb) = locks::lock(&self.wake_hook).as_ref() {
+            cb();
+        }
+    }
+
+    /// Current external wake generation; pass it to [`Self::wait_for_wake`].
+    pub fn wake_generation(&self) -> u64 {
+        let (lock, _) = &*self.wake;
+        let g = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *g
+    }
+
+    /// Wait until an external submit/prep/stop wake arrives after `after`, or
+    /// the optional timeout expires. Used by the daemon paint thread instead of
+    /// polling or sleeping through animation frames.
+    pub fn wait_for_wake(&self, after: u64, timeout: Option<Duration>) -> u64 {
+        let (lock, cvar) = &*self.wake;
+        let mut g = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        loop {
+            if *g != after {
+                return *g;
+            }
+            match timeout {
+                None => {
+                    g = match cvar.wait(g) {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                }
+                Some(d) => {
+                    let (next, _) = match cvar.wait_timeout(g, d) {
+                        Ok(v) => v,
+                        Err(p) => p.into_inner(),
+                    };
+                    g = next;
+                    if *g == after {
+                        return *g;
+                    }
+                }
+            }
+        }
+    }
+
+    fn bump_results(&self) {
+        {
+            let (lock, cvar) = &*self.results_wake;
+            let mut g = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *g = g.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    fn record_result(&self, result: RequestResult) {
+        let mut map = locks::lock(&self.results);
+        map.insert(result.sequence_id, result);
+        while map.len() > 512 {
+            if let Some(first) = map.keys().next().copied() {
+                map.remove(&first);
+            } else {
+                break;
+            }
+        }
+        drop(map);
+        self.bump_results();
+    }
+
+    pub fn request_result(&self, sequence_id: u64) -> Option<RequestResult> {
+        locks::lock(&self.results).get(&sequence_id).cloned()
+    }
+
+    /// Wait for a request to reach Prepared or Failed (pipeline worker) or
+    /// Completed/Failed (terminal waiters). The daemon paint thread must be
+    /// stepping the engine concurrently.
+    pub fn wait_for_request(
+        &self,
+        sequence_id: u64,
+        terminal: bool,
+        timeout: Duration,
+    ) -> Option<RequestResult> {
+        let deadline = Instant::now() + timeout;
+        let satisfies = |result: &RequestResult| {
+            result.state == RequestState::Failed
+                || (!terminal && result.state == RequestState::Prepared)
+                || (terminal && result.state == RequestState::Completed)
+        };
+        let (lock, cvar) = &*self.results_wake;
+        loop {
+            let g = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            // Check while holding the wake mutex so a concurrent record_result
+            // cannot slip its notification between the check and wait.
+            if let Some(result) = self.request_result(sequence_id) {
+                if satisfies(&result) {
+                    return Some(result);
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return self.request_result(sequence_id);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let _ = cvar.wait_timeout(g, remaining);
+        }
+    }
+
+    fn output_handle(&self, output_id: &str) -> Arc<Mutex<OutputRuntime>> {
+        let mut outputs = locks::lock(&self.outputs);
+        Arc::clone(
+            outputs
+                .entry(output_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(OutputRuntime::new(output_id)))),
+        )
+    }
+
+    fn get_output_handle(&self, output_id: &str) -> Option<Arc<Mutex<OutputRuntime>>> {
+        locks::lock(&self.outputs).get(output_id).cloned()
+    }
+
+    pub fn next_sequence_id(&self) -> u64 {
+        self.next_sequence.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn reserve_sequence(&self, sequence_id: u64) -> u64 {
+        if sequence_id == 0 {
+            self.next_sequence_id()
+        } else {
+            let _ = self
+                .next_sequence
+                .fetch_max(sequence_id + 1, Ordering::SeqCst);
+            sequence_id
+        }
+    }
+
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        self.abort_for_shutdown("daemon stopping");
+        self.notify_wake();
+        self.bump_results();
+    }
+
+    /// Fail every pending/active transition on shutdown so no lifecycle entry
+    /// is left non-terminal and blocked waiters are released.
+    pub fn abort_for_shutdown(&self, reason: &str) {
+        let handles: Vec<Arc<Mutex<OutputRuntime>>> = {
+            let outputs = locks::lock(&self.outputs);
+            outputs.values().cloned().collect()
+        };
+        for handle in handles {
+            let (monitor, pending, active) = {
+                let mut out = locks::lock(&handle);
+                let monitor = out.output_id.clone();
+                let pending: Vec<PendingRequest> = out.pending.values().cloned().collect();
+                let active: Vec<ActiveTransition> = std::mem::take(&mut out.active);
+                out.pending.clear();
+                if !active.is_empty() || !pending.is_empty() {
+                    out.incomplete = true;
+                }
+                (monitor, pending, active)
+            };
+            for pending in pending {
+                locks::lock(&self.counters).failed_requests += 1;
+                self.record_result(RequestResult {
+                    sequence_id: pending.request.sequence_id,
+                    output_id: monitor.clone(),
+                    workspace: pending.request.workspace.clone(),
+                    workspace_id: pending.request.workspace_id,
+                    path: pending.request.path.clone(),
+                    state: RequestState::Failed,
+                    outcome: None,
+                    error: Some(reason.to_string()),
+                    kind: pending.request.kind,
+                });
+            }
+            for t in active {
+                locks::lock(&self.counters).failed_transitions += 1;
+                locks::lock(&self.counters).released_transitions += 1;
+                self.record_result(RequestResult {
+                    sequence_id: t.sequence_id,
+                    output_id: monitor.clone(),
+                    workspace: t.destination.workspace.clone(),
+                    workspace_id: t.destination.workspace_id,
+                    path: t.destination.path.clone(),
+                    state: RequestState::Failed,
+                    outcome: None,
+                    error: Some(reason.to_string()),
+                    kind: t.request_kind,
+                });
+            }
+        }
+    }
+
+    /// True when this output still has pending preparation or active transitions.
+    pub fn has_activity(&self, monitor: &str) -> bool {
+        self.get_output_handle(monitor)
+            .map(|h| {
+                let out = locks::lock(&h);
+                !out.active.is_empty() || !out.pending.is_empty()
+            })
+            .unwrap_or(false)
+    }
+
+    /// Latest committed destination for re-assert cuts.
+    pub fn latest_committed_target(
+        &self,
+        monitor: &str,
+    ) -> Option<(Option<String>, Option<i32>, String)> {
+        let handle = self.get_output_handle(monitor)?;
+        let out = locks::lock(&handle);
+        out.completed_top.as_ref().map(|layer| {
+            (
+                layer.snapshot.workspace.clone(),
+                layer.snapshot.workspace_id,
+                layer.snapshot.path.clone(),
+            )
+        })
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
     }
 
     fn renderer(&self) -> Arc<dyn FrameRenderer> {
         locks::read(&self.renderer).clone()
     }
 
-    /// Snapshot of the selected graphics backend for status diagnostics.
     pub fn graphics_info(&self) -> GraphicsInfo {
         locks::read(&self.graphics).clone()
     }
 
-    /// Replace the active renderer with the CPU fallback after a GPU failure.
+    /// Swap the renderer to CPU after a GPU failure. Output frames from the
+    /// failed GPU are invalidated by the caller; caches are cleared here.
     fn disable_gpu(&self, reason: &str) {
         if self.renderer().kind() != RendererKind::Gpu {
             return;
@@ -515,11 +799,9 @@ impl Engine {
             info.fallback_reason = Some(reason.to_string());
         }
         locks::lock(&self.frame_cache).map_clear();
-        locks::lock(&self.last_frame).clear();
+        locks::lock(&self.counters).gpu_fallbacks += 1;
     }
 
-    /// Re-read output sizes from the compositor (best effort; failures keep
-    /// the previous map). Presentation uses these for cover-fit scaling.
     pub fn refresh_sizes(&self) {
         if let Ok(mons) = crate::monitor::discover() {
             let mut sizes = locks::lock(&self.sizes);
@@ -531,48 +813,99 @@ impl Engine {
         }
     }
 
-    /// Stop only the external player owned for `monitor` (preview clear when
-    /// the monitor has no assignment to restore).
+    /// Set output sizes without querying hyprctl (tests and deterministic
+    /// harnesses).
+    pub fn set_output_size(&self, monitor: &str, width: u32, height: u32) {
+        locks::lock(&self.sizes).insert(monitor.to_string(), (width, height));
+    }
+
     pub fn stop_monitor_player(&self, monitor: &str) {
-        locks::lock(&self.playing).remove(monitor);
+        if let Some(handle) = self.get_output_handle(monitor) {
+            let mut out = locks::lock(&handle);
+            out.playing_path = None;
+        }
         self.player.stop(monitor);
     }
 
-    /// Stop every external player (daemon shutdown). Child processes are reaped
-    /// so no `mpvpaper` is left painting after the daemon is gone.
     pub fn stop_all_players(&self) {
-        let mut playing = locks::lock(&self.playing);
-        for monitor in playing.keys() {
-            self.player.stop(monitor);
-        }
-        playing.clear();
-    }
-
-    /// Forget every per-monitor cache entry for outputs that are no longer
-    /// present, and release any player that was running on one.
-    ///
-    /// Called after a compositor hotplug event. Without it, re-adding an output
-    /// with the same connector name reused the old `shown`/frame/size entries:
-    /// the engine believed the recreated monitor already showed the wallpaper
-    /// and skipped the paint, leaving it blank.
-    pub fn retain_monitors(&self, present: &[String]) {
-        let keep = |monitor: &str| present.iter().any(|p| p == monitor);
-        {
-            let mut playing = locks::lock(&self.playing);
-            let gone: Vec<String> = playing
-                .keys()
-                .filter(|monitor| !keep(monitor))
-                .cloned()
-                .collect();
-            for monitor in gone {
-                playing.remove(&monitor);
-                self.player.stop(&monitor);
+        let handles: Vec<Arc<Mutex<OutputRuntime>>> = {
+            let outputs = locks::lock(&self.outputs);
+            outputs.values().cloned().collect()
+        };
+        for handle in handles {
+            let monitor = {
+                let mut out = locks::lock(&handle);
+                let monitor = out.output_id.clone();
+                let had = out.playing_path.take().is_some();
+                (monitor, had)
+            };
+            if monitor.1 {
+                self.player.stop(&monitor.0);
             }
         }
-        locks::lock(&self.shown).retain(|monitor, _| keep(monitor));
-        locks::lock(&self.shown_ws).retain(|monitor, _| keep(monitor));
-        locks::lock(&self.incomplete).retain(|monitor| keep(monitor));
-        locks::lock(&self.last_frame).retain(|monitor, _| keep(monitor));
+    }
+
+    /// Forget outputs that disappeared (hotplug). Active/pending transitions on
+    /// removed outputs are failed/released explicitly (exceptional lifecycle
+    /// case); remaining outputs are untouched.
+    pub fn retain_monitors(&self, present: &[String]) {
+        let keep = |monitor: &str| present.iter().any(|p| p == monitor);
+        let removed: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
+            let mut outputs = locks::lock(&self.outputs);
+            let names: Vec<String> = outputs.keys().filter(|name| !keep(name)).cloned().collect();
+            names
+                .into_iter()
+                .filter_map(|n| outputs.remove(&n).map(|h| (n, h)))
+                .collect()
+        };
+        for (name, handle) in removed {
+            let (pending, active, playing, output_id) = {
+                let mut out = locks::lock(&handle);
+                let pending: Vec<PendingRequest> = out.pending.values().cloned().collect();
+                let active: Vec<ActiveTransition> = std::mem::take(&mut out.active);
+                out.pending.clear();
+                out.incomplete = true;
+                (
+                    pending,
+                    active,
+                    out.playing_path.take(),
+                    out.output_id.clone(),
+                )
+            };
+            for p in pending {
+                locks::lock(&self.counters).failed_requests += 1;
+                self.record_result(RequestResult {
+                    sequence_id: p.request.sequence_id,
+                    output_id: name.clone(),
+                    workspace: p.request.workspace.clone(),
+                    workspace_id: p.request.workspace_id,
+                    path: p.request.path.clone(),
+                    state: RequestState::Failed,
+                    outcome: None,
+                    error: Some("output removed".to_string()),
+                    kind: p.request.kind,
+                });
+            }
+            for t in active {
+                locks::lock(&self.counters).failed_transitions += 1;
+                locks::lock(&self.counters).released_transitions += 1;
+                self.record_result(RequestResult {
+                    sequence_id: t.sequence_id,
+                    output_id: name.clone(),
+                    workspace: t.destination.workspace.clone(),
+                    workspace_id: t.destination.workspace_id,
+                    path: t.destination.path.clone(),
+                    state: RequestState::Failed,
+                    outcome: None,
+                    error: Some("output removed".to_string()),
+                    kind: t.request_kind,
+                });
+            }
+            if playing.is_some() {
+                self.player.stop(&output_id);
+            }
+            debug_log(&format!("retain_monitors: removed output {name}"));
+        }
         locks::lock(&self.sizes).retain(|monitor, _| keep(monitor));
         locks::lock(&self.frame_cache).retain(|key| keep(&key.monitor));
     }
@@ -586,106 +919,10 @@ impl Engine {
         locks::lock(&self.assignments).dir().to_path_buf()
     }
 
-    /// Re-apply the mapped wallpaper for every currently active workspace.
-    /// Used by the workspace watcher and by `daemon.reload`.
-    pub fn apply_current(&self) {
-        let mons = crate::monitor::discover().unwrap_or_default();
-        debug_log(&format!("apply_current: discover -> {mons:?}"));
-        let active: Vec<(String, i32)> = mons.into_iter().map(|m| (m.name, m.workspace)).collect();
-        self.apply_current_known(&active);
-    }
-
-    /// Repaint the mapping for each `(monitor, active_workspace)` pair.
-    /// Split out from [`Engine::apply_current`] so the logic is testable
-    /// without a compositor.
-    ///
-    /// Returns the monitors that actually repainted, so the caller can follow
-    /// each of them with the matching palette and theme (and skip the ones that
-    /// already showed the right wallpaper).
-    pub fn apply_current_known(&self, active: &[(String, i32)]) -> Vec<(String, i32)> {
-        self.repaint_active(active, None)
-    }
-
-    /// [`Engine::apply_current_known`] with an explicit effect.
-    ///
-    /// The daemon's post-switch re-asserts pass [`transition::Effect::Cut`]:
-    /// they exist to correct a frame the compositor replaced with its own
-    /// pre-switch snapshot, and replaying the full animation for a correction
-    /// would visibly animate the same switch twice.
-    ///
-    /// A target whose previous transition was interrupted is repainted even
-    /// though `shown` already names it: the screen only holds a partial blend.
-    ///
-    /// An event-driven pass (`effect: None`) cuts, it does not replay the
-    /// configured transition: on a workspace switch the compositor is already
-    /// animating that change, so our own slide would show the same switch a
-    /// second time once the workspace had been replaced. The configured
-    /// transition belongs to an explicit `set`, where nothing else animates.
-    pub fn repaint_active(
-        &self,
-        active: &[(String, i32)],
-        effect: Option<transition::Effect>,
-    ) -> Vec<(String, i32)> {
-        let mut painted = Vec::new();
-        for (name, workspace) in active {
-            let ws = workspace.to_string();
-            match self.get(name, &ws) {
-                Some(path) => {
-                    let previous = locks::lock(&self.shown).get(name).cloned();
-                    let previous_ws = locks::lock(&self.shown_ws).get(name).copied();
-                    let unfinished = locks::lock(&self.incomplete).contains(name);
-                    // An explicit effect means "paint this pass regardless":
-                    // it is a correction, not an event-driven repaint.
-                    if effect.is_none()
-                        && previous.as_deref() == Some(path.as_str())
-                        && previous_ws == Some(*workspace)
-                        && !unfinished
-                    {
-                        // Same wallpaper already on this monitor: a compositor
-                        // event storm (workspace + layer churn) must not restart
-                        // the animation.
-                        debug_log(&format!("apply_current: {name} ws {ws} unchanged"));
-                        continue;
-                    }
-                    let dir = transition::direction_for(previous_ws, *workspace);
-                    debug_log(&format!(
-                        "apply_current: {name} ws {ws} -> {path} (dir {:?}, forced: {})",
-                        dir,
-                        effect.is_some()
-                    ));
-                    // One transition for both paths: an explicit set and a
-                    // workspace switch use the same configured effect. A switch
-                    // must still be a single paint — a second paint (a client
-                    // re-applying the palette through `set`) is what used to
-                    // replay the transition after the workspace had changed.
-                    let eff = effect.unwrap_or_else(|| self.effect());
-                    if let Err(e) = self.present_directed(name, Some(&ws), &path, eff, dir) {
-                        debug_log(&format!("apply_current: present failed: {e}"));
-                    } else {
-                        painted.push((name.clone(), *workspace));
-                    }
-                }
-                None => {
-                    // Unmapped workspace (or a transient workspace id seen while
-                    // the compositor animates): keep whatever is already on
-                    // screen. Guessing another workspace's image would flash the
-                    // wrong wallpaper.
-                    let shown = locks::lock(&self.shown).get(name).cloned();
-                    debug_log(&format!(
-                        "apply_current: {name} ws {ws} -> no mapping (showing {shown:?})"
-                    ));
-                }
-            }
-        }
-        painted
-    }
-
-    /// Name of that player ("mpvpaper" when present).
     pub fn player_name(&self) -> Option<&'static str> {
         self.player.available().then(|| self.player.name())
     }
 
-    /// True when frames reach a real screen.
     pub fn degraded(&self) -> bool {
         !self.backend.available()
     }
@@ -698,85 +935,45 @@ impl Engine {
         locks::lock(&self.transition).duration_ms = ms.clamp(50, 2000);
     }
 
-    pub fn set_easing(&self, easing: transition::Easing) {
+    pub fn transition_ms(&self) -> u64 {
+        locks::lock(&self.transition).duration_ms
+    }
+
+    pub fn set_easing(&self, easing: Easing) {
         locks::lock(&self.transition).easing = easing;
     }
 
-    pub fn easing(&self) -> transition::Easing {
+    pub fn easing(&self) -> Easing {
         locks::lock(&self.transition).easing
     }
 
-    /// True when `monitor` is already painting (or has painted) the assignment
-    /// for `workspace`.
-    ///
-    /// The watcher uses this to ignore the redundant lines of one compositor
-    /// event burst: cancelling a running animation that is already heading for
-    /// the same target only made the switch stutter.
-    pub fn shows(&self, monitor: &str, workspace: i32) -> bool {
-        let ws = workspace.to_string();
-        let Some(path) = self.get(monitor, &ws) else {
-            return false;
-        };
-        let shown = locks::lock(&self.shown).get(monitor).cloned();
-        let shown_ws = locks::lock(&self.shown_ws).get(monitor).copied();
-        shown.as_deref() == Some(path.as_str()) && shown_ws == Some(workspace)
-    }
-
-    /// Supersede every running animation (a paint request that names no
-    /// output, or a reload).
-    pub fn request_repaint(&self) {
-        locks::lock(&self.paint_gen).global += 1;
-    }
-
-    /// Supersede only `monitor`'s running animation: a switch on one output
-    /// must not abort a transition on another.
-    pub fn request_repaint_for(&self, monitor: &str) {
-        let mut generations = locks::lock(&self.paint_gen);
-        *generations.monitors.entry(monitor.to_string()).or_default() += 1;
-    }
-
-    fn begin_paint(&self, monitor: &str) -> PaintToken {
-        let mut generations = locks::lock(&self.paint_gen);
-        let global = generations.global;
-        let monitor_gen = generations.monitors.entry(monitor.to_string()).or_default();
-        *monitor_gen += 1;
-        PaintToken {
-            global,
-            monitor: *monitor_gen,
-        }
-    }
-
-    fn paint_is_current(&self, monitor: &str, token: PaintToken) -> bool {
-        let generations = locks::lock(&self.paint_gen);
-        generations.global == token.global
-            && generations.monitors.get(monitor).copied().unwrap_or(0) == token.monitor
-    }
-
-    fn finish_metrics(&self, mut metrics: AnimationMetrics, target_ms: u64, cancelled: bool) {
-        metrics.cancelled = cancelled;
-        metrics.log(target_ms);
-        #[cfg(test)]
-        {
-            *locks::lock(&self.last_metrics) = Some(metrics);
-        }
-    }
-
-    #[cfg(test)]
-    fn set_prepare_hook(&self, hook: impl FnOnce() + Send + 'static) {
-        *locks::lock(&self.prepare_hook) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    fn last_animation_metrics(&self) -> Option<AnimationMetrics> {
-        *locks::lock(&self.last_metrics)
-    }
-
-    pub fn set_effect(&self, effect: transition::Effect) {
+    pub fn set_effect(&self, effect: Effect) {
         locks::lock(&self.transition).effect = effect;
     }
 
-    pub fn effect(&self) -> transition::Effect {
+    pub fn effect(&self) -> Effect {
         locks::lock(&self.transition).effect
+    }
+
+    pub fn get(&self, monitor: &str, workspace: &str) -> Option<String> {
+        locks::lock(&self.assignments)
+            .get(monitor, workspace)
+            .map(str::to_string)
+    }
+
+    pub fn workspaces_for(&self, monitor: &str) -> BTreeMap<String, String> {
+        locks::lock(&self.assignments).workspaces_for(monitor)
+    }
+
+    pub fn monitors(&self) -> Vec<String> {
+        locks::lock(&self.assignments).monitors()
+    }
+
+    pub fn palette_input(&self, path: &str) -> PathBuf {
+        match palette_source_for(path) {
+            PaletteSource::Still(p) => p,
+            PaletteSource::PosterNeeded(p) => player::poster_path(&self.poster_dir, &p),
+        }
     }
 
     /// Decode every assigned still wallpaper into memory. Returns decoded count.
@@ -801,15 +998,11 @@ impl Engine {
             threads
         }
         .max(1);
-        // Warming more images than the cache holds would decode them only to
-        // evict them again, so the preload is capped at the cache size.
-        // One image is routinely assigned to many workspaces; decoding it once
-        // per assignment would evict the very entry it just warmed.
         let mut seen = std::collections::HashSet::new();
         paths.retain(|p| seen.insert(p.clone()));
         paths.truncate(PRELOADED_CAP);
         let workers = workers.min(paths.len().max(1));
-        let queue = std::sync::Mutex::new(paths.into_iter());
+        let queue = Mutex::new(paths.into_iter());
         let done = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -817,16 +1010,13 @@ impl Engine {
                     let next = locks::lock(&queue).next();
                     let Some(path) = next else { break };
                     if let Ok(img) = load(&path) {
-                        self.preloaded
-                            .write()
-                            .unwrap()
-                            .insert(FrameKey::cache(&path), img);
-                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        locks::write(&self.preloaded).insert(FrameKey::cache(&path), img);
+                        done.fetch_add(1, Ordering::Relaxed);
                     }
                 });
             }
         });
-        done.load(std::sync::atomic::Ordering::Relaxed)
+        done.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -844,41 +1034,7 @@ impl Engine {
         Some(img)
     }
 
-    fn poster(&self, video: &Path) -> Option<Arc<Decoded>> {
-        let key = FrameKey::cache(&video.to_string_lossy());
-        if let Some(img) = locks::read(&self.posters).get(&key) {
-            return Some(img);
-        }
-        let path = player::ensure_poster(&self.poster_dir, video).ok()?;
-        let img = load(&path.to_string_lossy()).ok()?;
-        locks::write(&self.posters).insert(key, Arc::clone(&img));
-        Some(img)
-    }
-
-    /// Present `path` first, then persist the assignment.
-    ///
-    /// The order matters: persisting before the image is validated used to leave
-    /// a typo'd path permanently mapped to the workspace, so every later switch
-    /// painted nothing (and the error appeared only once).
-    pub fn set_wallpaper(
-        &self,
-        monitor: &str,
-        workspace: &str,
-        path: &str,
-    ) -> Result<SetOutcome, EngineError> {
-        if !crate::assign::valid_monitor(monitor) {
-            return Err(EngineError::Assign(
-                crate::assign::AssignError::InvalidMonitor(monitor.to_string()),
-            ));
-        }
-        let outcome = self.present(monitor, Some(workspace), path)?;
-        locks::lock(&self.assignments).set(monitor, workspace, path)?;
-        Ok(outcome)
-    }
-
-    /// Validate one wallpaper path without presenting it. Animated files need
-    /// the external player; still files only have their header/dimensions read
-    /// so a large batch does not decode every image up front.
+    /// Validate a wallpaper path without decoding all pixels.
     pub fn validate_wallpaper(&self, path: &str) -> Result<(), EngineError> {
         let file = std::fs::File::open(path).map_err(|source| {
             EngineError::Decode(decode::DecodeError::Read {
@@ -908,23 +1064,1736 @@ impl Engine {
         Ok(())
     }
 
-    /// Validate a whole batch first, persist it with one atomic write, and
-    /// paint at most the currently active workspace when it is part of the
-    /// batch. Inactive slots are stored without rendering or changing the
-    /// visible monitor. A failed validation or write leaves assignments
-    /// untouched; if presenting the active slot fails after the write, the
-    /// previous map is restored and the previous active image repainted.
-    pub fn set_wallpapers_batch(
+    fn frame_for(
+        &self,
+        renderer: &Arc<dyn FrameRenderer>,
+        monitor: &str,
+        path: &str,
+        img: &Arc<Decoded>,
+        w: u32,
+        h: u32,
+    ) -> Result<Arc<Frame>, RenderError> {
+        let key = FrameKey::new(monitor, path, w, h);
+        if let Some(frame) = locks::lock(&self.frame_cache).get(&key) {
+            return Ok(frame);
+        }
+        let frame = Arc::new(renderer.cover_fit(img, w, h)?);
+        locks::lock(&self.frame_cache).insert(key, Arc::clone(&frame));
+        Ok(frame)
+    }
+
+    /// Frame for the color engine's fallback/test path without going through
+    /// the async request queue.
+    pub fn seed_shown(&self, monitor: &str, workspace: i32, path: &str) {
+        let handle = self.output_handle(monitor);
+        let mut out = locks::lock(&handle);
+        out.last_activated_workspace = Some(workspace.to_string());
+        out.last_activated_workspace_id = Some(workspace);
+        out.last_activated_path = Some(path.to_string());
+        out.requested_workspace = Some(workspace.to_string());
+        out.incomplete = false;
+        out.presented_path = Some(path.to_string());
+        out.presented_workspace = Some(workspace.to_string());
+        out.presented_workspace_id = Some(workspace);
+        out.presented_sequence = Some(0);
+        out.presented_animated = is_animated(path);
+        drop(out);
+        if !is_animated(path) {
+            if let Some(img) = self.still(path) {
+                let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
+                let renderer = self.renderer();
+                if let Ok(frame) = self.frame_for(&renderer, monitor, path, &img, w, h) {
+                    let mut out = locks::lock(&handle);
+                    out.presented_frame = Some(frame);
+                    out.presented_palette_path = PathBuf::from(path);
+                    if out.completed_top.is_none() {
+                        out.completed_top = Some(CompletedLayer {
+                            sequence_id: 0,
+                            snapshot: WallpaperSnapshot {
+                                path: path.to_string(),
+                                workspace: Some(workspace.to_string()),
+                                workspace_id: Some(workspace),
+                                animated: false,
+                                palette_path: PathBuf::from(path),
+                                frame: out.presented_frame.clone().unwrap(),
+                            },
+                            kind: RequestKind::Startup,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frame_cache_len(&self) -> usize {
+        locks::lock(&self.frame_cache).len()
+    }
+
+    /// Check whether the latest target for `(monitor, workspace)` is already
+    /// pending, active or completed. Used by the watcher to suppress duplicate
+    /// composer event bursts without cancelling anything.
+    pub fn shows(&self, monitor: &str, workspace: i32) -> bool {
+        let ws = workspace.to_string();
+        let Some(path) = self.get(monitor, &ws) else {
+            return false;
+        };
+        let Some(handle) = self.get_output_handle(monitor) else {
+            return false;
+        };
+        let out = locks::lock(&handle);
+        if out.requested_workspace.as_deref() != Some(ws.as_str()) {
+            return false;
+        }
+        let latest_pending = out.pending.values().last().map(|p| &p.request);
+        if let Some(req) = latest_pending {
+            return req.workspace.as_deref() == Some(ws.as_str()) && req.path == path;
+        }
+        let latest_active = out.active.iter().max_by_key(|t| t.sequence_id);
+        if let Some(t) = latest_active {
+            return t.destination.workspace.as_deref() == Some(ws.as_str())
+                && t.destination.path == path;
+        }
+        out.presented_workspace.as_deref() == Some(ws.as_str())
+            && out.presented_path.as_deref() == Some(path.as_str())
+    }
+
+    pub fn submit_workspace_event(
+        &self,
+        event: WorkspaceEvent,
+        effect: Effect,
+        duration_ms: u64,
+        easing: Easing,
+    ) -> Result<Option<u64>, EngineError> {
+        // Resolve the assignment with the captured workspace identity. Never
+        // substitute a later global active-workspace query result.
+        let Some(path) = self.get(&event.output_id, &event.workspace) else {
+            locks::lock(&self.counters).unmapped_events += 1;
+            return Ok(None);
+        };
+        let request = PaintRequest {
+            sequence_id: event.sequence_id,
+            output_id: event.output_id,
+            workspace: Some(event.workspace),
+            workspace_id: Some(event.workspace_id),
+            path,
+            effect,
+            direction: None,
+            duration_ms,
+            easing,
+            kind: RequestKind::Workspace,
+            persist_assignment: false,
+            received_at: Some(event.received_at),
+        };
+        self.submit_request(request).map(Some)
+    }
+
+    /// Submit an explicit set/preview/startup/reassert request asynchronously.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_set(
         &self,
         monitor: &str,
-        entries: &[(String, String)],
-        active_workspace: Option<&str>,
-    ) -> Result<Option<SetOutcome>, EngineError> {
-        if !crate::assign::valid_monitor(monitor) {
-            return Err(EngineError::Assign(
-                crate::assign::AssignError::InvalidMonitor(monitor.to_string()),
+        workspace: Option<&str>,
+        path: &str,
+        effect: Effect,
+        duration_ms: u64,
+        easing: Easing,
+        kind: RequestKind,
+        persist_assignment: bool,
+    ) -> Result<u64, EngineError> {
+        let workspace_id = workspace.and_then(|ws| ws.parse::<i32>().ok());
+        let request = PaintRequest {
+            sequence_id: 0,
+            output_id: monitor.to_string(),
+            workspace: workspace.map(str::to_string),
+            workspace_id,
+            path: path.to_string(),
+            effect,
+            direction: Some(Direction::Flat),
+            duration_ms,
+            easing,
+            kind,
+            persist_assignment,
+            received_at: None,
+        };
+        self.submit_request(request)
+    }
+
+    /// Queue one paint request. Media preparation starts immediately on a
+    /// bounded worker; admission happens in sequence order inside
+    /// [`Engine::step_presentations`].
+    pub fn submit_request(&self, mut request: PaintRequest) -> Result<u64, EngineError> {
+        if self.is_stopping() {
+            return Err(EngineError::Stopping);
+        }
+        if !assign::valid_monitor(&request.output_id) {
+            return Err(EngineError::Assign(assign::AssignError::InvalidMonitor(
+                request.output_id,
+            )));
+        }
+        if request.path.is_empty() {
+            return Err(EngineError::Decode(decode::DecodeError::Decode {
+                path: String::new(),
+                detail: "empty wallpaper path".into(),
+            }));
+        }
+        if is_animated(&request.path) && !self.player.available() {
+            return Err(EngineError::Player(player::PlayerError::Missing));
+        }
+        request.sequence_id = self.reserve_sequence(request.sequence_id);
+        if request.workspace_id.is_none() {
+            request.workspace_id = request
+                .workspace
+                .as_deref()
+                .and_then(|ws| ws.parse::<i32>().ok());
+        }
+        // Per-output ordered admission: in addition to the global monotonic
+        // sequence, reject regressions for this output.
+        let handle = self.output_handle(&request.output_id);
+        let sequence_id = request.sequence_id;
+        let output_id = request.output_id.clone();
+        let path = request.path.clone();
+        {
+            let mut out = locks::lock(&handle);
+            if sequence_id <= out.last_received_sequence {
+                drop(out);
+                locks::lock(&self.counters).stale_events += 1;
+                return Err(EngineError::StaleSequence {
+                    sequence: sequence_id,
+                    last: self
+                        .get_output_handle(&output_id)
+                        .map(|h| locks::lock(&h).last_received_sequence)
+                        .unwrap_or(0),
+                });
+            }
+            if out.pending.len() >= MAX_PENDING_REQUESTS_PER_OUTPUT {
+                drop(out);
+                locks::lock(&self.counters).overload_events += 1;
+                return Err(EngineError::Overloaded(format!(
+                    "pending request limit {MAX_PENDING_REQUESTS_PER_OUTPUT} reached on {output_id}"
+                )));
+            }
+            out.last_received_sequence = sequence_id;
+            if request.kind == RequestKind::Workspace || request.kind == RequestKind::Set {
+                out.requested_workspace = request.workspace.clone();
+            }
+            let pending_count = out.pending.len() + 1;
+            out.pending.insert(
+                sequence_id,
+                PendingRequest {
+                    request: request.clone(),
+                    prepared: None,
+                },
+            );
+            drop(out);
+            let mut counters = locks::lock(&self.counters);
+            counters.max_pending_requests = counters.max_pending_requests.max(pending_count);
+        }
+        let job = PrepJob {
+            sequence_id,
+            output_id: output_id.clone(),
+            path,
+            poster_dir: self.poster_dir.clone(),
+        };
+        if let Err(err) = self.prep.submit(job) {
+            let mut out = locks::lock(&handle);
+            out.pending.remove(&sequence_id);
+            drop(out);
+            locks::lock(&self.counters).overload_events += 1;
+            return Err(EngineError::Overloaded(err));
+        }
+        self.notify_wake();
+        Ok(sequence_id)
+    }
+
+    fn ingest_prep_results(&self) {
+        while let Some(result) = self.prep.try_recv() {
+            let Some(handle) = self.get_output_handle(&result.output_id) else {
+                continue;
+            };
+            let mut out = locks::lock(&handle);
+            if let Some(pending) = out.pending.get_mut(&result.sequence_id) {
+                if pending.request.path == result.path && pending.prepared.is_none() {
+                    pending.prepared = Some(result.result);
+                }
+            }
+        }
+    }
+
+    /// Advance every active transition on every output and present one
+    /// coherent composed frame where one is due and the backend is ready.
+    pub fn step_presentations(&self, now: Instant) -> StepReport {
+        let _stepping = locks::lock(&self.stepping);
+        if self.is_stopping() {
+            self.abort_for_shutdown("daemon stopping");
+            return StepReport::default();
+        }
+        self.ingest_prep_results();
+        *locks::lock(&self.last_step) = now;
+        let mut report = StepReport::default();
+        let handles: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
+            let outputs = locks::lock(&self.outputs);
+            let mut list: Vec<(String, Arc<Mutex<OutputRuntime>>)> = outputs
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list
+        };
+        for (name, handle) in handles {
+            self.admit_ready(&name, &handle, now, &mut report);
+            self.advance_and_present(&name, &handle, now, &mut report);
+            self.reconcile_player(&name, &handle);
+        }
+        // Aggregate counts.
+        let mut active = 0usize;
+        let mut pending = 0usize;
+        for (_, handle) in {
+            let outputs = locks::lock(&self.outputs);
+            outputs
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect::<Vec<_>>()
+        } {
+            let out = locks::lock(&handle);
+            active += out.active.len();
+            pending += out.pending.len();
+        }
+        report.active_transitions = active;
+        report.pending_requests = pending;
+        self.bump_results();
+        report
+    }
+
+    fn admit_ready(
+        &self,
+        _name: &str,
+        handle: &Arc<Mutex<OutputRuntime>>,
+        now: Instant,
+        report: &mut StepReport,
+    ) {
+        loop {
+            let ready = {
+                let out = locks::lock(handle);
+                if out.active.len() >= MAX_ACTIVE_TRANSITIONS_PER_OUTPUT {
+                    break;
+                }
+                let Some((&seq, _)) = out.pending.iter().next() else {
+                    break;
+                };
+                let Some(pending) = out.pending.get(&seq) else {
+                    break;
+                };
+                if pending.prepared.is_none() {
+                    break;
+                }
+                true
+            };
+            if !ready {
+                break;
+            }
+            let (request, prepared) = {
+                let mut out = locks::lock(handle);
+                let Some((&seq, _)) = out.pending.iter().next() else {
+                    break;
+                };
+                let Some(pending) = out.pending.remove(&seq) else {
+                    break;
+                };
+                let prepared = pending.prepared.expect("checked ready");
+                (pending.request, prepared)
+            };
+            let media = match prepared {
+                Ok(media) => media,
+                Err(error) => {
+                    self.fail_request(&request, error, report);
+                    continue;
+                }
+            };
+            locks::write(&self.preloaded)
+                .insert(FrameKey::cache(&request.path), Arc::clone(&media.image));
+            let built = self.build_active(handle, &request, media.clone(), now);
+            let active = match built {
+                Ok(mut active) => {
+                    active.state = TransitionState::Running;
+                    active
+                }
+                Err(error) => {
+                    self.fail_request(&request, error, report);
+                    continue;
+                }
+            };
+            if request.persist_assignment {
+                if let Some(workspace) = &request.workspace {
+                    if let Err(e) = locks::lock(&self.assignments).set(
+                        &request.output_id,
+                        workspace,
+                        &request.path,
+                    ) {
+                        self.fail_request(&request, e.to_string(), report);
+                        continue;
+                    }
+                }
+            }
+            let outcome = SetOutcome {
+                monitor: request.output_id.clone(),
+                workspace: request.workspace.clone().unwrap_or_default(),
+                path: PathBuf::from(&request.path),
+                animated: media.animated,
+                palette_path: media.palette_path.clone(),
+            };
+            let started_event = EngineEvent::TransitionStarted {
+                sequence_id: request.sequence_id,
+                output_id: request.output_id.clone(),
+                source_workspace: active.source.workspace.clone(),
+                destination_workspace: active.destination.workspace.clone(),
+                source_workspace_id: active.source.workspace_id,
+                destination_workspace_id: active.destination.workspace_id,
+                source_path: active.source.path.clone(),
+                destination_path: active.destination.path.clone(),
+                effect: active.effect,
+                easing: active.easing,
+                direction: active.direction,
+                duration_ms: active.duration.as_millis() as u64,
+                kind: active.request_kind,
+                started_at: active.started_at,
+            };
+            {
+                let mut out = locks::lock(handle);
+                out.active.push(active);
+                out.active.sort_by_key(|t| t.sequence_id);
+                out.last_activated_sequence = out.last_activated_sequence.max(request.sequence_id);
+                out.last_activated_workspace = request.workspace.clone();
+                out.last_activated_workspace_id = request.workspace_id;
+                out.last_activated_path = Some(request.path.clone());
+                out.active_peak = out.active_peak.max(out.active.len());
+            }
+            {
+                let mut counters = locks::lock(&self.counters);
+                counters.started_transitions += 1;
+                counters.prepared_requests += 1;
+                let active_count = locks::lock(handle).active.len();
+                counters.max_concurrent_transitions =
+                    counters.max_concurrent_transitions.max(active_count);
+            }
+            self.record_result(RequestResult {
+                sequence_id: request.sequence_id,
+                output_id: request.output_id.clone(),
+                workspace: request.workspace.clone(),
+                workspace_id: request.workspace_id,
+                path: request.path.clone(),
+                state: RequestState::Prepared,
+                outcome: Some(outcome),
+                error: None,
+                kind: request.kind,
+            });
+            report.events.push(EngineEvent::RequestPrepared {
+                sequence_id: request.sequence_id,
+                output_id: request.output_id.clone(),
+                workspace: request.workspace.clone(),
+                workspace_id: request.workspace_id,
+                path: request.path.clone(),
+                animated: media.animated,
+                palette_path: media.palette_path,
+                kind: request.kind,
+            });
+            if let EngineEvent::TransitionStarted {
+                sequence_id,
+                output_id,
+                source_workspace,
+                destination_workspace,
+                source_path,
+                destination_path,
+                effect,
+                duration_ms,
+                kind,
+                ..
+            } = &started_event
+            {
+                debug_log(&format!(
+                    "transition: started seq={sequence_id} output={output_id} src_ws={source_workspace:?} dst_ws={destination_workspace:?} src={source_path} dst={destination_path} effect={effect:?} duration={duration_ms}ms kind={kind:?}"
+                ));
+            }
+            report.events.push(started_event);
+        }
+    }
+
+    fn fail_request(&self, request: &PaintRequest, error: String, report: &mut StepReport) {
+        locks::lock(&self.counters).failed_requests += 1;
+        self.record_result(RequestResult {
+            sequence_id: request.sequence_id,
+            output_id: request.output_id.clone(),
+            workspace: request.workspace.clone(),
+            workspace_id: request.workspace_id,
+            path: request.path.clone(),
+            state: RequestState::Failed,
+            outcome: None,
+            error: Some(error.clone()),
+            kind: request.kind,
+        });
+        report.events.push(EngineEvent::RequestFailed {
+            sequence_id: request.sequence_id,
+            output_id: request.output_id.clone(),
+            workspace: request.workspace.clone(),
+            workspace_id: request.workspace_id,
+            path: request.path.clone(),
+            error,
+            kind: request.kind,
+        });
+    }
+
+    fn build_active(
+        &self,
+        handle: &Arc<Mutex<OutputRuntime>>,
+        request: &PaintRequest,
+        media: PreparedMedia,
+        now: Instant,
+    ) -> Result<ActiveTransition, String> {
+        let (
+            source_frame_hint,
+            source_ws,
+            source_ws_id,
+            source_path,
+            source_animated,
+            source_palette,
+            live_match,
+        ) = {
+            let out = locks::lock(handle);
+            (
+                out.presented_frame.clone(),
+                out.last_activated_workspace
+                    .clone()
+                    .or_else(|| out.presented_workspace.clone()),
+                out.last_activated_workspace_id
+                    .or(out.presented_workspace_id),
+                out.last_activated_path
+                    .clone()
+                    .or_else(|| out.presented_path.clone())
+                    .unwrap_or_default(),
+                out.presented_animated,
+                out.presented_palette_path.clone(),
+                media.animated && out.playing_path.as_deref() == Some(request.path.as_str()),
+            )
+        };
+        let w_h = self
+            .output_size(&request.output_id)
+            .unwrap_or((media.image.width, media.image.height));
+        let (w, h) = w_h;
+        decode::checked_frame_bytes(w, h)?;
+        let mut renderer = self.renderer();
+        let mut dest_frame = match self.frame_for(
+            &renderer,
+            &request.output_id,
+            &request.path,
+            &media.image,
+            w,
+            h,
+        ) {
+            Ok(frame) => frame,
+            Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
+                self.disable_gpu(&e.to_string());
+                renderer = self.renderer();
+                let frame = renderer
+                    .cover_fit(&media.image, w, h)
+                    .map_err(|e| e.to_string())?;
+                Arc::new(frame)
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut source_frame = source_frame_hint
+            .filter(|f| f.matches_size(w, h) && frame_matches_kind(f, renderer.kind()))
+            .unwrap_or_else(|| Arc::new(renderer.blank(w, h).expect("validated frame size")));
+        let direction = request
+            .direction
+            .unwrap_or_else(|| direction_for(source_ws_id, request.workspace_id.unwrap_or(0)));
+        let live_match = live_match && media.animated;
+        let mut instant = request.effect.is_instant()
+            || !self.backend.available()
+            || live_match
+            || request.duration_ms == 0;
+        let mut render_job: Option<Box<dyn crate::render::FrameTransition>> = None;
+        if !instant {
+            match renderer.transition(
+                &source_frame,
+                &dest_frame,
+                w,
+                h,
+                request.effect,
+                direction,
+                request.easing,
+            ) {
+                Ok(mut job) => match job.prepare() {
+                    Ok(()) => render_job = Some(job),
+                    Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
+                        self.disable_gpu(&e.to_string());
+                        renderer = self.renderer();
+                        dest_frame = Arc::new(
+                            renderer
+                                .cover_fit(&media.image, w, h)
+                                .map_err(|e| e.to_string())?,
+                        );
+                        source_frame = Arc::new(renderer.blank(w, h).map_err(|e| e.to_string())?);
+                        instant = true;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                },
+                Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
+                    self.disable_gpu(&e.to_string());
+                    renderer = self.renderer();
+                    dest_frame = Arc::new(
+                        renderer
+                            .cover_fit(&media.image, w, h)
+                            .map_err(|e| e.to_string())?,
+                    );
+                    source_frame = Arc::new(renderer.blank(w, h).map_err(|e| e.to_string())?);
+                    instant = true;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let duration = if instant {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(request.duration_ms.clamp(50, 2000))
+        };
+        let source = WallpaperSnapshot {
+            path: source_path,
+            workspace: source_ws,
+            workspace_id: source_ws_id,
+            animated: source_animated,
+            palette_path: source_palette,
+            frame: source_frame,
+        };
+        let destination = WallpaperSnapshot {
+            path: request.path.clone(),
+            workspace: request.workspace.clone(),
+            workspace_id: request.workspace_id,
+            animated: media.animated,
+            palette_path: media.palette_path,
+            frame: dest_frame,
+        };
+        Ok(ActiveTransition {
+            sequence_id: request.sequence_id,
+            output_id: request.output_id.clone(),
+            source,
+            destination,
+            effect: if instant { Effect::Cut } else { request.effect },
+            direction,
+            easing: request.easing,
+            duration,
+            started_at: now,
+            state: TransitionState::Created,
+            width: w,
+            height: h,
+            render: render_job,
+            front: None,
+            scratch: None,
+            scratch_progress: None,
+            next_due: if instant {
+                now
+            } else {
+                now + transition::frame_period()
+            },
+            final_pending: instant,
+            final_presented: false,
+            rendered_frames: 0,
+            presented_frames: 0,
+            last_presented_at: None,
+            last_frame_interval: None,
+            max_frame_interval: None,
+            last_reported_progress: 0.0,
+            request_kind: request.kind,
+            live_player_match: live_match,
+        })
+    }
+
+    fn advance_and_present(
+        &self,
+        name: &str,
+        handle: &Arc<Mutex<OutputRuntime>>,
+        now: Instant,
+        report: &mut StepReport,
+    ) {
+        let ready = self.backend.frame_ready(name);
+        enum Extracted {
+            None,
+            Visible(ActiveTransition),
+            LiveMatch(ActiveTransition),
+            Fallback(CompletedLayer),
+        }
+        let mut occluded_completed: Vec<ActiveTransition> = Vec::new();
+        let mut extracted = Extracted::None;
+        let mut stall_elapsed = false;
+        {
+            let mut out = locks::lock(handle);
+            out.last_frame_ready = ready;
+            let completed_seq = out
+                .completed_top
+                .as_ref()
+                .map(|c| c.sequence_id)
+                .unwrap_or(0);
+            let visible_seq = visible_layer_sequence(
+                out.active
+                    .iter()
+                    .filter(|t| t.state == TransitionState::Running)
+                    .map(|t| t.sequence_id),
+            )
+            .filter(|seq| *seq > completed_seq);
+            let mut kept = Vec::with_capacity(out.active.len());
+            let mut stall_since = out.stall_since;
+            let mut retry_at = out.retry_at;
+            for mut t in out.active.drain(..) {
+                if t.state != TransitionState::Running {
+                    kept.push(t);
+                    continue;
+                }
+                let progress = t.progress_at(now);
+                if Some(t.sequence_id) != visible_seq {
+                    if progress >= 1.0 {
+                        t.state = TransitionState::Completed;
+                        occluded_completed.push(t);
+                    } else {
+                        kept.push(t);
+                    }
+                    continue;
+                }
+                // Visible top transition.
+                if progress >= 1.0 {
+                    t.final_pending = true;
+                    if t.live_player_match {
+                        t.state = TransitionState::Completed;
+                        extracted = Extracted::LiveMatch(t);
+                        continue;
+                    }
+                    if ready {
+                        extracted = Extracted::Visible(t);
+                        continue;
+                    }
+                    if stall_since.is_none() {
+                        stall_since = Some(now);
+                    }
+                    retry_at = Some(now + FRAME_RETRY);
+                    if now.saturating_duration_since(stall_since.unwrap_or(now))
+                        >= MAX_PRESENTATION_STALL
+                    {
+                        stall_elapsed = true;
+                    }
+                    kept.push(t);
+                } else if now >= t.next_due {
+                    if ready {
+                        extracted = Extracted::Visible(t);
+                        continue;
+                    }
+                    if stall_since.is_none() {
+                        stall_since = Some(now);
+                    }
+                    retry_at = Some(now + FRAME_RETRY);
+                    if now.saturating_duration_since(stall_since.unwrap_or(now))
+                        >= MAX_PRESENTATION_STALL
+                    {
+                        stall_elapsed = true;
+                    }
+                    kept.push(t);
+                } else {
+                    kept.push(t);
+                }
+            }
+            out.active = kept;
+            out.stall_since = stall_since;
+            out.retry_at = retry_at;
+            if matches!(extracted, Extracted::None)
+                && occluded_completed.is_empty()
+                && visible_seq.is_none()
+                && out.needs_fallback_present
+                && ready
+            {
+                if let Some(layer) = out.completed_top.clone() {
+                    out.needs_fallback_present = false;
+                    extracted = Extracted::Fallback(layer);
+                } else {
+                    out.needs_fallback_present = false;
+                }
+            }
+            if stall_elapsed {
+                out.stall_since = None;
+            }
+        }
+
+        // Occluded transitions finish their lifecycle without rendering or
+        // presenting: their pixels are hidden below a newer opaque layer.
+        for t in occluded_completed {
+            self.finish_occluded(t, handle, now, report);
+        }
+
+        if stall_elapsed {
+            // Fail the visible transition that could not present for 5s; the
+            // fallback path below will present the latest completed layer.
+            if let Extracted::Visible(_) | Extracted::None = extracted {
+                // The stalled transition is still in `active`; find and fail it.
+                let failed = {
+                    let mut out = locks::lock(handle);
+                    let completed_seq = out
+                        .completed_top
+                        .as_ref()
+                        .map(|c| c.sequence_id)
+                        .unwrap_or(0);
+                    let index = out
+                        .active
+                        .iter()
+                        .filter(|t| t.sequence_id > completed_seq)
+                        .max_by_key(|t| t.sequence_id)
+                        .map(|t| t.sequence_id);
+                    index.and_then(|seq| {
+                        let pos = out.active.iter().position(|t| t.sequence_id == seq)?;
+                        Some(out.active.remove(pos))
+                    })
+                };
+                if let Some(t) = failed {
+                    self.finish_failed(
+                        t,
+                        "presentation stalled for 5s".into(),
+                        false,
+                        name,
+                        handle,
+                        now,
+                        report,
+                    );
+                }
+                return;
+            }
+        }
+
+        match extracted {
+            Extracted::None => {}
+            Extracted::LiveMatch(t) => {
+                let frame = Arc::clone(&t.destination.frame);
+                self.finish_completed(t, frame, true, false, handle, now, report);
+            }
+            Extracted::Fallback(layer) => {
+                let (w, h) = self.output_size(name).unwrap_or((0, 0));
+                match self
+                    .backend
+                    .present_frame(name, &layer.snapshot.frame, w, h)
+                {
+                    Ok(()) => {
+                        {
+                            let mut out = locks::lock(handle);
+                            out.presented_frame = Some(Arc::clone(&layer.snapshot.frame));
+                            out.presented_path = Some(layer.snapshot.path.clone());
+                            out.presented_workspace = layer.snapshot.workspace.clone();
+                            out.presented_workspace_id = layer.snapshot.workspace_id;
+                            out.presented_sequence = Some(layer.sequence_id);
+                            out.presented_animated = layer.snapshot.animated;
+                            out.presented_palette_path = layer.snapshot.palette_path.clone();
+                            out.incomplete = false;
+                            out.retry_at = None;
+                        }
+                        locks::lock(&self.counters).presented_frames += 1;
+                        report.events.push(EngineEvent::WallpaperCommitted {
+                            sequence_id: layer.sequence_id,
+                            output_id: name.to_string(),
+                            workspace: layer.snapshot.workspace.clone(),
+                            workspace_id: layer.snapshot.workspace_id,
+                            path: layer.snapshot.path.clone(),
+                            palette_path: layer.snapshot.palette_path.clone(),
+                            animated: layer.snapshot.animated,
+                            presented: true,
+                            kind: layer.kind,
+                        });
+                    }
+                    Err(RenderError::Backpressure(_)) => {
+                        let mut out = locks::lock(handle);
+                        out.needs_fallback_present = true;
+                        out.retry_at = Some(now + FRAME_RETRY);
+                    }
+                    Err(e) => {
+                        let mut out = locks::lock(handle);
+                        out.incomplete = true;
+                        out.needs_fallback_present = false;
+                        debug_log(&format!("fallback presentation failed on {name}: {e}"));
+                    }
+                }
+            }
+            Extracted::Visible(t) => {
+                let (mut t, outcome) = self.render_or_present(name, t, now);
+                match outcome {
+                    RenderOutcome::Intermediate {
+                        frame,
+                        rendered,
+                        presented,
+                        old_front,
+                    } => {
+                        let seq = t.sequence_id;
+                        {
+                            let mut out = locks::lock(handle);
+                            out.active.push(t);
+                            out.active.sort_by_key(|x| x.sequence_id);
+                            out.presented_frame = Some(Arc::clone(&frame));
+                            let snapshot = out
+                                .active
+                                .iter()
+                                .find(|x| x.sequence_id == seq)
+                                .map(|x| {
+                                    (
+                                        x.destination.path.clone(),
+                                        x.destination.workspace.clone(),
+                                        x.destination.workspace_id,
+                                        x.destination.animated,
+                                        x.destination.palette_path.clone(),
+                                    )
+                                })
+                                .unwrap_or((String::new(), None, None, false, PathBuf::new()));
+                            out.presented_path = Some(snapshot.0);
+                            out.presented_workspace = snapshot.1;
+                            out.presented_workspace_id = snapshot.2;
+                            out.presented_animated = snapshot.3;
+                            out.presented_palette_path = snapshot.4;
+                            out.presented_sequence = Some(seq);
+                            out.retry_at = None;
+                            out.stall_since = None;
+                        }
+                        if let Some(old) = old_front {
+                            if let Ok(recycled) = Arc::try_unwrap(old) {
+                                let mut out = locks::lock(handle);
+                                if let Some(active) =
+                                    out.active.iter_mut().find(|x| x.sequence_id == seq)
+                                {
+                                    if active.scratch.is_none() {
+                                        active.scratch = Some(recycled);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = rendered;
+                        if presented {
+                            locks::lock(&self.counters).presented_frames += 1;
+                        }
+                    }
+                    RenderOutcome::Final { frame, presented } => {
+                        t.state = TransitionState::Completed;
+                        self.finish_completed(t, frame, presented, true, handle, now, report);
+                    }
+                    RenderOutcome::LiveMatchFinal { frame } => {
+                        t.state = TransitionState::Completed;
+                        self.finish_completed(t, frame, true, false, handle, now, report);
+                    }
+                    RenderOutcome::Backpressure(msg) => {
+                        debug_log(&format!("{name}: presentation backpressure: {msg}"));
+                        let final_pending = t.final_pending;
+                        {
+                            let mut out = locks::lock(handle);
+                            out.active.push(t);
+                            out.active.sort_by_key(|x| x.sequence_id);
+                            out.retry_at = Some(now + FRAME_RETRY);
+                            if out.stall_since.is_none() {
+                                out.stall_since = Some(now);
+                            }
+                            if final_pending {
+                                out.incomplete = true;
+                            }
+                        }
+                        locks::lock(&self.counters).backpressure_retries += 1;
+                    }
+                    RenderOutcome::Failed { error, gpu } => {
+                        self.finish_failed(t, error, gpu, name, handle, now, report);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_or_present(
+        &self,
+        monitor: &str,
+        mut t: ActiveTransition,
+        now: Instant,
+    ) -> (ActiveTransition, RenderOutcome) {
+        let progress = t.progress_at(now);
+        let (w, h) = (t.width, t.height);
+        if progress >= 1.0 || t.duration.is_zero() {
+            if t.live_player_match {
+                let frame = Arc::clone(&t.destination.frame);
+                return (t, RenderOutcome::LiveMatchFinal { frame });
+            }
+            return match self
+                .backend
+                .present_frame(monitor, &t.destination.frame, w, h)
+            {
+                Ok(()) => {
+                    t.final_presented = true;
+                    t.note_presented(now);
+                    let frame = Arc::clone(&t.destination.frame);
+                    (
+                        t,
+                        RenderOutcome::Final {
+                            frame,
+                            presented: true,
+                        },
+                    )
+                }
+                Err(RenderError::Backpressure(msg)) => (t, RenderOutcome::Backpressure(msg)),
+                Err(e) => {
+                    let gpu =
+                        is_gpu_render_error(&e) && self.renderer().kind() == RendererKind::Gpu;
+                    (
+                        t,
+                        RenderOutcome::Failed {
+                            error: e.to_string(),
+                            gpu,
+                        },
+                    )
+                }
+            };
+        }
+        let renderer = self.renderer();
+        if t.scratch.is_none() {
+            match renderer.create_target(w, h) {
+                Ok(frame) => t.scratch = Some(frame),
+                Err(e) => {
+                    let gpu = is_gpu_render_error(&e) && renderer.kind() == RendererKind::Gpu;
+                    return (
+                        t,
+                        RenderOutcome::Failed {
+                            error: e.to_string(),
+                            gpu,
+                        },
+                    );
+                }
+            }
+        }
+        let mut rendered = false;
+        if t.scratch_progress != Some(progress) {
+            let render_result = {
+                let Some(job) = t.render.as_mut() else {
+                    return (
+                        t,
+                        RenderOutcome::Failed {
+                            error: "missing transition renderer".into(),
+                            gpu: false,
+                        },
+                    );
+                };
+                let Some(scratch) = t.scratch.as_mut() else {
+                    return (
+                        t,
+                        RenderOutcome::Failed {
+                            error: "missing transition target".into(),
+                            gpu: false,
+                        },
+                    );
+                };
+                job.render(scratch, progress)
+            };
+            match render_result {
+                Ok(()) => {
+                    t.rendered_frames += 1;
+                    t.scratch_progress = Some(progress);
+                    rendered = true;
+                }
+                Err(e) => {
+                    let gpu = is_gpu_render_error(&e) && renderer.kind() == RendererKind::Gpu;
+                    return (
+                        t,
+                        RenderOutcome::Failed {
+                            error: e.to_string(),
+                            gpu,
+                        },
+                    );
+                }
+            }
+        }
+        let present_result = match t.scratch.as_ref() {
+            Some(scratch) => self.backend.present_frame(monitor, scratch, w, h),
+            None => Err(RenderError::Present("missing render target".into())),
+        };
+        match present_result {
+            Ok(()) => {
+                let frame = t.scratch.take().expect("rendered target");
+                let new_front = Arc::new(frame);
+                let old_front = t.front.replace(Arc::clone(&new_front));
+                t.scratch_progress = None;
+                t.note_presented(now);
+                t.next_due = t.next_sample_deadline(now);
+                t.last_reported_progress = progress;
+                (
+                    t,
+                    RenderOutcome::Intermediate {
+                        frame: new_front,
+                        rendered,
+                        presented: true,
+                        old_front,
+                    },
+                )
+            }
+            Err(RenderError::Backpressure(msg)) => (t, RenderOutcome::Backpressure(msg)),
+            Err(e) => {
+                let gpu = is_gpu_render_error(&e) && renderer.kind() == RendererKind::Gpu;
+                (
+                    t,
+                    RenderOutcome::Failed {
+                        error: e.to_string(),
+                        gpu,
+                    },
+                )
+            }
+        }
+    }
+
+    fn finish_occluded(
+        &self,
+        t: ActiveTransition,
+        handle: &Arc<Mutex<OutputRuntime>>,
+        now: Instant,
+        report: &mut StepReport,
+    ) {
+        let update_fallback = {
+            let mut out = locks::lock(handle);
+            let newer = out
+                .completed_top
+                .as_ref()
+                .map(|c| c.sequence_id < t.sequence_id)
+                .unwrap_or(true);
+            if newer {
+                out.completed_top = Some(CompletedLayer {
+                    sequence_id: t.sequence_id,
+                    snapshot: t.destination.clone(),
+                    kind: t.request_kind,
+                });
+            }
+            out.last_completed_sequence = out.last_completed_sequence.max(t.sequence_id);
+            newer
+        };
+        let _ = update_fallback;
+        self.record_transition_completed(&t, now, report);
+        self.record_result(RequestResult {
+            sequence_id: t.sequence_id,
+            output_id: t.output_id.clone(),
+            workspace: t.destination.workspace.clone(),
+            workspace_id: t.destination.workspace_id,
+            path: t.destination.path.clone(),
+            state: RequestState::Completed,
+            outcome: Some(SetOutcome {
+                monitor: t.output_id.clone(),
+                workspace: t.destination.workspace.clone().unwrap_or_default(),
+                path: PathBuf::from(&t.destination.path),
+                animated: t.destination.animated,
+                palette_path: t.destination.palette_path.clone(),
+            }),
+            error: None,
+            kind: t.request_kind,
+        });
+        report.events.push(EngineEvent::TransitionReleased {
+            sequence_id: t.sequence_id,
+            output_id: t.output_id.clone(),
+        });
+        locks::lock(&self.counters).released_transitions += 1;
+    }
+
+    fn record_transition_completed(
+        &self,
+        t: &ActiveTransition,
+        now: Instant,
+        report: &mut StepReport,
+    ) {
+        locks::lock(&self.counters).completed_transitions += 1;
+        debug_log(&format!(
+            "transition: completed seq={} output={} src_ws={:?} dst_ws={:?} dst={} rendered={} presented={} max_interval={:.1}ms elapsed={:.1}ms kind={:?}",
+            t.sequence_id,
+            t.output_id,
+            t.source.workspace,
+            t.destination.workspace,
+            t.destination.path,
+            t.rendered_frames,
+            t.presented_frames,
+            t.max_frame_interval
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0),
+            now.saturating_duration_since(t.started_at).as_secs_f64() * 1000.0,
+            t.request_kind,
+        ));
+        report.events.push(EngineEvent::TransitionCompleted {
+            sequence_id: t.sequence_id,
+            output_id: t.output_id.clone(),
+            source_workspace: t.source.workspace.clone(),
+            destination_workspace: t.destination.workspace.clone(),
+            source_workspace_id: t.source.workspace_id,
+            destination_workspace_id: t.destination.workspace_id,
+            source_path: t.source.path.clone(),
+            destination_path: t.destination.path.clone(),
+            palette_path: t.destination.palette_path.clone(),
+            animated: t.destination.animated,
+            kind: t.request_kind,
+            started_at: t.started_at,
+            completed_at: now,
+            rendered_frames: t.rendered_frames,
+            presented_frames: t.presented_frames,
+            progress: 1.0,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_completed(
+        &self,
+        t: ActiveTransition,
+        frame: Arc<Frame>,
+        presented: bool,
+        emit_commit: bool,
+        handle: &Arc<Mutex<OutputRuntime>>,
+        now: Instant,
+        report: &mut StepReport,
+    ) {
+        let is_new_top;
+        {
+            let mut out = locks::lock(handle);
+            is_new_top = out
+                .completed_top
+                .as_ref()
+                .map(|c| t.sequence_id > c.sequence_id)
+                .unwrap_or(true);
+            if is_new_top {
+                out.completed_top = Some(CompletedLayer {
+                    sequence_id: t.sequence_id,
+                    snapshot: t.destination.clone(),
+                    kind: t.request_kind,
+                });
+            }
+            out.last_completed_sequence = out.last_completed_sequence.max(t.sequence_id);
+            out.presented_frame = Some(Arc::clone(&frame));
+            out.presented_path = Some(t.destination.path.clone());
+            out.presented_workspace = t.destination.workspace.clone();
+            out.presented_workspace_id = t.destination.workspace_id;
+            out.presented_sequence = Some(t.sequence_id);
+            out.presented_animated = t.destination.animated;
+            out.presented_palette_path = t.destination.palette_path.clone();
+            out.incomplete = false;
+            out.retry_at = None;
+            out.stall_since = None;
+        }
+        self.record_transition_completed(&t, now, report);
+        self.record_result(RequestResult {
+            sequence_id: t.sequence_id,
+            output_id: t.output_id.clone(),
+            workspace: t.destination.workspace.clone(),
+            workspace_id: t.destination.workspace_id,
+            path: t.destination.path.clone(),
+            state: RequestState::Completed,
+            outcome: Some(SetOutcome {
+                monitor: t.output_id.clone(),
+                workspace: t.destination.workspace.clone().unwrap_or_default(),
+                path: PathBuf::from(&t.destination.path),
+                animated: t.destination.animated,
+                palette_path: t.destination.palette_path.clone(),
+            }),
+            error: None,
+            kind: t.request_kind,
+        });
+        report.events.push(EngineEvent::TransitionReleased {
+            sequence_id: t.sequence_id,
+            output_id: t.output_id.clone(),
+        });
+        locks::lock(&self.counters).released_transitions += 1;
+        if emit_commit {
+            if presented {
+                locks::lock(&self.counters).presented_frames += 1;
+            }
+            if is_new_top {
+                report.events.push(EngineEvent::WallpaperCommitted {
+                    sequence_id: t.sequence_id,
+                    output_id: t.output_id.clone(),
+                    workspace: t.destination.workspace.clone(),
+                    workspace_id: t.destination.workspace_id,
+                    path: t.destination.path.clone(),
+                    palette_path: t.destination.palette_path.clone(),
+                    animated: t.destination.animated,
+                    presented,
+                    kind: t.request_kind,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_failed(
+        &self,
+        mut t: ActiveTransition,
+        error: String,
+        gpu_error: bool,
+        monitor: &str,
+        handle: &Arc<Mutex<OutputRuntime>>,
+        now: Instant,
+        report: &mut StepReport,
+    ) {
+        if gpu_error && self.renderer().kind() == RendererKind::Gpu {
+            self.disable_gpu(&error);
+            // Fail other active transitions that hold invalid GPU resources.
+            self.fail_other_gpu_transitions(monitor, t.sequence_id, now, report);
+            // Present this transition's destination as a CPU fallback so the
+            // latest accepted wallpaper still reaches the screen.
+            if let Ok(cpu_frame) = self.load_cpu_destination(&t) {
+                let (w, h) = (t.width, t.height);
+                if self
+                    .backend
+                    .present_frame(monitor, &cpu_frame, w, h)
+                    .is_ok()
+                {
+                    t.state = TransitionState::Completed;
+                    t.destination.frame = Arc::clone(&cpu_frame);
+                    self.finish_completed(t, cpu_frame, true, true, handle, now, report);
+                    return;
+                }
+            }
+        }
+        t.state = TransitionState::Failed;
+        locks::lock(&self.counters).failed_transitions += 1;
+        locks::lock(&self.counters).released_transitions += 1;
+        debug_log(&format!(
+            "transition: failed seq={} output={} dst_ws={:?} dst={} error={} kind={:?}",
+            t.sequence_id,
+            t.output_id,
+            t.destination.workspace,
+            t.destination.path,
+            error,
+            t.request_kind,
+        ));
+        report.events.push(EngineEvent::TransitionFailed {
+            sequence_id: t.sequence_id,
+            output_id: monitor.to_string(),
+            destination_workspace: t.destination.workspace.clone(),
+            destination_workspace_id: t.destination.workspace_id,
+            destination_path: t.destination.path.clone(),
+            error: error.clone(),
+        });
+        report.events.push(EngineEvent::TransitionReleased {
+            sequence_id: t.sequence_id,
+            output_id: monitor.to_string(),
+        });
+        self.record_result(RequestResult {
+            sequence_id: t.sequence_id,
+            output_id: monitor.to_string(),
+            workspace: t.destination.workspace.clone(),
+            workspace_id: t.destination.workspace_id,
+            path: t.destination.path.clone(),
+            state: RequestState::Failed,
+            outcome: None,
+            error: Some(error),
+            kind: t.request_kind,
+        });
+        let mut out = locks::lock(handle);
+        out.incomplete = true;
+        out.needs_fallback_present = out.completed_top.is_some();
+        out.retry_at = Some(now);
+    }
+
+    fn load_cpu_destination(&self, t: &ActiveTransition) -> Result<Arc<Frame>, EngineError> {
+        let source_path = if t.destination.animated {
+            t.destination.palette_path.to_string_lossy().into_owned()
+        } else {
+            t.destination.path.clone()
+        };
+        let image = load(&source_path).map_err(EngineError::Decode)?;
+        let (w, h) = self
+            .output_size(&t.output_id)
+            .unwrap_or((t.width, t.height));
+        let cpu = CpuRenderer;
+        Ok(Arc::new(
+            cpu.cover_fit(&image, w, h)
+                .map_err(|e| EngineError::Render(e.to_string()))?,
+        ))
+    }
+
+    fn fail_other_gpu_transitions(
+        &self,
+        current_monitor: &str,
+        current_seq: u64,
+        now: Instant,
+        report: &mut StepReport,
+    ) {
+        let handles: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
+            let outputs = locks::lock(&self.outputs);
+            outputs
+                .iter()
+                .map(|(name, h)| (name.clone(), Arc::clone(h)))
+                .collect()
+        };
+        for (name, handle) in handles {
+            let drained: Vec<ActiveTransition> = {
+                let mut out = locks::lock(&handle);
+                let mut keep = Vec::new();
+                let mut drained = Vec::new();
+                for t in out.active.drain(..) {
+                    if name == current_monitor && t.sequence_id == current_seq {
+                        keep.push(t);
+                    } else {
+                        drained.push(t);
+                    }
+                }
+                out.active = keep;
+                if name != current_monitor {
+                    out.presented_frame = None;
+                    out.completed_top = None;
+                    out.incomplete = true;
+                }
+                drained
+            };
+            for t in drained {
+                self.record_result(RequestResult {
+                    sequence_id: t.sequence_id,
+                    output_id: name.clone(),
+                    workspace: t.destination.workspace.clone(),
+                    workspace_id: t.destination.workspace_id,
+                    path: t.destination.path.clone(),
+                    state: RequestState::Failed,
+                    outcome: None,
+                    error: Some("GPU fallback".into()),
+                    kind: t.request_kind,
+                });
+                report.events.push(EngineEvent::TransitionFailed {
+                    sequence_id: t.sequence_id,
+                    output_id: name.clone(),
+                    destination_workspace: t.destination.workspace.clone(),
+                    destination_workspace_id: t.destination.workspace_id,
+                    destination_path: t.destination.path.clone(),
+                    error: "GPU fallback".into(),
+                });
+                locks::lock(&self.counters).failed_transitions += 1;
+                locks::lock(&self.counters).released_transitions += 1;
+                let _ = now;
+            }
+        }
+    }
+
+    fn reconcile_player(&self, monitor: &str, handle: &Arc<Mutex<OutputRuntime>>) {
+        enum Action {
+            None,
+            Play(String),
+            Stop,
+        }
+        let action = {
+            let out = locks::lock(handle);
+            let max_active = out
+                .active
+                .iter()
+                .filter(|t| t.state == TransitionState::Running)
+                .map(|t| t.sequence_id)
+                .max()
+                .unwrap_or(0);
+            let completed_seq = out
+                .completed_top
+                .as_ref()
+                .map(|c| c.sequence_id)
+                .unwrap_or(0);
+            if max_active > completed_seq {
+                Action::None
+            } else {
+                match &out.completed_top {
+                    Some(layer) if layer.snapshot.animated => {
+                        if out.playing_path.as_deref() == Some(layer.snapshot.path.as_str()) {
+                            Action::None
+                        } else {
+                            Action::Play(layer.snapshot.path.clone())
+                        }
+                    }
+                    _ => {
+                        if let Some(playing) = &out.playing_path {
+                            let referenced = out.active.iter().any(|t| {
+                                t.source.path == *playing || t.destination.path == *playing
+                            });
+                            if referenced {
+                                Action::None
+                            } else {
+                                Action::Stop
+                            }
+                        } else {
+                            Action::None
+                        }
+                    }
+                }
+            }
+        };
+        match action {
+            Action::None => {}
+            Action::Play(path) => match self.player.play(monitor, &path) {
+                Ok(()) => {
+                    let mut out = locks::lock(handle);
+                    out.playing_path = Some(path);
+                }
+                Err(e) => {
+                    eprintln!("lugwall: player failed on {monitor} ({path}): {e}");
+                    let mut out = locks::lock(handle);
+                    out.playing_path = None;
+                }
+            },
+            Action::Stop => {
+                self.player.stop(monitor);
+                let mut out = locks::lock(handle);
+                out.playing_path = None;
+            }
+        }
+    }
+
+    /// Earliest time the paint loop should call `step_presentations` again.
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let handles: Vec<Arc<Mutex<OutputRuntime>>> = {
+            let outputs = locks::lock(&self.outputs);
+            outputs.values().cloned().collect()
+        };
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |at: Instant| {
+            earliest = Some(match earliest {
+                Some(current) => current.min(at),
+                None => at,
+            });
+        };
+        for handle in handles {
+            let out = locks::lock(&handle);
+            if out.needs_fallback_present {
+                consider(now);
+            }
+            if let Some(retry) = out.retry_at {
+                consider(retry);
+            }
+            if !out.pending.is_empty() {
+                let head_ready = out
+                    .pending
+                    .values()
+                    .next()
+                    .map(|p| p.prepared.is_some())
+                    .unwrap_or(false);
+                if head_ready && out.active.len() < MAX_ACTIVE_TRANSITIONS_PER_OUTPUT {
+                    consider(now);
+                }
+            }
+            let completed_seq = out
+                .completed_top
+                .as_ref()
+                .map(|c| c.sequence_id)
+                .unwrap_or(0);
+            let top_active_seq = out
+                .active
+                .iter()
+                .filter(|t| t.state == TransitionState::Running)
+                .map(|t| t.sequence_id)
+                .max();
+            let visible_seq = top_active_seq.filter(|s| *s > completed_seq);
+            for t in &out.active {
+                if t.state != TransitionState::Running {
+                    continue;
+                }
+                let end = t.started_at + t.duration;
+                if Some(t.sequence_id) == visible_seq {
+                    if out.retry_at.is_some() {
+                        // A retry is already scheduled; do not also spin on a
+                        // past due timestamp.
+                    } else if t.final_pending {
+                        consider(now);
+                    } else {
+                        let due = t.next_due.min(end);
+                        consider(due.max(now));
+                    }
+                } else if end > now {
+                    consider(end);
+                }
+            }
+        }
+        earliest
+    }
+
+    pub fn diagnostics(&self) -> EngineDiagnostics {
+        let now = *locks::lock(&self.last_step);
+        let mut outputs = BTreeMap::new();
+        let mut prep_in_flight = 0usize;
+        let handles: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
+            let map = locks::lock(&self.outputs);
+            map.iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        for (name, handle) in handles {
+            let out = locks::lock(&handle);
+            prep_in_flight += out
+                .pending
+                .values()
+                .filter(|p| p.prepared.is_none())
+                .count();
+            let active_transitions = out
+                .active
+                .iter()
+                .map(|t| t.diagnostics(now, self.epoch))
+                .collect::<Vec<_>>();
+            outputs.insert(
+                name,
+                OutputDiagnostics {
+                    output_id: out.output_id.clone(),
+                    active_transitions,
+                    pending_transitions: out.pending.len(),
+                    last_received_sequence: out.last_received_sequence,
+                    last_activated_sequence: out.last_activated_sequence,
+                    last_completed_sequence: out.last_completed_sequence,
+                    requested_workspace: out.requested_workspace.clone(),
+                    presented_workspace: out.presented_workspace.clone(),
+                    presented_wallpaper: out.presented_path.clone(),
+                    presented_sequence: out.presented_sequence,
+                    incomplete: out.incomplete,
+                    frame_callback_ready: out.last_frame_ready,
+                    playing_path: out.playing_path.clone(),
+                    active_peak: out.active_peak,
+                    active_render_targets: out
+                        .active
+                        .iter()
+                        .map(|t| usize::from(t.front.is_some()) + usize::from(t.scratch.is_some()))
+                        .sum(),
+                },
+            );
+        }
+        EngineDiagnostics {
+            outputs,
+            counters: locks::lock(&self.counters).clone(),
+            prep_in_flight,
+            frame_cache_entries: locks::lock(&self.frame_cache).map.len(),
+            preloaded_cache_entries: locks::read(&self.preloaded).map.len(),
+        }
+    }
+
+    pub fn active_transitions(&self, monitor: &str) -> Vec<TransitionDiagnostics> {
+        let now = *locks::lock(&self.last_step);
+        let Some(handle) = self.get_output_handle(monitor) else {
+            return Vec::new();
+        };
+        let out = locks::lock(&handle);
+        out.active
+            .iter()
+            .map(|t| t.diagnostics(now, self.epoch))
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Compatibility synchronous helpers
+    // -----------------------------------------------------------------------
+
+    fn drive_until(
+        &self,
+        sequence_id: u64,
+        terminal: bool,
+        timeout: Duration,
+    ) -> Result<RequestResult, EngineError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let observed = self.wake_generation();
+            let now = Instant::now();
+            let _ = self.step_presentations(now);
+            if let Some(result) = self.request_result(sequence_id) {
+                match result.state {
+                    RequestState::Failed => {
+                        return Err(EngineError::Preparation(
+                            result.error.unwrap_or_else(|| "paint failed".into()),
+                        ))
+                    }
+                    RequestState::Completed => return Ok(result),
+                    RequestState::Prepared if !terminal => return Ok(result),
+                    RequestState::Prepared => {}
+                }
+            }
+            if self.is_stopping() {
+                return Err(EngineError::Stopping);
+            }
+            if Instant::now() >= deadline {
+                return Err(EngineError::Preparation(
+                    "timed out waiting for transition".into(),
+                ));
+            }
+            let wait = match self.next_deadline(now) {
+                Some(next) => next
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1))
+                    .min(Duration::from_millis(50)),
+                None => Duration::from_millis(50),
+            };
+            let _ = self.wait_for_wake(observed, Some(wait));
+        }
+    }
+
+    fn outcome_from_result(result: RequestResult) -> Result<SetOutcome, EngineError> {
+        if result.state == RequestState::Failed {
+            return Err(EngineError::Preparation(
+                result.error.unwrap_or_else(|| "paint failed".into()),
             ));
         }
+        result
+            .outcome
+            .ok_or_else(|| EngineError::Preparation("request prepared without an outcome".into()))
+    }
+
+    pub(crate) fn present_directed(
+        &self,
+        monitor: &str,
+        workspace: Option<&str>,
+        path: &str,
+        effect: Effect,
+        dir: Direction,
+    ) -> Result<SetOutcome, EngineError> {
+        let settings = *locks::lock(&self.transition);
+        let workspace_id = workspace.and_then(|ws| ws.parse::<i32>().ok());
+        let request = PaintRequest {
+            sequence_id: self.next_sequence_id(),
+            output_id: monitor.to_string(),
+            workspace: workspace.map(str::to_string),
+            workspace_id,
+            path: path.to_string(),
+            effect,
+            direction: Some(dir),
+            duration_ms: settings.duration_ms,
+            easing: settings.easing,
+            kind: RequestKind::Preview,
+            persist_assignment: false,
+            received_at: None,
+        };
+        let seq = self.submit_request(request)?;
+        let result = self.drive_until(seq, true, Duration::from_secs(30))?;
+        Self::outcome_from_result(result)
+    }
+
+    pub fn present(
+        &self,
+        monitor: &str,
+        workspace: Option<&str>,
+        path: &str,
+    ) -> Result<SetOutcome, EngineError> {
+        self.present_directed(monitor, workspace, path, self.effect(), Direction::Flat)
+    }
+
+    pub fn set_wallpaper(
+        &self,
+        monitor: &str,
+        workspace: &str,
+        path: &str,
+    ) -> Result<SetOutcome, EngineError> {
+        if !assign::valid_monitor(monitor) {
+            return Err(EngineError::Assign(assign::AssignError::InvalidMonitor(
+                monitor.to_string(),
+            )));
+        }
+        self.validate_wallpaper(path)?;
+        let settings = *locks::lock(&self.transition);
+        let request = PaintRequest {
+            sequence_id: self.next_sequence_id(),
+            output_id: monitor.to_string(),
+            workspace: Some(workspace.to_string()),
+            workspace_id: workspace.parse::<i32>().ok(),
+            path: path.to_string(),
+            effect: settings.effect,
+            direction: Some(Direction::Flat),
+            duration_ms: settings.duration_ms,
+            easing: settings.easing,
+            kind: RequestKind::Set,
+            persist_assignment: true,
+            received_at: None,
+        };
+        let seq = self.submit_request(request)?;
+        let result = self.drive_until(seq, true, Duration::from_secs(30))?;
+        Self::outcome_from_result(result)
+    }
+
+    fn validate_batch_entries(&self, entries: &[(String, String)]) -> Result<(), EngineError> {
         let mut seen = std::collections::HashSet::with_capacity(entries.len());
         for (workspace, path) in entries {
             if workspace.is_empty() || workspace.chars().any(|c| c.is_control()) {
@@ -941,12 +2810,40 @@ impl Engine {
             }
             self.validate_wallpaper(path)?;
         }
+        Ok(())
+    }
+
+    /// Restore a saved assignment map (batch rollback after asynchronous
+    /// preparation failure).
+    pub fn restore_assignments(
+        &self,
+        monitor: &str,
+        previous: BTreeMap<String, String>,
+    ) -> Result<(), EngineError> {
+        locks::lock(&self.assignments)
+            .replace_monitor(monitor, previous)
+            .map_err(EngineError::from)
+    }
+
+    /// Validate and persist a batch atomically, then submit (without waiting)
+    /// the paint request for the active workspace when it is part of the
+    /// batch. The caller waits for the preparation result on its own thread
+    /// while the paint thread keeps stepping animations.
+    pub fn set_wallpapers_batch_async(
+        &self,
+        monitor: &str,
+        entries: &[(String, String)],
+        active_workspace: Option<&str>,
+    ) -> Result<Option<u64>, EngineError> {
+        if !assign::valid_monitor(monitor) {
+            return Err(EngineError::Assign(assign::AssignError::InvalidMonitor(
+                monitor.to_string(),
+            )));
+        }
+        self.validate_batch_entries(entries)?;
         let active =
             active_workspace.and_then(|ws| entries.iter().find(|(workspace, _)| workspace == ws));
-        let previous_active = active_workspace.and_then(|ws| self.get(monitor, ws));
         let previous_map = locks::lock(&self.assignments).workspaces_for(monitor);
-        // Decode the active still before mutating anything persisted, so a
-        // corrupt image rejects the batch without a write or a paint.
         if let Some((_, path)) = active {
             if !is_animated(path) && self.still(path).is_none() {
                 return Err(EngineError::Decode(decode::DecodeError::Decode {
@@ -955,1563 +2852,201 @@ impl Engine {
                 }));
             }
         }
-        // Persist once, then present the single active slot. If presenting
-        // fails, restore the previous map and repaint the previous active
-        // image (when one existed).
         locks::lock(&self.assignments).set_many(monitor, entries.iter().cloned())?;
-        let painted = match active {
-            Some((workspace, path)) => match self.present(monitor, Some(workspace), path) {
-                Ok(outcome) => Some(outcome),
-                Err(e) => {
-                    let rollback =
-                        locks::lock(&self.assignments).replace_monitor(monitor, previous_map);
-                    if let Some(workspace) = active_workspace {
-                        if let Some(previous) = previous_active {
-                            let _ = self.present(monitor, Some(workspace), &previous);
-                        }
-                    }
-                    if let Err(rollback_err) = rollback {
-                        return Err(rollback_err.into());
-                    }
-                    return Err(e);
-                }
-            },
-            None => None,
+        let Some((workspace, path)) = active else {
+            return Ok(None);
         };
-        Ok(painted)
-    }
-
-    /// Present `path` on `monitor` without persisting (preview path included).
-    pub fn present(
-        &self,
-        monitor: &str,
-        workspace: Option<&str>,
-        path: &str,
-    ) -> Result<SetOutcome, EngineError> {
-        self.present_directed(
-            monitor,
-            workspace,
-            path,
-            self.effect(),
-            transition::Direction::Flat,
-        )
-    }
-
-    /// Present `path`, with an explicit effect and slide direction (workspace
-    /// switches slide forward/backward by workspace order).
-    ///
-    /// The image is remembered as "shown" even when the transition was cut
-    /// short, but the monitor is also marked incomplete: the next repaint for
-    /// that target must draw a full frame instead of trusting `shown`.
-    pub(crate) fn present_directed(
-        &self,
-        monitor: &str,
-        workspace: Option<&str>,
-        path: &str,
-        effect: transition::Effect,
-        dir: transition::Direction,
-    ) -> Result<SetOutcome, EngineError> {
-        // Supersede any animation still running for this monitor.
-        let token = self.begin_paint(monitor);
-        if self.is_stopping() {
-            return Err(EngineError::Player(player::PlayerError::Poster(
-                "daemon is stopping".into(),
-            )));
-        }
-        let animated = is_animated(path);
-        if animated {
-            if !self.player.available() {
-                return Err(EngineError::Player(player::PlayerError::Missing));
-            }
-            let already_live = self.player.is_running(monitor)
-                && locks::lock(&self.playing)
-                    .get(monitor)
-                    .map(|p| p == path)
-                    .unwrap_or(false);
-            // Bridge via the poster frame so the switch animates, then hand off.
-            // Skipped when this video is already playing: painting a still over
-            // it is what hid the video on a workspace switch back.
-            if !already_live {
-                if let Some(poster) = self.poster(Path::new(path)) {
-                    if self.is_stopping() {
-                        return Err(EngineError::Player(player::PlayerError::Poster(
-                            "daemon is stopping".into(),
-                        )));
-                    }
-                    self.show_still(monitor, path, &poster, effect, dir, token);
-                }
-                // `play` stops any running player itself; stopping twice used to
-                // scan all of /proc and fork `kill` a second time per video switch.
-                if self.is_stopping() {
-                    return Err(EngineError::Player(player::PlayerError::Poster(
-                        "daemon is stopping".into(),
-                    )));
-                }
-                if let Err(e) = self.player.play(monitor, path) {
-                    locks::lock(&self.playing).remove(monitor);
-                    return Err(e.into());
-                }
-                locks::lock(&self.playing).insert(monitor.to_string(), path.to_string());
-            }
-            locks::lock(&self.shown).insert(monitor.to_string(), path.to_string());
-            if let Some(workspace) = workspace.and_then(|ws| ws.parse::<i32>().ok()) {
-                locks::lock(&self.shown_ws).insert(monitor.to_string(), workspace);
-            }
-            // The external player owns the screen for this monitor.
-            locks::lock(&self.incomplete).remove(monitor);
-            let palette_path = player::ensure_poster(&self.poster_dir, Path::new(path))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.to_string());
-            Ok(SetOutcome {
-                monitor: monitor.to_string(),
-                workspace: workspace.unwrap_or("").to_string(),
-                path: PathBuf::from(path),
-                animated: true,
-                palette_path: PathBuf::from(palette_path),
-            })
-        } else {
-            // Leaving a video workspace: stop the player, otherwise it keeps
-            // decoding and painting behind (and over) the still frame.
-            let was_playing = locks::lock(&self.playing).remove(monitor).is_some();
-            if was_playing {
-                self.player.stop(monitor);
-            }
-            let img = self
-                .still(path)
-                .ok_or_else(|| decode::DecodeError::Decode {
-                    path: path.to_string(),
-                    detail: "unsupported or corrupt image".into(),
-                })?;
-            // Record the intent *before* animating: a workspace change emits a
-            // burst of events, and the watcher uses `shows()` to avoid aborting
-            // an animation that is already heading for this target. The
-            // `incomplete` flag below turns that record back into "needs a
-            // repaint" if the animation was cut short.
-            locks::lock(&self.shown).insert(monitor.to_string(), path.to_string());
-            if let Some(workspace) = workspace.and_then(|ws| ws.parse::<i32>().ok()) {
-                locks::lock(&self.shown_ws).insert(monitor.to_string(), workspace);
-            }
-            let complete = self.show_still(monitor, path, &img, effect, dir, token);
-            let backpressure = self
-                .last_backpressure
-                .swap(false, std::sync::atomic::Ordering::SeqCst);
-            let mut incomplete = locks::lock(&self.incomplete);
-            if complete {
-                incomplete.remove(monitor);
-            } else {
-                incomplete.insert(monitor.to_string());
-            }
-            if !complete && !self.is_stopping() && self.paint_is_current(monitor, token) {
-                let detail = if backpressure {
-                    "presentation backpressure: frame was not presented".to_string()
-                } else {
-                    "presentation failed: frame was not presented".to_string()
-                };
-                return Err(EngineError::Player(player::PlayerError::Poster(detail)));
-            }
-            Ok(SetOutcome {
-                monitor: monitor.to_string(),
-                workspace: workspace.unwrap_or("").to_string(),
-                path: PathBuf::from(path),
-                animated: false,
-                palette_path: PathBuf::from(path),
-            })
-        }
-    }
-
-    /// Draw `img` on `monitor`. Returns whether the final frame reached the
-    /// screen (false when a newer paint request cut the animation short).
-    fn show_still(
-        &self,
-        monitor: &str,
-        key_path: &str,
-        img: &Arc<Decoded>,
-        effect: transition::Effect,
-        dir: transition::Direction,
-        token: PaintToken,
-    ) -> bool {
-        let renderer = self.renderer();
-        match self.show_still_inner(&renderer, monitor, key_path, img, effect, dir, token) {
-            Ok(complete) => complete,
-            Err(e) => {
-                let render_failure = matches!(e, RenderError::Gpu(_) | RenderError::Backend(_));
-                if renderer.kind() == RendererKind::Gpu && render_failure {
-                    eprintln!("lugwall: GPU rendering failed ({e}); falling back to CPU rendering");
-                    self.disable_gpu(&e.to_string());
-                    let cpu = self.renderer();
-                    match self.show_still_inner(&cpu, monitor, key_path, img, effect, dir, token) {
-                        Ok(complete) => complete,
-                        Err(e) => {
-                            eprintln!("lugwall: wallpaper paint failed after CPU fallback: {e}");
-                            false
-                        }
-                    }
-                } else {
-                    eprintln!("lugwall: wallpaper paint failed: {e}");
-                    false
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn show_still_inner(
-        &self,
-        renderer: &Arc<dyn FrameRenderer>,
-        monitor: &str,
-        key_path: &str,
-        img: &Arc<Decoded>,
-        effect: transition::Effect,
-        dir: transition::Direction,
-        token: PaintToken,
-    ) -> Result<bool, RenderError> {
-        // Cover-fit to the known output size; fall back to image size when the
-        // compositor is unreachable (degraded/headless).
-        let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
         let settings = *locks::lock(&self.transition);
-        debug_log(&format!(
-            "show_still: {monitor} {w}x{h} effect={:?} dir={:?} easing={:?} duration={}ms renderer={:?}",
-            effect, dir, settings.easing, settings.duration_ms, renderer.kind()
-        ));
-        let mut metrics = AnimationMetrics::default();
-        if !self.paint_is_current(monitor, token) {
-            debug_log(&format!(
-                "show_still: {monitor} superseded before preparation"
-            ));
-            self.finish_metrics(metrics, settings.duration_ms, true);
-            return Ok(false);
-        }
-        let new_frame = self.frame_for(renderer, monitor, key_path, img, w, h)?;
-        // Cut (or first paint) needs a single frame.
-        if effect.is_instant() || !self.backend.available() {
-            if !self.paint_is_current(monitor, token) {
-                debug_log(&format!(
-                    "show_still: {monitor} superseded before instant submission"
-                ));
-                self.finish_metrics(metrics, settings.duration_ms, true);
-                return Ok(false);
-            }
-            // Degraded (no compositor): a multi-frame blend would be pure CPU
-            // and allocation churn for a screen that will never see it.
-            let clock_start = Instant::now();
-            let call_start = Instant::now();
-            match self.backend.present_frame(monitor, &new_frame, w, h) {
-                Ok(()) => {
-                    metrics.add_backend_call(call_start.elapsed());
-                    metrics.animation_elapsed = clock_start.elapsed();
-                    self.finish_metrics(metrics, settings.duration_ms, false);
-                    self.remember_frame(monitor, new_frame);
-                    return Ok(true);
-                }
-                Err(RenderError::Backpressure(msg)) => {
-                    metrics.add_backend_call(call_start.elapsed());
-                    metrics.animation_elapsed = clock_start.elapsed();
-                    debug_log(&format!(
-                        "show_still: {monitor} presentation backpressure: {msg}"
-                    ));
-                    self.last_backpressure
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    self.finish_metrics(metrics, settings.duration_ms, true);
-                    return Ok(false);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        // Animate from what the monitor already shows, so a slide reveals the
-        // new wallpaper over the old one instead of over black.
-        let previous = locks::lock(&self.last_frame).get(monitor).cloned();
-        let old_frame = match previous {
-            Some(frame) if frame.matches_size(w, h) => frame,
-            _ => Arc::new(renderer.blank(w, h)?),
+        let request = PaintRequest {
+            sequence_id: self.next_sequence_id(),
+            output_id: monitor.to_string(),
+            workspace: Some(workspace.clone()),
+            workspace_id: workspace.parse::<i32>().ok(),
+            path: path.clone(),
+            effect: settings.effect,
+            direction: Some(Direction::Flat),
+            duration_ms: settings.duration_ms,
+            easing: settings.easing,
+            kind: RequestKind::Preview,
+            persist_assignment: false,
+            received_at: None,
         };
-        let mut out = renderer.create_target(w, h)?;
-        let mut animation =
-            renderer.transition(&old_frame, &new_frame, w, h, effect, dir, settings.easing)?;
-        // Re-check before the expensive preparation: frame setup above can
-        // take time, and a newer request must not pay for stale work either.
-        if !self.paint_is_current(monitor, token) {
-            debug_log(&format!(
-                "show_still: {monitor} superseded before preparation"
-            ));
-            self.finish_metrics(metrics, settings.duration_ms, true);
-            return Ok(false);
-        }
-        #[cfg(test)]
-        {
-            let hook = locks::lock(&self.prepare_hook).take();
-            if let Some(hook) = hook {
-                hook();
+        match self.submit_request(request) {
+            Ok(seq) => Ok(Some(seq)),
+            Err(e) => {
+                let _ = locks::lock(&self.assignments).replace_monitor(monitor, previous_map);
+                Err(e)
             }
         }
-        // Build effect-specific buffers before the clock starts, so the first
-        // animation frame is not delayed by blur/zoom/circle setup.
-        let prep_start = Instant::now();
-        animation.prepare()?;
-        metrics.preparation_time = prep_start.elapsed();
-        if !self.paint_is_current(monitor, token) {
-            // Superseded while preparing: abandon before the clock starts, do
-            // not render or submit a stale frame, and leave `last_frame` on
-            // the frame that is actually on screen.
-            debug_log(&format!(
-                "show_still: {monitor} superseded during preparation"
-            ));
-            self.finish_metrics(metrics, settings.duration_ms, true);
-            return Ok(false);
-        }
-        let mut scheduler = pacing::FrameScheduler::new(settings.duration_ms);
-        let start = Instant::now();
-        let mut final_presented = false;
-        loop {
-            let elapsed = start.elapsed();
-            match scheduler.next(elapsed) {
-                pacing::SchedulerStep::Wait(wait) => {
-                    if !wait.is_zero() {
-                        std::thread::sleep(wait);
-                    }
-                }
-                pacing::SchedulerStep::Render(frame) => {
-                    metrics.skipped_slots += frame.skipped;
-                    if !self.paint_is_current(monitor, token) {
-                        // A newer paint request is waiting: stop before rendering
-                        // another frame and leave the frame that is on screen as
-                        // the next transition's source. If this request never
-                        // submitted anything, keep the previous frame untouched.
-                        metrics.animation_elapsed = start.elapsed();
-                        debug_log(&format!(
-                            "animation: superseded before rendering frame at progress={:.3}",
-                            frame.progress
-                        ));
-                        if metrics.backend_calls > 0 {
-                            self.remember_frame(monitor, Arc::new(out.clone()));
-                        }
-                        self.finish_metrics(metrics, settings.duration_ms, true);
-                        return Ok(false);
-                    }
-                    let render_start = Instant::now();
-                    let elapsed_at_render_start = render_start.saturating_duration_since(start);
-                    metrics.note_render_start(elapsed_at_render_start, frame.deadline);
-                    animation.render(&mut out, frame.progress)?;
-                    metrics.add_render(render_start.elapsed());
-                    let call_start = Instant::now();
-                    match self.backend.present_frame(monitor, &out, w, h) {
-                        Ok(()) => {
-                            if frame.final_frame {
-                                final_presented = true;
-                            }
-                        }
-                        Err(RenderError::Backpressure(msg)) => {
-                            debug_log(&format!(
-                                "animation: {monitor} dropped frame at progress={:.3}: {msg}",
-                                frame.progress
-                            ));
-                            if frame.final_frame {
-                                self.last_backpressure
-                                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                                metrics.add_backend_call(call_start.elapsed());
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            metrics.add_backend_call(call_start.elapsed());
-                            return Err(e);
-                        }
-                    }
-                    metrics.add_backend_call(call_start.elapsed());
-                    if frame.final_frame {
-                        break;
-                    }
-                }
-                pacing::SchedulerStep::Done => break,
-            }
-        }
-        metrics.animation_elapsed = start.elapsed();
-        if !final_presented {
-            self.finish_metrics(metrics, settings.duration_ms, true);
-            return Ok(false);
-        }
-        self.finish_metrics(metrics, settings.duration_ms, false);
-        self.remember_frame(monitor, new_frame);
-        Ok(true)
     }
 
-    /// Cover-fitted frame for `(monitor, path, size)`, from the cache when the
-    /// file's content has not changed.
-    fn frame_for(
+    pub fn set_wallpapers_batch(
         &self,
-        renderer: &Arc<dyn FrameRenderer>,
         monitor: &str,
-        path: &str,
-        img: &Arc<Decoded>,
-        w: u32,
-        h: u32,
-    ) -> Result<Arc<Frame>, RenderError> {
-        // Keyed by the wallpaper path, not by the `Arc` address of the decoded
-        // image: a freed image's address can be reused by the next allocation,
-        // and the cache would then serve the previous wallpaper's frame.
-        let key = FrameKey::new(monitor, path, w, h);
-        if let Some(frame) = locks::lock(&self.frame_cache).get(&key) {
-            return Ok(frame);
-        }
-        let frame = Arc::new(renderer.cover_fit(img, w, h)?);
-        locks::lock(&self.frame_cache).insert(key, Arc::clone(&frame));
-        Ok(frame)
-    }
-
-    /// Record the frame a monitor is showing (transition source next time).
-    /// Record what is already on screen without painting it.
-    ///
-    /// Used at startup: the compositor keeps the previous session's wallpaper, so
-    /// the first workspace switch must animate *from* it (and in the right
-    /// direction) instead of starting from `Flat`.
-    pub fn seed_shown(&self, monitor: &str, workspace: i32, path: &str) {
-        locks::lock(&self.shown).insert(monitor.to_string(), path.to_string());
-        locks::lock(&self.shown_ws).insert(monitor.to_string(), workspace);
-        locks::lock(&self.incomplete).remove(monitor);
-        // Also seed the frame: without it the first switch after a restart
-        // animates from black, even though the compositor is still showing the
-        // previous session's wallpaper. One decode at startup buys a correct
-        // first transition.
-        if !is_animated(path) {
-            if let Some(img) = self.still(path) {
-                let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
-                let renderer = self.renderer();
-                if let Ok(frame) = self.frame_for(&renderer, monitor, path, &img, w, h) {
-                    self.remember_frame(monitor, frame);
+        entries: &[(String, String)],
+        active_workspace: Option<&str>,
+    ) -> Result<Option<SetOutcome>, EngineError> {
+        let previous_active = active_workspace.and_then(|ws| self.get(monitor, ws));
+        let previous_map = locks::lock(&self.assignments).workspaces_for(monitor);
+        let Some(seq) = self.set_wallpapers_batch_async(monitor, entries, active_workspace)? else {
+            return Ok(None);
+        };
+        match self
+            .drive_until(seq, true, Duration::from_secs(30))
+            .and_then(Self::outcome_from_result)
+        {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(e) => {
+                let _ = self.restore_assignments(monitor, previous_map);
+                if let Some(workspace) = active_workspace {
+                    if let Some(previous) = previous_active {
+                        let _ = self.present_directed(
+                            monitor,
+                            Some(workspace),
+                            &previous,
+                            self.effect(),
+                            Direction::Flat,
+                        );
+                    }
                 }
+                Err(e)
             }
         }
     }
 
-    /// Number of cover-fitted frames currently cached (test/diagnostic).
-    #[cfg(test)]
-    pub(crate) fn frame_cache_len(&self) -> usize {
-        locks::lock(&self.frame_cache).len()
+    fn latest_target(&self, monitor: &str, workspace: i32) -> Option<String> {
+        self.get(monitor, &workspace.to_string())
     }
 
-    /// Cut-paint a still in one frame, for tests that only care about the frame
-    /// cache (no animation pacing).
-    #[cfg(test)]
-    fn show_still_cut_for_test(&self, monitor: &str, path: &str) {
-        if let Some(img) = self.still(path) {
-            let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
-            let renderer = self.renderer();
-            let _ = self.frame_for(&renderer, monitor, path, &img, w, h);
+    fn should_skip_repaint(&self, monitor: &str, workspace: i32, path: &str) -> bool {
+        let Some(handle) = self.get_output_handle(monitor) else {
+            return false;
+        };
+        let out = locks::lock(&handle);
+        if out.incomplete {
+            return false;
         }
-    }
-
-    fn remember_frame(&self, monitor: &str, frame: Arc<Frame>) {
-        let mut map = locks::lock(&self.last_frame);
-        if map.len() > 16 {
-            map.clear();
+        if out.requested_workspace.as_deref() == Some(workspace.to_string().as_str()) {
+            if let Some(pending) = out.pending.values().last() {
+                if pending.request.workspace.as_deref() == Some(workspace.to_string().as_str())
+                    && pending.request.path == path
+                {
+                    return true;
+                }
+            }
+            if let Some(active) = out.active.iter().max_by_key(|t| t.sequence_id) {
+                if active.destination.workspace.as_deref() == Some(workspace.to_string().as_str())
+                    && active.destination.path == path
+                {
+                    return true;
+                }
+            }
         }
-        map.insert(monitor.to_string(), frame);
+        out.presented_workspace.as_deref() == Some(workspace.to_string().as_str())
+            && out.presented_path.as_deref() == Some(path)
     }
 
-    pub fn get(&self, monitor: &str, workspace: &str) -> Option<String> {
-        locks::lock(&self.assignments)
-            .get(monitor, workspace)
-            .map(str::to_string)
+    pub fn apply_current(&self) {
+        let mons = crate::monitor::discover().unwrap_or_default();
+        let active: Vec<(String, i32)> = mons.into_iter().map(|m| (m.name, m.workspace)).collect();
+        self.apply_current_known(&active);
     }
 
-    pub fn workspaces_for(&self, monitor: &str) -> std::collections::BTreeMap<String, String> {
-        locks::lock(&self.assignments).workspaces_for(monitor)
+    pub fn apply_current_known(&self, active: &[(String, i32)]) -> Vec<(String, i32)> {
+        self.repaint_active(active, None)
     }
 
-    pub fn monitors(&self) -> Vec<String> {
-        locks::lock(&self.assignments).monitors()
-    }
-    /// Image the color engine should read for `path`: the file itself, or the
-    /// cached poster frame of an animated wallpaper.
-    pub fn palette_input(&self, path: &str) -> PathBuf {
-        match palette_source_for(path) {
-            PaletteSource::Still(p) => p,
-            PaletteSource::PosterNeeded(p) => crate::player::poster_path(&self.poster_dir, &p),
+    pub fn repaint_active(
+        &self,
+        active: &[(String, i32)],
+        effect: Option<Effect>,
+    ) -> Vec<(String, i32)> {
+        let settings = *locks::lock(&self.transition);
+        let eff = effect.unwrap_or(settings.effect);
+        let mut submitted = Vec::new();
+        let mut painted = Vec::new();
+        for (name, workspace) in active {
+            let Some(path) = self.latest_target(name, *workspace) else {
+                continue;
+            };
+            if effect.is_none() && self.should_skip_repaint(name, *workspace, &path) {
+                continue;
+            }
+            let request = PaintRequest {
+                sequence_id: self.next_sequence_id(),
+                output_id: name.clone(),
+                workspace: Some(workspace.to_string()),
+                workspace_id: Some(*workspace),
+                path,
+                effect: eff,
+                direction: None,
+                duration_ms: settings.duration_ms,
+                easing: settings.easing,
+                kind: if effect.is_some() {
+                    RequestKind::Reassert
+                } else {
+                    RequestKind::Workspace
+                },
+                persist_assignment: false,
+                received_at: None,
+            };
+            match self.submit_request(request) {
+                Ok(seq) => {
+                    submitted.push(seq);
+                    painted.push((name.clone(), *workspace));
+                }
+                Err(e) => debug_log(&format!("repaint submit failed for {name}: {e}")),
+            }
         }
+        for seq in submitted {
+            if let Err(e) = self.drive_until(seq, true, Duration::from_secs(30)) {
+                debug_log(&format!("repaint sequence {seq} failed: {e}"));
+            }
+        }
+        painted
     }
 }
 
+enum RenderOutcome {
+    Intermediate {
+        frame: Arc<Frame>,
+        rendered: bool,
+        presented: bool,
+        old_front: Option<Arc<Frame>>,
+    },
+    Final {
+        frame: Arc<Frame>,
+        presented: bool,
+    },
+    LiveMatchFinal {
+        frame: Arc<Frame>,
+    },
+    Backpressure(String),
+    Failed {
+        error: String,
+        gpu: bool,
+    },
+}
+
+fn frame_matches_kind(frame: &Frame, kind: RendererKind) -> bool {
+    match (frame, kind) {
+        (Frame::Cpu(_), RendererKind::Cpu) => true,
+        #[cfg(feature = "gpu")]
+        (Frame::Gpu(_), RendererKind::Gpu) => true,
+        #[cfg(feature = "gpu")]
+        _ => false,
+        #[cfg(not(feature = "gpu"))]
+        _ => false,
+    }
+}
+
+fn is_gpu_render_error(error: &RenderError) -> bool {
+    matches!(error, RenderError::Gpu(_) | RenderError::Backend(_))
+}
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::player::NullPlayer;
+mod tests;
 
-    fn engine() -> (Engine, Arc<NullBackend>) {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("wf-eng-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(NullBackend::default());
-        let eng = Engine::open(
-            &dir,
-            dir.join("posters"),
-            Arc::new(NullPlayer {
-                present: true,
-                ..Default::default()
-            }),
-            backend.clone(),
-        )
-        .unwrap();
-        eng.set_effect(transition::Effect::Cut); // keep tests fast
-        (eng, backend)
-    }
-
-    fn png(path: &Path, rgb: [u8; 3]) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
-        img.save(path).unwrap();
-    }
-
-    /// Startup seeding must complete and record a frame: an earlier version
-    /// locked the frame cache twice in one call and deadlocked the daemon
-    /// before it could open its socket.
-    #[test]
-    fn seed_shown_records_the_frame() {
-        let (eng, _) = engine();
-        let dir = std::env::temp_dir().join(format!("wf-seed-{}", std::process::id()));
-        let p = dir.join("seed.png");
-        png(&p, [10, 20, 30]);
-        eng.seed_shown("DP-1", 3, &p.to_string_lossy());
-        assert_eq!(eng.get("DP-1", "3"), None, "seeding must not assign");
-        assert!(
-            eng.frame_cache_len() >= 1,
-            "the shown frame was not recorded"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Visiting many workspaces must not grow the daemon without bound: every
-    /// distinct wallpaper used to add a decoded source (~6 MB) and a fitted
-    /// frame (~8 MB) to maps that were never trimmed.
-    #[test]
-    fn caches_stay_bounded_after_many_workspaces() {
-        let (eng, _) = engine();
-        let dir = std::env::temp_dir().join(format!("wf-bound-{}", std::process::id()));
-        for i in 0..20u8 {
-            let p = dir.join(format!("w{i}.png"));
-            png(&p, [i * 10, 40, 200 - i]);
-            eng.set_wallpaper("DP-1", &(i.to_string()), &p.to_string_lossy())
-                .unwrap();
-            eng.show_still_cut_for_test("DP-1", &p.to_string_lossy());
-        }
-        assert!(
-            eng.preloaded_count() <= PRELOADED_CAP,
-            "preloaded grew to {}",
-            eng.preloaded_count()
-        );
-        assert!(
-            eng.frame_cache_len() <= FRAME_CACHE_CAP,
-            "frame cache grew to {}",
-            eng.frame_cache_len()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A freed decoded image's address must never make the frame cache serve the
-    /// previous wallpaper (the key used to be the `Arc` pointer).
-    #[test]
-    fn frame_cache_does_not_alias_two_wallpapers() {
-        let (eng, backend) = engine();
-        let dir = std::env::temp_dir().join(format!("wf-alias-{}", std::process::id()));
-        let a = dir.join("a.png");
-        let b = dir.join("b.png");
-        png(&a, [255, 0, 0]);
-        png(&b, [0, 0, 255]);
-        eng.present("DP-1", None, &a.to_string_lossy()).unwrap();
-        eng.present("DP-1", None, &b.to_string_lossy()).unwrap();
-        let (_, _, frame) = backend.last("DP-1").unwrap();
-        // Blue wallpaper, blue pixels.
-        // Blue pixels are B,G,R,A = (255,0,0,255) in the engine's frame order.
-        assert!(frame[0] > 200 && frame[2] < 32, "wrong frame: {frame:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A scheduler decision is not a rendered or submitted frame; only actual
-    /// renderer and backend invocations update the engine metrics.
-    #[test]
-    fn animation_metrics_measure_lateness_at_render_start_and_separate_timings() {
-        let mut metrics = AnimationMetrics::default();
-        assert_eq!(
-            metrics.note_render_start(Duration::from_millis(20), Duration::from_millis(16)),
-            Duration::from_millis(4)
-        );
-        assert_eq!(metrics.late_frame_starts, 1);
-        assert_eq!(metrics.max_start_lateness, Duration::from_millis(4));
-        // Exactly at the deadline and within the 1 ms tolerance are not late.
-        assert_eq!(
-            metrics.note_render_start(Duration::from_millis(100), Duration::from_millis(100)),
-            Duration::ZERO
-        );
-        assert_eq!(
-            metrics.note_render_start(Duration::from_millis(10), Duration::from_millis(9)),
-            Duration::from_millis(1)
-        );
-        assert_eq!(metrics.late_frame_starts, 1);
-        assert_eq!(metrics.max_start_lateness, Duration::from_millis(4));
-
-        metrics.add_render(Duration::from_millis(2));
-        assert_eq!(metrics.rendered_frames, 1);
-        assert_eq!(metrics.render_time, Duration::from_millis(2));
-        assert_eq!(metrics.backend_calls, 0, "render is not a backend call");
-        metrics.add_backend_call(Duration::from_millis(5));
-        assert_eq!(metrics.rendered_frames, 1);
-        assert_eq!(metrics.backend_calls, 1);
-        assert_eq!(metrics.backend_call_time, Duration::from_millis(5));
-        assert_eq!(metrics.render_time, Duration::from_millis(2));
-
-        metrics.preparation_time = Duration::from_millis(3);
-        metrics.animation_elapsed = Duration::from_millis(10);
-        assert_eq!(
-            metrics.total_preparation_and_animation(),
-            Duration::from_millis(13)
-        );
-    }
-
-    /// A request superseded before preparation starts does no effect work and
-    /// submits no frame, preserving the previous on-screen source.
-    #[test]
-    fn a_token_invalidated_before_preparation_submits_nothing() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        #[derive(Default)]
-        struct Counting(AtomicUsize);
-        impl SurfaceBackend for Counting {
-            fn name(&self) -> &'static str {
-                "counting"
-            }
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&self, _monitor: &str, _frame: &[u8], _w: u32, _h: u32) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("wf-stale-pre-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(Counting::default());
-        let eng = Engine::open(
-            &dir,
-            dir.join("posters"),
-            Arc::new(NullPlayer::default()),
-            backend.clone(),
-        )
-        .unwrap();
-        let old = dir.join("old.png");
-        let new = dir.join("new.png");
-        png(&old, [10, 20, 30]);
-        png(&new, [200, 40, 40]);
-        eng.set_effect(transition::Effect::Cut);
-        eng.present("DP-1", None, &old.to_string_lossy()).unwrap();
-        let before = backend.0.load(Ordering::SeqCst);
-        let old_frame = locks::lock(&eng.last_frame).get("DP-1").cloned().unwrap();
-
-        eng.set_effect(transition::Effect::Slide);
-        let img = eng.still(&new.to_string_lossy()).expect("decoded");
-        let token = eng.begin_paint("DP-1");
-        eng.request_repaint_for("DP-1");
-        let complete = eng.show_still(
-            "DP-1",
-            &new.to_string_lossy(),
-            &img,
-            transition::Effect::Slide,
-            transition::Direction::Flat,
-            token,
-        );
-        assert!(!complete, "stale paint must report cancellation");
-        assert_eq!(
-            backend.0.load(Ordering::SeqCst),
-            before,
-            "stale paint reached the backend"
-        );
-        let after = locks::lock(&eng.last_frame).get("DP-1").cloned().unwrap();
-        assert_eq!(*after, *old_frame, "last_frame changed on stale paint");
-        let metrics = eng.last_animation_metrics().unwrap();
-        assert!(metrics.cancelled);
-        assert_eq!(metrics.rendered_frames, 0);
-        assert_eq!(metrics.backend_calls, 0);
-        assert_eq!(metrics.skipped_slots, 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A request superseded while preparation runs must abort before the clock
-    /// starts: no stale frame reaches the backend, `last_frame` stays on the
-    /// previously displayed frame, and incomplete/repaint state retries the
-    /// target.
-    #[test]
-    fn a_request_during_preparation_aborts_before_any_frame_is_submitted() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct CaptureBackend {
-            calls: AtomicUsize,
-            frames: Mutex<Vec<Vec<u8>>>,
-        }
-        impl SurfaceBackend for CaptureBackend {
-            fn name(&self) -> &'static str {
-                "capture"
-            }
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&self, _monitor: &str, frame: &[u8], _w: u32, _h: u32) {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                locks::lock(&self.frames).push(frame.to_vec());
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("wf-stale-prep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(CaptureBackend::default());
-        let eng = Arc::new(
-            Engine::open(
-                &dir,
-                dir.join("posters"),
-                Arc::new(NullPlayer::default()),
-                backend.clone(),
-            )
-            .unwrap(),
-        );
-        let old = dir.join("old.png");
-        let new = dir.join("new.png");
-        png(&old, [10, 20, 30]);
-        png(&new, [40, 40, 200]);
-
-        eng.set_effect(transition::Effect::Cut);
-        eng.set_wallpaper("DP-1", "1", &old.to_string_lossy())
-            .unwrap();
-        let old_frame = locks::lock(&eng.last_frame).get("DP-1").cloned().unwrap();
-        backend.calls.store(0, Ordering::SeqCst);
-        locks::lock(&backend.frames).clear();
-
-        eng.set_effect(transition::Effect::Blur);
-        eng.set_transition_ms(50);
-        let eng_for_hook = Arc::clone(&eng);
-        eng.set_prepare_hook(move || {
-            eng_for_hook.request_repaint_for("DP-1");
-        });
-        eng.set_wallpaper("DP-1", "2", &new.to_string_lossy())
-            .unwrap();
-
-        assert_eq!(
-            backend.calls.load(Ordering::SeqCst),
-            0,
-            "a stale first frame reached the backend"
-        );
-        let metrics = eng.last_animation_metrics().unwrap();
-        assert!(metrics.cancelled);
-        assert_eq!(metrics.rendered_frames, 0);
-        assert_eq!(metrics.backend_calls, 0);
-        assert_eq!(metrics.skipped_slots, 0);
-        let after = locks::lock(&eng.last_frame).get("DP-1").cloned().unwrap();
-        assert_eq!(
-            *after, *old_frame,
-            "last_frame was replaced by an uninitialized or obsolete frame"
-        );
-        assert!(
-            locks::lock(&eng.incomplete).contains("DP-1"),
-            "cancelled paint must be marked incomplete"
-        );
-        assert!(
-            locks::lock(&backend.frames).is_empty(),
-            "a stale frame was submitted after cancellation during preparation"
-        );
-
-        // Incomplete forces the next event-driven pass to repaint even though
-        // `shown` already names the target.
-        let painted = eng.repaint_active(&[("DP-1".into(), 2)], None);
-        assert_eq!(painted, vec![("DP-1".to_string(), 2)]);
-        assert!(!locks::lock(&eng.incomplete).contains("DP-1"));
-        assert!(backend.calls.load(Ordering::SeqCst) > 0);
-        let last = locks::lock(&backend.frames).last().cloned().unwrap();
-        assert_eq!(&last[0..4], &[200, 40, 40, 255]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A newer paint request must cancel a running animation. Without this, two
-    /// workspace switches in quick succession queue behind each other's 200 ms
-    /// animation and the second one appears ~200 ms late.
-    #[test]
-    fn newer_request_cancels_the_animation() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        /// Backend that counts frames and signals when the animation started.
-        struct CountingBackend {
-            frames: AtomicUsize,
-            started: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
-        }
-        impl SurfaceBackend for CountingBackend {
-            fn name(&self) -> &'static str {
-                "counting"
-            }
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&self, _monitor: &str, _frame: &[u8], _w: u32, _h: u32) {
-                let n = self.frames.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    if let Some(tx) = locks::lock(&self.started).take() {
-                        let _ = tx.send(());
-                    }
-                }
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("wf-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(CountingBackend {
-            frames: AtomicUsize::new(0),
-            started: std::sync::Mutex::new(None),
-        });
-        let eng = Arc::new(
-            Engine::open(
-                &dir,
-                dir.join("posters"),
-                Arc::new(NullPlayer::default()),
-                backend.clone(),
-            )
-            .unwrap(),
-        );
-        eng.set_effect(transition::Effect::Slide);
-        // Long enough that a full run is unmistakable, short enough for a test.
-        eng.set_transition_ms(1200);
-        let img = dir.join("a.png");
-        png(&img, [200, 40, 40]);
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        *locks::lock(&backend.started) = Some(tx);
-        let worker = {
-            let eng = Arc::clone(&eng);
-            std::thread::spawn(move || {
-                eng.set_wallpaper("DP-1", "1", &img.to_string_lossy())
-                    .unwrap();
-            })
-        };
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("animation must start");
-        // Supersede it while it runs.
-        eng.request_repaint();
-        worker.join().unwrap();
-
-        let painted = backend.frames.load(Ordering::SeqCst);
-        let full = transition::frame_count(1200);
-        assert!(
-            painted < full / 2,
-            "expected the animation to be cut short, painted {painted} of {full} frames"
-        );
-        assert!(painted >= 1, "at least one frame must have been shown");
-        let metrics = eng.last_animation_metrics().unwrap();
-        assert!(metrics.cancelled);
-        assert_eq!(
-            metrics.rendered_frames, painted as u32,
-            "a cancelled scheduler decision was counted as rendered"
-        );
-        assert_eq!(metrics.backend_calls, painted as u32);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A video assignment must survive a repaint for its own workspace (no
-    /// poster frame painted over the running player) and must stop the player
-    /// when the monitor moves to a still wallpaper.
-    #[test]
-    fn animated_wallpaper_is_not_painted_over_and_stops_on_still() {
-        let dir = std::env::temp_dir().join(format!("wf-video-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let player = Arc::new(NullPlayer {
-            present: true,
-            ..Default::default()
-        });
-        let backend = Arc::new(NullBackend::default());
-        let eng = Engine::open(&dir, dir.join("posters"), player.clone(), backend.clone()).unwrap();
-        eng.set_effect(transition::Effect::Cut);
-
-        let video = dir.join("clip.mp4");
-        std::fs::write(&video, b"not a real video").unwrap();
-        let still = dir.join("st.png");
-        png(&still, [10, 20, 30]);
-
-        let vpath = video.to_string_lossy().into_owned();
-        eng.set_wallpaper("DP-1", "10", &vpath).unwrap();
-        assert!(
-            eng.shows("DP-1", 10),
-            "video target workspace must be recorded as shown"
-        );
-        let plays_after_set = player
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, p)| *p == vpath)
-            .count();
-        assert_eq!(plays_after_set, 1, "the player must start once");
-
-        // Repainting the same video workspace must not paint a frame (a poster
-        // over the video) and must not restart the player.
-        locks::lock(&backend.frames).clear();
-        eng.apply_current_known(&[("DP-1".to_string(), 10)]);
-        let frames = locks::lock(&backend.frames).get("DP-1").cloned();
-        assert!(
-            frames.is_none(),
-            "no still frame may be painted while the video runs"
-        );
-        assert_eq!(
-            player
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, p)| *p == vpath)
-                .count(),
-            1,
-            "the player must not be restarted for the same video"
-        );
-
-        // Switching to a still wallpaper stops it.
-        eng.set_wallpaper("DP-1", "11", &still.to_string_lossy())
-            .unwrap();
-        eng.apply_current_known(&[("DP-1".to_string(), 11)]);
-        assert!(
-            !locks::lock(&eng.playing).contains_key("DP-1"),
-            "the player must be released when leaving the video workspace"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn set_and_show_still() {
-        let (eng, backend) = engine();
-        let dir = eng.assignments_dir();
-        let img = dir.join("a.png");
-        png(&img, [9, 9, 9]);
-        let out = eng
-            .set_wallpaper("DP-1", "1", &img.to_string_lossy())
-            .unwrap();
-        assert!(!out.animated);
-        assert_eq!(
-            eng.get("DP-1", "1"),
-            Some(img.to_string_lossy().into_owned())
-        );
-        let last = backend.last("DP-1").expect("frame shown");
-        assert_eq!((last.0, last.1), (16, 16));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn preload_counts_stills() {
-        let (eng, _) = engine();
-        let dir = eng.assignments_dir();
-        let a = dir.join("a.png");
-        let b = dir.join("b.png");
-        png(&a, [1, 2, 3]);
-        png(&b, [4, 5, 6]);
-        eng.set_effect(transition::Effect::Cut);
-        eng.set_wallpaper("DP-1", "1", &a.to_string_lossy())
-            .unwrap();
-        eng.set_wallpaper("DP-1", "2", &b.to_string_lossy())
-            .unwrap();
-        // Already cached via set; preload finds both.
-        assert_eq!(eng.preload_all(2), 2);
-        assert_eq!(eng.preloaded_count(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A removed output must not keep per-monitor state: re-adding the same
-    /// connector name would otherwise reuse `shown` and skip the first paint.
-    #[test]
-    fn hotplug_retain_forgets_removed_outputs() {
-        let (eng, _backend) = engine();
-        let dir = eng.assignments_dir();
-        let a = dir.join("a.png");
-        let b = dir.join("b.png");
-        png(&a, [1, 2, 3]);
-        png(&b, [4, 5, 6]);
-        eng.set_wallpaper("DP-1", "1", &a.to_string_lossy())
-            .unwrap();
-        eng.set_wallpaper("DP-2", "1", &b.to_string_lossy())
-            .unwrap();
-        assert_eq!(eng.frame_cache_len(), 2);
-
-        eng.retain_monitors(&["DP-1".to_string()]);
-        assert_eq!(eng.frame_cache_len(), 1, "removed output kept its frame");
-        // Repainting DP-2 after it is re-added must paint, not skip.
-        let changed = eng.apply_current_known(&[("DP-2".to_string(), 1)]);
-        assert_eq!(changed, vec![("DP-2".to_string(), 1)]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The same image assigned to many workspaces must be decoded once: the
-    /// preload used to spend its whole four-image budget on duplicates.
-    #[test]
-    fn preload_does_not_decode_one_image_many_times() {
-        let (eng, _) = engine();
-        let dir = eng.assignments_dir();
-        let a = dir.join("same.png");
-        png(&a, [7, 8, 9]);
-        for ws in 1..=4 {
-            eng.set_wallpaper("DP-1", &ws.to_string(), &a.to_string_lossy())
-                .unwrap();
-        }
-        assert_eq!(eng.preload_all(4), 1, "duplicate paths were decoded");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Replacing an image in place must repaint the new pixels: the caches used
-    /// to key on the path alone and keep serving the old content.
-    #[test]
-    fn replaced_file_content_is_redecoded() {
-        let (eng, backend) = engine();
-        let dir = eng.assignments_dir();
-        let p = dir.join("hero.png");
-        png(&p, [255, 0, 0]);
-        eng.present("DP-1", None, &p.to_string_lossy()).unwrap();
-        let first = backend.last("DP-1").unwrap().2;
-        // Red is B,G,R,A = (0,0,255,255) in the engine's compositor order.
-        assert_eq!(&first[0..4], &[0, 0, 255, 255]);
-
-        png(&p, [0, 0, 255]);
-        eng.present("DP-1", None, &p.to_string_lossy()).unwrap();
-        let second = backend.last("DP-1").unwrap().2;
-        assert_eq!(&second[0..4], &[255, 0, 0, 255], "stale cached pixels");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A missing file must not be assigned: the workspace would keep failing to
-    /// paint until someone edited the TOML by hand.
-    #[test]
-    fn a_failed_present_does_not_persist_the_assignment() {
-        let (eng, _) = engine();
-        let dir = eng.assignments_dir();
-        assert!(eng
-            .set_wallpaper("DP-1", "1", "/nonexistent/typo.png")
-            .is_err());
-        assert_eq!(eng.get("DP-1", "1"), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A transition cut short by a newer request must not count as applied: the
-    /// screen holds a partial blend, so the next repaint for the same target has
-    /// to draw a complete frame instead of being skipped as "already shown".
-    #[test]
-    fn an_interrupted_transition_is_repainted() {
-        use std::sync::Arc;
-
-        #[derive(Default)]
-        struct Recording {
-            shown: std::sync::Mutex<Vec<Vec<u8>>>,
-            started: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
-        }
-        impl SurfaceBackend for Recording {
-            fn name(&self) -> &'static str {
-                "recording"
-            }
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&self, _monitor: &str, frame: &[u8], _w: u32, _h: u32) {
-                let mut shown = locks::lock(&self.shown);
-                let n = shown.len();
-                shown.push(frame.to_vec());
-                drop(shown);
-                if n == 0 {
-                    if let Some(tx) = locks::lock(&self.started).take() {
-                        let _ = tx.send(());
-                    }
-                }
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("wf-resume-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(Recording::default());
-        let eng = Arc::new(
-            Engine::open(
-                &dir,
-                dir.join("posters"),
-                Arc::new(NullPlayer::default()),
-                backend.clone(),
-            )
-            .unwrap(),
-        );
-        eng.set_effect(transition::Effect::Slide);
-        eng.set_transition_ms(1200);
-        let img = dir.join("a.png");
-        png(&img, [200, 40, 40]);
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        *locks::lock(&backend.started) = Some(tx);
-        let worker = {
-            let eng = Arc::clone(&eng);
-            let path = img.to_string_lossy().into_owned();
-            std::thread::spawn(move || {
-                eng.set_wallpaper("DP-1", "1", &path).unwrap();
-            })
-        };
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("animation must start");
-        eng.request_repaint();
-        worker.join().unwrap();
-        let painted = locks::lock(&backend.shown).len();
-        assert!(painted < transition::frame_count(1200), "not cut short");
-
-        // The daemon's next pass (a queued event, or a re-assert) must paint.
-        let changed = eng.repaint_active(&[("DP-1".into(), 1)], Some(transition::Effect::Cut));
-        assert_eq!(
-            changed,
-            vec![("DP-1".to_string(), 1)],
-            "repaint was skipped"
-        );
-        let last = locks::lock(&backend.shown).last().cloned().unwrap();
-        assert_eq!(&last[0..4], &[40, 40, 200, 255], "partial frame left");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A workspace switch uses the configured transition, like an explicit set.
-    /// What it must not do is paint twice: a client that re-applies the same
-    /// image through `set` used to replay the animation after the swap.
-    #[test]
-    fn a_workspace_switch_uses_the_configured_transition_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct Counter(AtomicUsize);
-        impl SurfaceBackend for Counter {
-            fn name(&self) -> &'static str {
-                "counter"
-            }
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&self, _monitor: &str, _frame: &[u8], _width: u32, _height: u32) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("wf-cut-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(Counter(AtomicUsize::new(0)));
-        let eng = Engine::open(
-            &dir,
-            dir.join("posters"),
-            Arc::new(NullPlayer {
-                present: true,
-                ..Default::default()
-            }),
-            backend.clone(),
-        )
-        .unwrap();
-        eng.set_effect(transition::Effect::Slide);
-        eng.set_transition_ms(1200);
-        let a = dir.join("ws1.png");
-        let b = dir.join("ws2.png");
-        png(&a, [200, 30, 30]);
-        png(&b, [30, 30, 200]);
-        eng.set_wallpaper("DP-1", "1", &a.to_string_lossy())
-            .unwrap();
-        eng.set_wallpaper("DP-1", "2", &b.to_string_lossy())
-            .unwrap();
-        let explicit = backend.0.load(Ordering::SeqCst);
-        assert!(
-            explicit > 2,
-            "an explicit set must still animate with the configured transition"
-        );
-
-        // Workspace 2 was the last one set; switching to 1 is event-driven.
-        let before = backend.0.load(Ordering::SeqCst);
-        let painted = eng.apply_current_known(&[("DP-1".into(), 1)]);
-        assert_eq!(painted, vec![("DP-1".to_string(), 1)]);
-        assert!(
-            backend.0.load(Ordering::SeqCst) - before > 1,
-            "a switch animates with the configured transition"
-        );
-
-        // A second pass for the same workspace is a no-op: that is what a client
-        // re-applying the palette used to turn into an extra slide.
-        let before = backend.0.load(Ordering::SeqCst);
-        assert!(eng.apply_current_known(&[("DP-1".into(), 1)]).is_empty());
-        assert_eq!(backend.0.load(Ordering::SeqCst), before);
-
-        // `transition = none` snaps: one frame, no animation.
-        eng.set_effect(transition::Effect::Cut);
-        let before = backend.0.load(Ordering::SeqCst);
-        eng.apply_current_known(&[("DP-1".into(), 2)]);
-        assert_eq!(
-            backend.0.load(Ordering::SeqCst) - before,
-            1,
-            "transition = none must cut"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn apply_current_paints_active_workspace_mapping() {
-        let (eng, backend) = engine();
-        let dir = eng.assignments_dir();
-        let a = dir.join("ws1.png");
-        let b = dir.join("ws2.png");
-        png(&a, [200, 30, 30]);
-        png(&b, [30, 200, 30]);
-        eng.set_wallpaper("DP-1", "1", &a.to_string_lossy())
-            .unwrap();
-        eng.set_wallpaper("DP-1", "2", &b.to_string_lossy())
-            .unwrap();
-
-        // Workspace 1 is active: the repaint must paint ws1's image.
-        eng.apply_current_known(&[("DP-1".into(), 1)]);
-        let frame = backend.last("DP-1").expect("painted");
-        assert_eq!(&frame.2[0..3], &[30, 30, 200]);
-
-        // Switching to workspace 2 repaints with ws2's image.
-        eng.apply_current_known(&[("DP-1".into(), 2)]);
-        let frame = backend.last("DP-1").expect("painted");
-        assert_eq!(&frame.2[0..3], &[30, 200, 30]);
-
-        // An unmapped workspace keeps the current image (no guessing).
-        eng.apply_current_known(&[("DP-1".into(), 9)]);
-        let frame = backend.last("DP-1").expect("painted");
-        assert_eq!(&frame.2[0..3], &[30, 200, 30]);
-
-        // Unknown monitor is a no-op, never a panic.
-        eng.apply_current_known(&[("HDMI-9".into(), 1)]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_paint_on_one_monitor_does_not_cancel_another() {
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct PerMonitor {
-            frames: Mutex<HashMap<String, usize>>,
-            started: Mutex<Option<std::sync::mpsc::Sender<String>>>,
-        }
-        impl SurfaceBackend for PerMonitor {
-            fn name(&self) -> &'static str {
-                "per-monitor"
-            }
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&self, monitor: &str, _frame: &[u8], _w: u32, _h: u32) {
-                let first = {
-                    let mut frames = locks::lock(&self.frames);
-                    let count = frames.entry(monitor.to_string()).or_default();
-                    *count += 1;
-                    *count == 1
-                };
-                if first {
-                    if let Some(tx) = locks::lock(&self.started).take() {
-                        let _ = tx.send(monitor.to_string());
-                    }
-                }
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("wf-multi-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(PerMonitor::default());
-        let eng = Arc::new(
-            Engine::open(
-                &dir,
-                dir.join("posters"),
-                Arc::new(NullPlayer::default()),
-                backend.clone(),
-            )
-            .unwrap(),
-        );
-        eng.set_effect(transition::Effect::Slide);
-        eng.set_transition_ms(400);
-        let a = dir.join("a.png");
-        let b = dir.join("b.png");
-        png(&a, [200, 40, 40]);
-        png(&b, [40, 40, 200]);
-        let full = transition::frame_count(400);
-
-        // A repaint request for another output must not supersede DP-1.
-        let (tx, rx) = std::sync::mpsc::channel();
-        *locks::lock(&backend.started) = Some(tx);
-        let worker = {
-            let eng = Arc::clone(&eng);
-            let path = a.to_string_lossy().into_owned();
-            std::thread::spawn(move || {
-                eng.set_wallpaper("DP-1", "1", &path).unwrap();
-            })
-        };
-        assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
-            "DP-1"
-        );
-        eng.request_repaint_for("DP-2");
-        worker.join().unwrap();
-        assert_eq!(
-            locks::lock(&backend.frames).get("DP-1").copied(),
-            Some(full),
-            "a request for DP-2 cut DP-1's transition short"
-        );
-
-        // Starting a real paint on DP-2 must also leave DP-1 alone.
-        locks::lock(&backend.frames).clear();
-        let (tx, rx) = std::sync::mpsc::channel();
-        *locks::lock(&backend.started) = Some(tx);
-        let worker = {
-            let eng = Arc::clone(&eng);
-            let path = a.to_string_lossy().into_owned();
-            std::thread::spawn(move || {
-                eng.set_wallpaper("DP-1", "2", &path).unwrap();
-            })
-        };
-        assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
-            "DP-1"
-        );
-        eng.present("DP-2", None, &b.to_string_lossy()).unwrap();
-        worker.join().unwrap();
-        let frames = locks::lock(&backend.frames);
-        assert_eq!(frames.get("DP-1").copied(), Some(full));
-        assert_eq!(frames.get("DP-2").copied(), Some(full));
-        drop(frames);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn every_effect_finishes_on_the_incoming_frame() {
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct LastFrame(Mutex<Option<(u32, u32, Vec<u8>)>>);
-        impl SurfaceBackend for LastFrame {
-            fn name(&self) -> &'static str {
-                "last-frame"
-            }
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&self, _monitor: &str, frame: &[u8], w: u32, h: u32) {
-                *locks::lock(&self.0) = Some((w, h, frame.to_vec()));
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("wf-effects-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(LastFrame::default());
-        let eng = Engine::open(
-            &dir,
-            dir.join("posters"),
-            Arc::new(NullPlayer::default()),
-            backend.clone(),
-        )
-        .unwrap();
-        eng.set_transition_ms(50);
-        let a = dir.join("a.png");
-        let b = dir.join("b.png");
-        png(&a, [200, 40, 40]);
-        png(&b, [40, 40, 200]);
-        for effect in [
-            transition::Effect::Slide,
-            transition::Effect::Fade,
-            transition::Effect::Zoom,
-            transition::Effect::Blur,
-            transition::Effect::Wipe,
-            transition::Effect::Circle,
-            transition::Effect::Split,
-        ] {
-            eng.set_effect(effect);
-            eng.present("DP-1", None, &a.to_string_lossy()).unwrap();
-            eng.present("DP-1", None, &b.to_string_lossy()).unwrap();
-            let (_, _, frame) = locks::lock(&backend.0).clone().expect("frame shown");
-            assert_eq!(
-                &frame[0..4],
-                &[200, 40, 40, 255],
-                "{effect:?} did not finish on the incoming frame"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_animation_that_misses_deadlines_skips_frames_and_ends_on_the_incoming_frame() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Mutex;
-
-        /// Backend that spends longer than a 60 Hz frame interval on each
-        /// presentation, forcing the scheduler to drop intermediate samples.
-        struct SlowBackend {
-            frames: AtomicUsize,
-            last: Mutex<Option<(u32, u32, Vec<u8>)>>,
-        }
-        impl SurfaceBackend for SlowBackend {
-            fn name(&self) -> &'static str {
-                "slow"
-            }
-            fn available(&self) -> bool {
-                true
-            }
-            fn show(&self, _monitor: &str, frame: &[u8], w: u32, h: u32) {
-                *locks::lock(&self.last) = Some((w, h, frame.to_vec()));
-                self.frames.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("wf-slow-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let backend = Arc::new(SlowBackend {
-            frames: AtomicUsize::new(0),
-            last: Mutex::new(None),
-        });
-        let eng = Engine::open(
-            &dir,
-            dir.join("posters"),
-            Arc::new(NullPlayer::default()),
-            backend.clone(),
-        )
-        .unwrap();
-        let a = dir.join("a.png");
-        let b = dir.join("b.png");
-        png(&a, [200, 40, 40]);
-        png(&b, [40, 40, 200]);
-        // Cache both frames and leave `a` on screen as the transition source.
-        eng.set_effect(transition::Effect::Cut);
-        eng.present("DP-1", None, &b.to_string_lossy()).unwrap();
-        eng.present("DP-1", None, &a.to_string_lossy()).unwrap();
-        backend.frames.store(0, Ordering::SeqCst);
-
-        eng.set_effect(transition::Effect::Slide);
-        eng.set_transition_ms(200);
-        eng.present("DP-1", None, &b.to_string_lossy()).unwrap();
-
-        let shown = backend.frames.load(Ordering::SeqCst);
-        assert!(
-            shown >= 2 && shown < transition::frame_count(200),
-            "slow rendering must skip intermediate samples, showed {shown}"
-        );
-        let (_, _, frame) = locks::lock(&backend.last).clone().expect("final frame");
-        assert_eq!(
-            &frame[0..4],
-            &[200, 40, 40, 255],
-            "the final frame must be the exact incoming wallpaper"
-        );
-        let metrics = eng.last_animation_metrics().unwrap();
-        assert!(!metrics.cancelled);
-        assert_eq!(metrics.rendered_frames, shown as u32);
-        assert_eq!(metrics.backend_calls, shown as u32);
-        assert_eq!(
-            metrics.skipped_slots,
-            transition::frame_count(200) as u32 - shown as u32,
-            "skipped slots must match the nominal count not rendered"
-        );
-        assert!(metrics.late_frame_starts >= 1);
-        assert!(metrics.max_start_lateness > Duration::from_millis(1));
-        assert!(metrics.render_time > Duration::ZERO);
-        assert!(
-            metrics.backend_call_time > metrics.render_time,
-            "render and backend timings must stay distinct"
-        );
-        assert_eq!(
-            metrics.total_preparation_and_animation(),
-            metrics.preparation_time + metrics.animation_elapsed
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn batch_assigns_all_and_paints_only_the_active_workspace() {
-        let (eng, backend) = engine();
-        let dir = std::env::temp_dir().join(format!("wf-batch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let a = dir.join("a.png");
-        let b = dir.join("b.png");
-        let c = dir.join("c.png");
-        png(&a, [200, 40, 40]);
-        png(&b, [40, 200, 40]);
-        png(&c, [40, 40, 200]);
-        let entries = vec![
-            ("1".to_string(), a.to_string_lossy().into_owned()),
-            ("2".to_string(), b.to_string_lossy().into_owned()),
-            ("3".to_string(), c.to_string_lossy().into_owned()),
-        ];
-        let painted = eng
-            .set_wallpapers_batch("DP-1", &entries, Some("2"))
-            .unwrap()
-            .expect("active workspace was painted");
-        assert_eq!(painted.workspace, "2");
-        for (ws, path) in &entries {
-            assert_eq!(eng.get("DP-1", ws).as_deref(), Some(path.as_str()));
-        }
-        assert!(eng.shows("DP-1", 2));
-        assert!(!eng.shows("DP-1", 1));
-        assert!(!eng.shows("DP-1", 3));
-        let (_, _, frame) = backend.last("DP-1").expect("active frame");
-        assert_eq!(&frame[0..4], &[40, 200, 40, 255]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn batch_rejects_invalid_entries_without_mutating_assignments() {
-        let (eng, _) = engine();
-        let dir = std::env::temp_dir().join(format!("wf-batchbad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let ok = dir.join("ok.png");
-        let bad = dir.join("bad.png");
-        png(&ok, [1, 2, 3]);
-        std::fs::write(&bad, b"not an image").unwrap();
-        let first = vec![("1".to_string(), ok.to_string_lossy().into_owned())];
-        eng.set_wallpapers_batch("DP-1", &first, None).unwrap();
-        let bad_batch = vec![
-            ("1".to_string(), ok.to_string_lossy().into_owned()),
-            ("2".to_string(), bad.to_string_lossy().into_owned()),
-        ];
-        assert!(eng.set_wallpapers_batch("DP-1", &bad_batch, None).is_err());
-        assert_eq!(
-            eng.get("DP-1", "1"),
-            Some(ok.to_string_lossy().into_owned())
-        );
-        assert_eq!(eng.get("DP-1", "2"), None);
-        let dup = vec![
-            ("1".to_string(), ok.to_string_lossy().into_owned()),
-            ("1".to_string(), ok.to_string_lossy().into_owned()),
-        ];
-        assert!(eng.set_wallpapers_batch("DP-1", &dup, None).is_err());
-        let missing = vec![(
-            "1".to_string(),
-            dir.join("missing.png").to_string_lossy().into_owned(),
-        )];
-        assert!(eng.set_wallpapers_batch("DP-1", &missing, None).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn batch_without_active_entry_does_not_paint() {
-        let (eng, backend) = engine();
-        let dir = std::env::temp_dir().join(format!("wf-batchoff-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let a = dir.join("a.png");
-        png(&a, [9, 8, 7]);
-        let entries = vec![("2".to_string(), a.to_string_lossy().into_owned())];
-        let painted = eng
-            .set_wallpapers_batch("DP-1", &entries, Some("1"))
-            .unwrap();
-        assert!(painted.is_none());
-        assert_eq!(eng.get("DP-1", "2"), Some(a.to_string_lossy().into_owned()));
-        assert!(backend.last("DP-1").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn animated_without_player_errors() {
-        let dir = std::env::temp_dir().join(format!("wf-eng-np-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let eng = Engine::open(
-            &dir,
-            dir.join("posters"),
-            Arc::new(NullPlayer::default()), // present=false
-            Arc::new(NullBackend::default()),
-        )
-        .unwrap();
-        let err = eng.set_wallpaper("DP-1", "1", "/v/clip.mp4").unwrap_err();
-        assert!(matches!(err, EngineError::Player(_)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+fn direction_for(from: Option<i32>, to: i32) -> Direction {
+    transition::direction_for(from, to)
 }

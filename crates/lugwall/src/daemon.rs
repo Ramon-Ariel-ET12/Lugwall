@@ -300,6 +300,7 @@ impl Daemon {
                 "theme": stage(&state.last_pipeline.theme),
             },
             "graphics": graphics_json(&self.pipeline.graphics_info()),
+            "runtime": self.pipeline.runtime_diagnostics(),
             "last_pipeline": {
                 "seq": state.last_pipeline.seq,
                 "wallpaper": {"ok": state.last_pipeline.wallpaper.ok,

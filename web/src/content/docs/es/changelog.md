@@ -16,6 +16,32 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Añadido
 
+- Motor de transiciones concurrente: admisión ordenada por salida, varias
+  transiciones activas e independientes en la misma salida (límite de 16 activas
+  y 64 pendientes), instantáneas inmutables de origen/destino, relojes basados
+  en tiempo transcurrido y ciclos explícitos `Created → Running → Completed →
+  Released` (`Failed` solo por apagado, retirada de salida, fallo del renderer o
+  estancamiento de 5 s). Un compositor determinista de capas opacas presenta un
+  único fotograma coherente por salida e impide que transiciones antiguas
+  sobrescriban destinos nuevos.
+- Diagnóstico aditivo `status.runtime`: contadores de secuencia por salida,
+  recuentos activos/pendientes, espacio/fondo/secuencia presentados, estado de
+  la llamada de fotograma, ruta del reproductor, objetivos de render activos,
+  contadores de ciclo de vida y datos de progreso/identidad/intervalos por
+  transición.
+- Preparación asíncrona acotada (`PrepService`, cuatro trabajadores, cola de 128)
+  con resultados etiquetados con su identidad, fuera del hilo de pintado; los
+  medios de origen y destino de una transición sobreviven al desalojo de caché.
+- Ritmo por salida con llamadas de fotograma Wayland y respaldo de 50 ms, además
+  de adquisición no bloqueante de ranuras SHM/DMA-BUF con reintento explícito de
+  2 ms; el reproductor y los medios se separan de las transiciones, con parada
+  diferida mientras una transición activa referencia el medio en reproducción y
+  reciclado de `mpvpaper` fuera del hilo de pintado.
+- Pruebas deterministas obligatorias A–H (4→3→4, recorrido rápido, relojes
+  independientes, preparación inversa, alternancia repetida, medios mixtos,
+  aislamiento multimonitor y estrés con contrapresión) y una prueba de extremo a
+  extremo de espacios rápidos con el demonio real.
+
 - Método IPC `wallpaper.set_batch` para el conjunto de espacios de un solo
   monitor: valida de antemano el monitor, espacios únicos y todas las rutas,
   persiste todas las asignaciones con una única escritura atómica, pinta solo el
@@ -81,6 +107,15 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   (por qué la extracción de paleta se queda en CPU).
 
 ### Cambiado
+
+- Los eventos de espacio se capturan al llegar como instantáneas inmutables con
+  secuencia (id de espacio, salida, marca temporal) y se envían directamente al
+  motor; una consulta tardía del espacio activo ya no puede sustituir la
+  identidad del evento. La activación conserva el orden de los eventos aunque la
+  preparación asíncrona termine en otro orden. El demonio separa el hilo de
+  pintado de los hilos de paleta/plantillas y de sincronización de tema, y los
+  cortes de reafirmación esperan a que no haya transiciones activas en la
+  salida.
 
 - **Incompatible:** el proyecto se ha renombrado de Wallflux a Lugwall. Todos los
   identificadores y rutas activos cambian con él: los crates del espacio de
@@ -152,6 +187,14 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   en lugar de nombres predecibles que pudieran ser enlaces simbólicos.
 
 ### Corregido
+
+- El cambio rápido de espacios ya no congela ni descarta transiciones, y una
+  secuencia `4 → 3 → 4` (o un recorrido `1 → 2 → … → 7`) termina siempre con el
+  fondo del último espacio en lugar de un destino obsoleto. Los eventos nuevos
+  nunca cancelan ni reinician transiciones en marcha; un fallo de preparación
+  conserva la imagen anterior y nunca asocia medios de otro espacio; los cortes
+  de reafirmación no interrumpen animaciones activas; y los reproductores de
+  vídeo/GIF no se detienen antes de tiempo ni quedan huérfanos.
 
 - Las ranuras de sincronización explícita conservan la sesión de líneas
   temporales con la que se confirmaron tras reiniciar la superficie o retirar
