@@ -798,12 +798,11 @@ impl Pipeline {
                 workspace,
                 received_at,
             };
-            let config = self.inner.config_snapshot();
             let _ = self.inner.engine.submit_workspace_event(
                 event,
-                effect_for(config.wallpaper.transition),
-                config.wallpaper.duration_ms,
-                easing_for(config.wallpaper.easing),
+                self.inner.engine.effect(),
+                self.inner.engine.transition_ms(),
+                self.inner.engine.easing(),
             );
             return;
         };
@@ -814,7 +813,6 @@ impl Pipeline {
             }
             last.insert(monitor.clone(), (workspace_id, path));
         }
-        let config = self.inner.config_snapshot();
         let event = WorkspaceEvent {
             sequence_id,
             output_id: monitor,
@@ -824,9 +822,9 @@ impl Pipeline {
         };
         if let Err(e) = self.inner.engine.submit_workspace_event(
             event,
-            effect_for(config.wallpaper.transition),
-            config.wallpaper.duration_ms,
-            easing_for(config.wallpaper.easing),
+            self.inner.engine.effect(),
+            self.inner.engine.transition_ms(),
+            self.inner.engine.easing(),
         ) {
             debug_log(&format!(
                 "switch ws {workspace_id} sequence {sequence_id} rejected: {e}"
@@ -1149,16 +1147,15 @@ fn run_preview(inner: &Inner, monitor: &str, path: Option<String>) -> Result<(),
         inner.engine.stop_monitor_player(monitor);
         return Ok(());
     };
-    let config = inner.config_snapshot();
     let seq = inner
         .engine
         .submit_set(
             monitor,
             None,
             &path,
-            effect_for(config.wallpaper.transition),
-            config.wallpaper.duration_ms,
-            easing_for(config.wallpaper.easing),
+            inner.engine.effect(),
+            inner.engine.transition_ms(),
+            inner.engine.easing(),
             RequestKind::Preview,
             false,
         )
@@ -1177,7 +1174,6 @@ fn submit_workspace_transition(
     path: &str,
     force_cut: bool,
 ) -> Result<u64, String> {
-    let config = inner.config_snapshot();
     let seq = inner.engine.next_sequence_id();
     let request = PaintRequest {
         sequence_id: seq,
@@ -1188,15 +1184,15 @@ fn submit_workspace_transition(
         effect: if force_cut {
             Effect::Cut
         } else {
-            effect_for(config.wallpaper.transition)
+            inner.engine.effect()
         },
         direction: if force_cut {
             Some(lugwall_wallpaper::transition::Direction::Flat)
         } else {
             None
         },
-        duration_ms: config.wallpaper.duration_ms,
-        easing: easing_for(config.wallpaper.easing),
+        duration_ms: inner.engine.transition_ms(),
+        easing: inner.engine.easing(),
         kind: if force_cut {
             RequestKind::Reassert
         } else {
@@ -1498,7 +1494,6 @@ fn paint_loop(inner: Arc<Inner>, engine: Arc<Engine>) {
                 reasserts.remove(&monitor);
                 continue;
             };
-            let config = inner.config_snapshot();
             let request = PaintRequest {
                 sequence_id: engine.next_sequence_id(),
                 output_id: monitor.clone(),
@@ -1507,8 +1502,8 @@ fn paint_loop(inner: Arc<Inner>, engine: Arc<Engine>) {
                 path,
                 effect: Effect::Cut,
                 direction: Some(lugwall_wallpaper::transition::Direction::Flat),
-                duration_ms: config.wallpaper.duration_ms,
-                easing: easing_for(config.wallpaper.easing),
+                duration_ms: engine.transition_ms(),
+                easing: engine.easing(),
                 kind: RequestKind::Reassert,
                 persist_assignment: false,
                 received_at: Some(now),

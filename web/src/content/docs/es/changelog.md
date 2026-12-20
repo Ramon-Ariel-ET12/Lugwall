@@ -188,6 +188,10 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Corregido
 
+- El cambio de espacio usa ahora el efecto, suavizado y duración activos
+  seleccionados en tiempo de ejecución (por ejemplo `circle` desde Quickshell)
+  en lugar de volver a los valores por defecto del archivo de configuración
+  cuando no existe una sección `[wallpaper]`.
 - El cambio rápido de espacios ya no congela ni descarta transiciones, y una
   secuencia `4 → 3 → 4` (o un recorrido `1 → 2 → … → 7`) termina siempre con el
   fondo del último espacio en lugar de un destino obsoleto. Los eventos nuevos

@@ -167,6 +167,9 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Fixed
 
+- Workspace switches now use the live transition effect, easing and duration
+  selected at runtime (for example `circle` from Quickshell) instead of falling
+  back to config-file defaults when no `[wallpaper]` entry is present.
 - Rapid workspace switching no longer freezes or drops transitions, and a
   `4 → 3 → 4` sequence (or longer `1 → 2 → … → 7` traversal) always finishes
   with the last workspace's wallpaper instead of a stale destination. Running
