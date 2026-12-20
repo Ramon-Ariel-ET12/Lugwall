@@ -136,14 +136,16 @@ per-frame logging.
 
 Latest verification on Hyprland 0.57.2 / HDMI-A-1 / RADV with runtime
 `circle` + `linear` 200 ms transitions: a `4 → 3 → 4` burst ran 3 concurrent
-transitions (6 started = completed = released, 0 failed, 21 occluded / 18
+transitions (6 started = completed = released, 0 failed, 20 occluded / 19
 composited frames) and settled on the final workspace; a 50 ms `1 → … → 7`
 burst ran up to 4 concurrent transitions (15 started = completed = released, 0
-failed, 74 occluded / 49 composited frames) and settled on workspace 7. A
+failed, 69 occluded / 56 composited frames) and settled on workspace 7. A
 workspace assigned a real MP4 produced increasing `playback_frames_decoded` and
-`playback_frames_presented` with zero `playback_errors`, no `mpvpaper`/`ffmpeg`
-children, and stopped the decoder after switching away. The CPU-only
-`--features live` build and the all-features CPU/GPU tests both pass.
+`playback_frames_presented` (49/44 during the check) with zero
+`playback_errors`, two `grim` screenshots 0.15 s apart differed, no
+`mpvpaper`/`ffmpeg` children existed, and the decoder stopped after switching
+away. The CPU-only `--features live` build, release `live,gpu` build and
+all-features CPU/GPU tests all pass.
 
 Memory verification after the byte-budget and streaming-resampling changes used
 the same isolated-daemon suite on Hyprland (backend `gpu` and `cpu` on
