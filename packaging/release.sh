@@ -63,7 +63,7 @@ echo "release: building the daemon and the CLI"
     # A stable path in the binaries: the build directory must not leak into
     # panic messages or make the package depend on where it was compiled.
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$work=/usr/src/lugwall"
-    cargo build --release --locked -p lugwall --features live
+    cargo build --release --locked -p lugwall --features live,gpu
 )
 
 echo "release: staging the /usr tree"

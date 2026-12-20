@@ -18,19 +18,22 @@ a plan; it is the current boundary.
   `focusedmon`/`workspace`/`moveworkspace`/`monitor*`/`createworkspace` events.
   On another compositor, assign per monitor/workspace explicitly (`lugwall set`)
   and they stay applied; only automatic switching on workspace changes is lost.
-- **Animated wallpapers need `mpvpaper`.** Lugwall does not decode video itself:
-  it hands the file to the player, one instance per monitor, and bridges the
-  switch with a poster frame. Without `mpvpaper`, an animated assignment is an
-  error reported by the wallpaper engine (still wallpapers are unaffected).
-- **A video's first frame needs `ffmpeg`.** For the palette only. Without it, a
-  video's colors cannot be extracted (the error names `ffmpeg`); GIFs are decoded
-  internally and need nothing.
+- **Animated wallpapers are decoded natively, video only.** GIF and video
+  wallpapers are decoded by Lugwall through FFmpeg's libraries inside the daemon;
+  no `mpvpaper` or other external player process is started, and the system
+  `ffmpeg` package supplies the shared libraries. Audio is not played; the video
+  track loops. A decoder failure keeps the last valid frame and increments
+  `runtime.outputs.<monitor>.playback_errors` without stopping transition clocks.
+- **Direct video palette sampling still uses `ffmpeg`.** Daemon palette/theme
+  chains sample the natively decoded poster, but `lugwall palette generate` on a
+  video file directly runs the optional `ffmpeg` executable (15 s timeout) to
+  extract its first frame; GIFs and images are decoded by the `image` crate.
 
 ## Hardware acceleration
 
 - **GPU rendering needs a Vulkan loader and hardware driver.** The packaged build
-  compiles the GPU backend in; `graphics.backend = "cpu"` never initializes it,
-  and a build without the `live`/`gpu` features stays CPU-only. Software
+  compiles the `gpu` feature in alongside `live`; `graphics.backend = "cpu"`
+  never initializes it, and a build with only `live` stays CPU-only. Software
   rasterizers (`llvmpipe`/`lavapipe`) are rejected; a missing driver, device or
   Vulkan loader makes `auto` fall back to CPU (with a reason) and `gpu` fail
   startup with a clear error.
@@ -98,9 +101,9 @@ a plan; it is the current boundary.
   `wallpaper.set`/`theme.set`; the CLI's 60 s reply timeout is the point where it
   reports a transport error even though the daemon is still working.
 - **Shutdown stops the paint thread first.** A `daemon.quit`/SIGTERM sets a stop
-  flag, cancels active hooks and ffmpeg helpers, waits up to 6 s for a running
-  paint (covering the 5 s Vulkan fence timeout), then stops external players; a paint that was blocked is skipped, so no
-  player is orphaned. The
+  flag, cancels active hooks and helpers, waits up to 6 s for a running paint
+  (covering the 5 s Vulkan fence timeout), then stops native playback decoders
+  and reaps their workers; a blocked paint is skipped. The
   socket is bound before the first paint, and `lugwall daemon run` reports
   readiness only after the startup palette and paint complete (bounded at 10 s);
   a slower chain continues in the background.
@@ -131,6 +134,7 @@ a plan; it is the current boundary.
 - Live behaviour of the layer-shell backend (actual pixels) cannot be covered by
   the hermetic test suite: it needs a running compositor. It was verified manually
   on Hyprland 0.57.2 / AMD RADV: CPU `wl_shm` painting, transitions,
-  per-workspace switching, video playback through `mpvpaper`, and the GPU DMA-BUF
+  per-workspace switching, native video playback during transitions, and the GPU
+  DMA-BUF
   path with explicit synchronization (`examples/live_gpu_smoke.rs`, which asserts
   the selected presentation mode, and the daemon status `graphics` block).

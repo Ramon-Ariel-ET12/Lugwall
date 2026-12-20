@@ -104,15 +104,19 @@ tiempos.
 
 `graphics.backend` elige el renderizado y la presentación del fondo:
 
-- `auto` (por defecto) usa el backend GPU solo cuando están disponibles el
-  renderizado por hardware **y** la presentación DMA-BUF sin vuelta por CPU. En caso
-  contrario usa el backend CPU y registra el motivo en
-  `lugwall status --json` (`graphics.fallback_reason`).
+- `auto` (por defecto) usa el backend GPU solo cuando el binario se compiló con
+  la característica `gpu`, el renderizado por hardware está disponible **y** la
+  presentación DMA-BUF funciona sin vuelta por CPU. En caso contrario usa el
+  backend CPU y registra el motivo en `lugwall status --json`
+  (`graphics.fallback_reason`).
 - `cpu` fuerza el renderizador CPU y nunca inicializa Vulkan.
-- `gpu` exige una GPU por hardware; un fallo de inicialización es un error de
-  arranque. Si el compositor no comparte ningún formato DMA-BUF utilizable,
-  renderiza igualmente en GPU y presenta mediante lectura de vuelta `wl_shm`,
-  indicado en `graphics.presentation`.
+- `gpu` exige una compilación con la característica `gpu` y una GPU por
+  hardware; un fallo de inicialización es un error de arranque. Si el compositor
+  no comparte ningún formato DMA-BUF utilizable, renderiza igualmente en GPU y
+  presenta mediante lectura de vuelta `wl_shm`, indicado en
+  `graphics.presentation`. Una compilación solo con `--features live` presenta
+  fotogramas CPU mediante `wl_shm`; las compilaciones empaquetadas usan
+  `live,gpu`.
 
 La extracción de paleta y la decodificación de imágenes se quedan en la CPU
 para ambos backends. El backend gráfico se elige al arrancar el demonio;

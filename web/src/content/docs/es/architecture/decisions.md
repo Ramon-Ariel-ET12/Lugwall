@@ -97,8 +97,8 @@ señales; nunca pintan directamente.
 
 **Consecuencia.** El apagado cancela los ayudantes activos y espera hasta 6
 segundos al hilo de pintado (cubre el fence Vulkan de 5 s), después detiene los
-reproductores externos y sella el hub de eventos con el último aviso
-`stopping`.
+decodificadores de reproducción nativos y sella el hub de eventos con el último
+aviso `stopping`.
 
 ## Espacios secuenciales, transiciones concurrentes
 
@@ -124,10 +124,11 @@ y nunca pintan medios de otro espacio.
 animaciones avanzan cada tick sin esperarse; un conjunto activo lleno encola
 peticiones preparadas en orden y el exceso de pendientes es un error explícito y
 contado de sobrecarga, no una cola sin límite. La preparación usa un grupo de
-trabajadores acotado; decodificar/extraer pósteres nunca corre en el hilo de
-pintado. El demonio tiene un hilo de pintado dedicado y otro de sincronización de
-tema, y el observador envía eventos directo al motor. Las reafirmaciones de corte
-se difieren hasta que la salida no tiene animaciones activas.
+trabajadores acotado; sondear, decodificar el primer fotograma y generar pósteres
+nativos nunca corre en el hilo de pintado. El demonio tiene un hilo de pintado
+dedicado y otro de sincronización de tema, y el observador envía eventos directo
+al motor. Las reafirmaciones de corte se difieren hasta que la salida no tiene
+animaciones activas.
 
 ## Un compositor de salida con capas opacas inmutables
 
@@ -137,11 +138,14 @@ inmutables `Arc<Frame>` de origen y destino. Las capas se ordenan por secuencia;
 como todos los efectos actuales producen fotogramas opacos de pantalla completa,
 la capa de mayor secuencia es el fotograma compuesto visible y se presenta un
 único fotograma coherente por salida por llamada de fotograma disponible. Una
-transición nueva captura el compuesto presentado actual como su origen.
+transición nueva captura la instantánea inmutable del destino de la transición
+activada anteriormente (o de la imagen sembrada) como su origen.
 `completed_top` guarda el destino completado más reciente, de modo que una
-finalización antigua tardía no sobrescribe un fondo final más nuevo. Solo la
-transición visible en curso se renderiza por tick; las capas antiguas siguen
-avanzando lógicamente y completan/se liberan de forma independiente.
+finalización antigua tardía no sobrescribe un fondo final más nuevo. Cada
+transición pendiente renderiza sus propios fotogramas de forma independiente en
+un objetivo privado, incluidas las capas ocluidas; el fotograma de mayor
+secuencia se selecciona para la composición, los fotogramas ocluidos se cuentan
+por separado y cada transición genera su fotograma terminal antes de liberarse.
 
 **Por qué.** Que muchas transiciones enviaran fotogramas completos a la misma
 superficie competiría por búferes y dejaría ganar un final antiguo. La
@@ -166,33 +170,72 @@ una llamada antes de `commit`; la salida se abre para el siguiente fotograma
 cuando llega el `Done` correspondiente o tras un respaldo de 50 ms. La
 adquisición de ranuras SHM/DMA-BUF no bloquea e informa contrapresión; el
 planificador reintenta con plazo explícito de 2 ms sin dormir ni sondear en la
-ruta de pintado. El ciclo de medios/reproductor es independiente: los
-reproductores arrancan solo para el destino animado confirmado más reciente, la
-parada se difiere mientras una transición activa referencia la ruta en
-reproducción y el reciclado se hace fuera del hilo de pintado.
+ruta de pintado. El ciclo de medios se guía por referencias: existe una sesión
+decodificadora nativa acotada por `(salida, ruta)` animada referenciada por un
+origen de transición activo, un destino activo o la capa superior completada;
+las sesiones sin referencia se detienen y reciclan sus hilos fuera del hilo de
+pintado.
 
 **Por qué.** Una transición no debe poseer ni reemplazar el estado de las
 llamadas: perder o atribuir mal una llamada durante el trasiego de transiciones
 congelaba la animación, y bloquear en un anillo de ranuras lleno bloqueaba todas
-las transiciones activas de esa salida. Atar la reproducción a una transición
-mataba prematuramente reproductores necesarios o arrancaba reproductores obsoletos
-para peticiones sustituidas.
+las transiciones activas de esa salida. Atar la reproducción directamente a un
+destino completado detenía prematuramente decodificadores que aún necesitaba una
+transición de vídeo saliente y arrancaba decodificadores obsoletos para
+peticiones sustituidas.
 
 **Consecuencia.** Una llamada perdida o una ranura ocupada no pueden congelar
 permanentemente las animaciones; otras salidas siguen avanzando. Los fotogramas
 GPU/CPU permanecen como instantáneas inmutables con conteo de referencias y
 objetivos por transición, retirados cuando ya no los referencia ninguna
-presentación/instantánea. Los fallos GPU siguen volviendo a CPU y registran
-`fallback_reason`.
+presentación/instantánea. Los fotogramas de vídeo en vivo actualizan las
+instantáneas de origen/destino de la transición activa sin reiniciar relojes; un
+decodificador atrasado mantiene visible el último fotograma válido y descarta
+fotogramas tardíos con contadores. Los fallos GPU siguen volviendo a CPU y
+registran `fallback_reason`.
+
+## Multimedia nativa dentro del motor de fondos
+
+**Decisión.** Los fondos GIF y vídeo se decodifican nativamente con las
+bibliotecas C de FFmpeg (`libavformat`/`libavcodec`/`libavutil`/`libswscale`),
+envueltas por un pequeño shim C en `crates/lugwall-wallpaper/src/media`. El motor
+de fondos posee el sondeo/primer fotograma, la generación nativa de póster JPEG,
+los hilos decodificadores, los fotogramas BGRA inmutables con marca de tiempo y
+el bucle. No se lanza `mpvpaper` ni otro proceso reproductor externo; el hilo de
+pintado solo planifica fotogramas.
+
+**Por qué.** Delegar la animación a un reproductor externo separaba el fondo de
+las transiciones de Lugwall: el vídeo saliente podía detenerse durante un cambio,
+el póster y la paleta dependían de un comando `ffmpeg` externo y el estado de
+reproducción no pertenecía al ciclo de recursos del motor. La decodificación
+nativa permite que los fotogramas GIF/vídeo entren al mismo compositor
+concurrente de transiciones que las imágenes estáticas, mantiene los medios
+vivos mientras una transición los referencia y hace que los diagnósticos
+informen fotogramas decodificados/presentados/descartados y errores del
+decodificador.
+
+**Consecuencia.** Compilar requiere `pkg-config` y bibliotecas de desarrollo de
+FFmpeg; los paquetes dependen de `ffmpeg` en ejecución. El ABI de FFmpeg queda
+aislado tras `ffmpeg_shim.c` con manejadores opacos y salida BGRA empaquetada. Un
+`sync_channel(2)` acotado por sesión más la cola pendiente del motor ofrecen
+contrapresión; los fotogramas tardíos se descartan en lugar de retrasar relojes.
+`status.player` informa `native`; solo se reproducen fotogramas de vídeo (sin
+audio), las transiciones aplican el efecto configurado también a medios animados,
+y el muestreo directo de vídeo de `lugwall palette generate` conserva su ruta
+opcional con el ejecutable `ffmpeg`.
 
 ## Las transiciones renderizan; el motor planifica
 
-**Decisión.** `transition::Transition` posee el trabajo por píxel y las entradas
-compartidas; `Engine` posee la admisión ordenada, relojes independientes por
-tiempo transcurrido, finalización/liberación del ciclo, selección de composición,
-reintentos de contrapresión y presentación. Los efectos siguen siendo variantes
-resueltas con `match`, y `Transition::prepare` ejecuta la configuración propia del
-efecto antes de arrancar el reloj.
+**Decisión.** El contrato de render compartido (`Effect`, `Easing`, `Direction`,
+`TransitionSpec`) vive una vez en `lugwall-core::render`. `lugwall-cpu::Transition`
+posee el trabajo por píxel CPU y las entradas de fotograma compartidas; `Engine`
+posee la admisión ordenada, relojes independientes por tiempo transcurrido,
+finalización/liberación del ciclo, selección de composición, reintentos de
+contrapresión y presentación. Los efectos siguen siendo variantes resueltas con
+`match`, y `Transition::prepare` ejecuta la configuración propia del efecto antes
+de arrancar el reloj. `FrameTransition::render` recibe cada tick los fotogramas
+inmutables actuales de origen/destino para que los medios en vivo actualicen la
+transición sin reiniciarla.
 
 **Por qué.** Añadir un efecto no debe duplicar admisión, cadencia, composición ni
 comportamiento Wayland. Mantener los relojes independientes del conteo de
@@ -209,12 +252,14 @@ extremo.
 ## Los backends gráficos comparten un flujo
 
 **Decisión.** El renderizado se divide en un trait `FrameRenderer` neutral
-respecto al backend con dos implementaciones: el renderizador de referencia CPU
-en `lugwall-wallpaper` y un renderizador GPU opcional en el nuevo crate
-`lugwall-gpu`, seleccionado al arrancar el demonio según `[graphics] backend`.
-La ruta GPU usa Vulkan directo mediante `ash` (cargado dinámicamente en tiempo de
-ejecución) con renderizado headless y presentación `linux-dmabuf`; no usa `wgpu`,
-EGL ni una swapchain.
+respecto al backend, implementado por un adaptador CPU sobre el crate
+`lugwall-cpu` y un adaptador GPU opcional sobre `lugwall-gpu`, seleccionado al
+arrancar el demonio según `[graphics] backend`. Las características `live`
+(layer-shell Wayland) y `gpu` (Vulkan) son independientes; las compilaciones
+empaquetadas activan `live,gpu`, mientras `live` sola presenta fotogramas CPU vía
+`wl_shm`. La ruta GPU usa Vulkan directo mediante `ash` (cargado dinámicamente en
+tiempo de ejecución) con renderizado headless y presentación `linux-dmabuf`; no
+usa `wgpu`, EGL ni una swapchain.
 
 **Por qué.** La ruta Wayland debe evitar viajes GPU → CPU → GPU, así que el
 renderizador no puede ser independiente de la presentación: `auto` solo elige la
@@ -232,10 +277,12 @@ paleta se quedan en CPU: la paleta trabaja sobre una miniatura de 160 px donde u
 transferencia cuesta más que el cálculo, y la decodificación es la etapa de
 entrada compartida.
 
-**Consecuencia.** CPU y GPU producen los mismos fotogramas lógicos; las pruebas de
-corrección fijan tolerancias de escala y transición (como máximo un nivel de 8
-bits de diferencia en remuestreo y efectos de coma flotante, extremos exactos,
-paletas idénticas porque la extracción es código CPU compartido). Un fallo de
+**Consecuencia.** CPU y GPU usan los mismos tipos de efecto/easing/dirección de
+`lugwall-core` y producen los mismos fotogramas lógicos; las pruebas de corrección
+fijan tolerancias de escala y transición (como máximo un nivel de 8 bits de
+diferencia en remuestreo y efectos de coma flotante, extremos exactos, paletas
+idénticas porque la extracción es código CPU compartido). `lugwall-cpu` posee las
+pruebas de referencia de efectos y la implementación cover-fit. Un fallo de
 render GPU cambia el motor a CPU en ejecución, un fallo DMA-BUF vuelve a lectura
 `wl_shm` por salida, y cambiar `graphics.backend` exige reiniciar el demonio
 (`daemon.reload` conserva el renderizador activo). El diagnóstico se añade en

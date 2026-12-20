@@ -2,7 +2,9 @@
 
 Color engine: image/video/color source → sampled source color → dark and light
 Material-style schemes + base16 companion → `Palette` value → JSON export, cache
-and template rendering. It has no knowledge of desktop applications; outputs are
+and template rendering. Daemon workspace switches sample the still file or the
+natively decoded poster path supplied by `lugwall-wallpaper`; direct CLI video
+sampling still uses the optional `ffmpeg` executable. It has no knowledge of desktop applications; outputs are
 plain text files declared by configuration.
 
 ## Modules
@@ -10,7 +12,7 @@ plain text files declared by configuration.
 | Module | Responsibility |
 |---|---|
 | `rgb.rs` | `Rgb`, hex/name parsing, HSL conversion, luminance/contrast, `mix` (`t` is weight of `other`), `shift_lightness`, text helpers. |
-| `extract.rs` | Source bytes (file/GIF/video via ffmpeg), thumbnail sampling, `pick_source`, limits. |
+| `extract.rs` | Source bytes (file/GIF directly, video first frame via `ffmpeg` CLI for direct commands), thumbnail sampling, `pick_source`, limits. |
 | `scheme.rs` | `Mode`, `Scheme`, `ROLES`, `Base16`, `BASE16_SLOTS`, `Variant`, `best_text_on`, `build_schemes`, `build_base16`, `mean_luminance`. |
 | `palette.rs` | `Palette`, `Origin`, `Source`, `RequestedMode`, `GenerateRequest`, `generate`, JSON round-trip/export. |
 | `cache.rs` | Content-addressed `PaletteCache` (`CacheKey`, `Cached`, `ENGINE_VERSION = 4`). |

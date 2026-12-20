@@ -504,7 +504,9 @@ mod bench {
                         )
                         .unwrap();
                     tr_gpu.prepare().unwrap();
-                    tr_gpu.render(&mut gpu_check, 0.5).unwrap();
+                    tr_gpu
+                        .render(&mut gpu_check, old_gpu, new_gpu, 0.5)
+                        .unwrap();
                     let gpu_bytes = ctx.renderer.frame_bytes(&gpu_check).unwrap();
                     let diff = compare(&cpu_check, &gpu_bytes);
                     println!(
@@ -637,7 +639,8 @@ mod bench {
             let iter_start = Instant::now();
             for s in 1..=samples {
                 let f0 = Instant::now();
-                tr.render(&mut out, s as f64 / samples as f64).unwrap();
+                tr.render(&mut out, old, new, s as f64 / samples as f64)
+                    .unwrap();
                 let frame = f0.elapsed().as_secs_f64() * 1000.0;
                 if iteration >= config.warmup {
                     frames.push(frame);
@@ -834,8 +837,13 @@ mod bench {
                         .unwrap();
                     tr.prepare().unwrap();
                     for s in 1..=config.samples {
-                        tr.render(&mut out, s as f64 / config.samples as f64)
-                            .unwrap();
+                        tr.render(
+                            &mut out,
+                            &old_frame,
+                            &new_frame,
+                            s as f64 / config.samples as f64,
+                        )
+                        .unwrap();
                         // Presentation transfer: GPU copy into the exported buffer.
                         #[cfg(feature = "gpu")]
                         if let Frame::Gpu(target) = &out {
@@ -951,7 +959,8 @@ mod bench {
                         .unwrap();
                     tr.prepare().unwrap();
                     for s in 1..=frames {
-                        tr.render(&mut out, s as f64 / frames as f64).unwrap();
+                        tr.render(&mut out, &old_frame, &new_frame, s as f64 / frames as f64)
+                            .unwrap();
                         if let Frame::Gpu(target) = &out {
                             ctx.gpu.copy_into(target, dmabufs[idx].texture()).unwrap();
                         }
@@ -1119,7 +1128,8 @@ mod bench {
             let mut frame_times = Vec::with_capacity(frames);
             for i in 0..frames {
                 let f0 = Instant::now();
-                gtr.render(&mut gpu_out, i as f64 / frames as f64).unwrap();
+                gtr.render(&mut gpu_out, &old_f, &new_f, i as f64 / frames as f64)
+                    .unwrap();
                 frame_times.push(f0.elapsed().as_secs_f64() * 1000.0);
             }
             let elapsed = start.elapsed();
@@ -1181,7 +1191,7 @@ mod bench {
                     Easing::Linear,
                 )
                 .ok()?;
-            if tr.prepare().is_err() || tr.render(&mut target, 0.5).is_err() {
+            if tr.prepare().is_err() || tr.render(&mut target, &old, &new, 0.5).is_err() {
                 return None;
             }
             let first_use = warm_start.elapsed().as_secs_f64() * 1000.0;
@@ -1237,8 +1247,13 @@ mod bench {
         tr.prepare().unwrap();
         let mut present_times = Vec::new();
         for s in 0..config.samples {
-            tr.render(&mut out, (s + 1) as f64 / config.samples as f64)
-                .unwrap();
+            tr.render(
+                &mut out,
+                &old_f,
+                &new_f,
+                (s + 1) as f64 / config.samples as f64,
+            )
+            .unwrap();
             let start = Instant::now();
             let _ = runtime.backend.present_frame(monitor, &out, w, h);
             present_times.push(start.elapsed().as_secs_f64() * 1000.0);

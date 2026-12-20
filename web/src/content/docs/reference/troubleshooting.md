@@ -114,7 +114,7 @@ Read `graphics.fallback_reason` in `lugwall status --json`. Common values are:
 | `GPU unavailable: …` | No usable hardware Vulkan device (missing loader/driver, or a software rasterizer such as `llvmpipe`/`lavapipe`, which is rejected). Install a hardware Vulkan driver. |
 | `no common DMA-BUF format modifier between GPU and compositor` | The GPU and compositor share no usable DRM format/modifier. Use `auto`/`cpu`, or `gpu` for `wl_shm (gpu readback)` presentation. |
 | `DMA-BUF setup failed: …` | Attaching or negotiating the GPU DMABUF path failed; the engine fell back to CPU. |
-| `built without the gpu feature` / `built without the live feature` | The binary was built without that feature; use the packaged build or compile with `--features live`. |
+| `built without the gpu feature` / `built without the live feature` | The binary was built without that feature; use the packaged build or compile with `--features live` (CPU presentation) or `--features live,gpu`. |
 | `no compositor: …` | No live Wayland connection; the backend is headless. |
 
 **`graphics.backend = "gpu"` fails at startup**
@@ -138,17 +138,19 @@ Force CPU with `LUGWALL_GRAPHICS_BACKEND=cpu` or `graphics.backend = "cpu"`.
 
 **`ffmpeg is not installed (it is needed for a video's first frame)`**
 
-Video palettes sample the first frame through `ffmpeg` (with a 15 s timeout).
-Install `ffmpeg`, or use a still image or GIF; GIFs are decoded internally.
-Without `ffmpeg`, a video assignment fails its color stage while the wallpaper
-itself can still be played.
+Daemon palette chains sample the natively decoded poster, but direct
+`lugwall palette generate <video>` uses the `ffmpeg` executable (15 s timeout).
+Install `ffmpeg`, or use a still image, GIF or a daemon workspace switch.
 
-**`mpvpaper is not installed` / animated assignments fail**
+**`animated_supported` is false / native decoder errors**
 
-GIF and video wallpaper playback is delegated to `mpvpaper`, one instance per
-monitor. Install it, or use a still image. `lugwall status --json` reports
-`animated_supported` and the detected `player`. Without `mpvpaper`, still
-wallpapers and the color engine are unaffected.
+`lugwall status --json` reports `"player": "native"` and
+`runtime.outputs.<monitor>.playback_paths`,
+`playback_frames_decoded/presented/dropped` and `playback_errors`. Animated
+assignments require the FFmpeg shared libraries at runtime (`ffmpeg` package) and
+at build time (`pkg-config` plus FFmpeg development headers). A missing library
+causes validation/preparation to fail explicitly; a decoder error during playback
+keeps the last valid frame on screen. No `mpvpaper` process is involved.
 
 **Palette extraction errors**
 

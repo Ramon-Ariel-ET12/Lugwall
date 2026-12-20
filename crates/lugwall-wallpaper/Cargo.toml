@@ -31,4 +31,9 @@ wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"], optional = true }
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
 lugwall-core = { path = "../lugwall-core" }
+lugwall-cpu = { path = "../lugwall-cpu" }
 lugwall-gpu = { path = "../lugwall-gpu", optional = true }
+
+[build-dependencies]
+cc.workspace = true
+pkg-config.workspace = true

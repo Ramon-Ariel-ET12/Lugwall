@@ -95,7 +95,7 @@ lugwall events [--event palette.changed]
 
 Why a separate process at all: the wallpaper has to outlive the command that set
 it, animate its transitions, own one layer-shell surface per output on the thread
-that created them, and keep `mpvpaper` children. Everything else runs in your
+that created them, and keep native playback decoder threads. Everything else runs in your
 process. There is only one executable: the daemon is `lugwall` running in its
 hidden `__daemon` mode, so the process is still identifiable —
 `pgrep -af 'lugwall __daemon'`, `systemctl --user status lugwall`. That internal

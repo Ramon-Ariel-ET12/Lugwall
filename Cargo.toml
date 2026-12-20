@@ -4,6 +4,7 @@ members = [
   "crates/lugwall-core",
   "crates/lugwall-colors",
   "crates/lugwall-wallpaper",
+  "crates/lugwall-cpu",
   "crates/lugwall-gpu",
   "crates/lugwall",
 ]
@@ -31,13 +32,16 @@ serde_json = { version = "1" }
 toml = { version = "0.8", features = ["parse", "display"] }
 clap = { version = "4", features = ["derive"] }
 thiserror = { version = "1" }
-# `gif` is needed by the color engine (first frame of an animated image);
-# the wallpaper engine only decodes stills but shares the feature list.
+# Static-image decoding for the wallpaper still path and palette extraction;
+# animated GIF/video wallpapers are decoded by the native FFmpeg shim.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+# CPU software rendering backend; shared contract types live in lugwall-core.
 sha2 = { version = "0.10" }
 minijinja = { version = "2", features = ["json"] }
 signal-hook = { version = "0.3", features = ["iterator"] }
 libc = "0.2"
+cc = "1"
+pkg-config = "0.3"
 # Dynamic-loaded Vulkan bindings for the optional GPU backend (no build-time
 # system library; a missing libvulkan degrades to the CPU backend).
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }

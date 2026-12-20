@@ -113,12 +113,20 @@ impl Frame {
     }
 }
 
-/// Per-monitor transition job bound to one renderer.
-pub trait FrameTransition: Send {
+/// Per-output transition job bound to one renderer.
+pub trait FrameTransition: Send + Sync {
     /// Expensive one-time setup before the animation clock starts.
     fn prepare(&mut self) -> Result<(), RenderError>;
     /// Render one frame into `out` at normalized `progress` (0 = old, 1 = new).
-    fn render(&mut self, out: &mut Frame, progress: f64) -> Result<(), RenderError>;
+    /// The source and destination frames may change between calls when the
+    /// media is animated; implementations must consume the supplied frames.
+    fn render(
+        &mut self,
+        out: &mut Frame,
+        old: &Frame,
+        new: &Frame,
+        progress: f64,
+    ) -> Result<(), RenderError>;
 }
 
 /// Rendering operations shared by the CPU and GPU backends.
@@ -248,7 +256,24 @@ impl FrameTransition for CpuJob {
         Ok(())
     }
 
-    fn render(&mut self, out: &mut Frame, progress: f64) -> Result<(), RenderError> {
+    fn render(
+        &mut self,
+        out: &mut Frame,
+        old: &Frame,
+        new: &Frame,
+        progress: f64,
+    ) -> Result<(), RenderError> {
+        let (old_bytes, new_bytes) = cpu_pair(old, new)?;
+        if old_bytes.len() != self.pixels || new_bytes.len() != self.pixels {
+            return Err(RenderError::Size(format!(
+                "expected {} bytes, got {}/{}",
+                self.pixels,
+                old_bytes.len(),
+                new_bytes.len()
+            )));
+        }
+        self.transition
+            .update_shared(Arc::clone(old_bytes), Arc::clone(new_bytes));
         let bytes = cpu_target_mut(out)?;
         if bytes.len() != self.pixels {
             return Err(RenderError::Size(format!(

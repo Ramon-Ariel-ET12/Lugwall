@@ -13,8 +13,9 @@ producen los paquetes de Arch.
 Cargo.toml               manifiesto del workspace (rust-version = 1.88)
 Cargo.lock               lockfile versionado
 crates/
-  lugwall-core          configuración, rutas XDG, clasificación de medios
-  lugwall-wallpaper     asignaciones, decodificación, transiciones, reproductor, layer-shell
+  lugwall-core          configuración, rutas XDG, contrato de render, pistas de medios
+  lugwall-cpu           renderizador CPU: cover-fit, ejecución de píxeles de transición
+  lugwall-wallpaper     asignaciones, decodificación/reproducción nativa FFmpeg, transiciones, layer-shell
   lugwall-gpu           renderizador Vulkan opcional (ash, cargado dinámicamente)
   lugwall-colors        extracción, paletas, JSON, caché, plantillas + catálogo
   lugwall               capa de aplicación: flujo, demonio, IPC, CLI
@@ -30,8 +31,9 @@ CHANGELOG.md             fuente de verdad del registro de cambios
 ```
 
 La dirección de dependencias es en un solo sentido: los motores dependen de
-`lugwall-core`, la capa de aplicación enlaza ambos motores y solo
-`lugwall-wallpaper` usa el crate opcional `lugwall-gpu`. Consulta
+`lugwall-core`, la capa de aplicación enlaza ambos motores, `lugwall-wallpaper`
+usa `lugwall-cpu` y el crate opcional `lugwall-gpu`, y ambos backends comparten
+el contrato de render de `lugwall-core`. Consulta
 [Visión general del sistema](../overview/) y
 [Decisiones de diseño](../decisions/).
 
@@ -40,6 +42,10 @@ La dirección de dependencias es en un solo sentido: los motores dependen de
 Requisitos:
 
 - Rust **1.88+** (la MSRV se comprueba en la CI).
+- `pkg-config` y bibliotecas de desarrollo de FFmpeg (`libavformat`, `libavcodec`,
+  `libavutil`, `libswscale`); la decodificación nativa de GIF/vídeo las enlaza.
+  En Arch instala `ffmpeg`; en Debian/Ubuntu instala `libavformat-dev
+  libavcodec-dev libavutil-dev libswscale-dev`.
 - No se necesitan bibliotecas de desarrollo de Wayland ni Vulkan del sistema en
   tiempo de compilación: `wayland-client` es Rust puro y `ash` carga
   `libvulkan.so.1` en tiempo de ejecución.
@@ -48,14 +54,16 @@ Características del crate `lugwall`:
 
 | Característica | Compila | Uso |
 |---|---|---|
-| por defecto | un único ejecutable `lugwall` | asignaciones, paletas, plantillas; sin salida al compositor |
-| `live` | backend layer-shell y soporte GPU | compilaciones empaquetadas y uso Wayland en vivo |
+| por defecto | un único ejecutable `lugwall` | asignaciones, sondeo/póster nativos, paletas, plantillas; sin salida al compositor |
+| `live` | backend layer-shell con render CPU | Wayland en vivo sin Vulkan |
+| `live,gpu` | backend layer-shell y soporte GPU | compilaciones empaquetadas y Wayland con aceleración |
 | `gpu` | renderizado GPU y lectura de vuelta sin cabecera | compilaciones solo GPU y pruebas |
 
 ```bash
-cargo build --workspace                     # único ejecutable, modo degradado
-cargo build -p lugwall --features live     # + backends layer-shell y GPU en vivo
-cargo build -p lugwall --features gpu      # + renderizador GPU solo (sin cabecera)
+cargo build --workspace                        # único ejecutable, modo degradado
+cargo build -p lugwall --features live         # + layer-shell en vivo, presentación CPU
+cargo build -p lugwall --features live,gpu     # + renderizador GPU (compilación empaquetada)
+cargo build -p lugwall --features gpu          # + renderizador GPU solo (sin cabecera)
 ```
 
 Una compilación sin `live` sigue guardando asignaciones, generando paletas,
@@ -150,7 +158,7 @@ commit tienen el mismo código fuente fuera de `packaging/`.
 ### `lugwall-git`
 
 `packaging/aur/lugwall-git/PKGBUILD` compila `master` con
-`cargo build --release --locked -p lugwall --features live`, ejecuta las pruebas
+`cargo build --release --locked -p lugwall --features live,gpu`, ejecuta las pruebas
 del workspace e instala la misma estructura (binario, licencia, ejemplo de
 configuración, unidad, documentación y plantillas). Su `pkgver()` recurre a
 `r<count>.g<short-sha>` cuando no hay una etiqueta alcanzable.

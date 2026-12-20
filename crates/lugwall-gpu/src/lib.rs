@@ -37,56 +37,8 @@ mod error;
 mod vk;
 
 pub use error::GpuError;
+pub use lugwall_core::render::{Direction, Easing, Effect, TransitionSpec};
 pub use vk::{DmaBufTexture, Gpu, GpuInfo, Texture, Transition};
-
-/// Subset of the wallpaper transition effects understood by the GPU shaders.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Effect {
-    Slide,
-    Fade,
-    Cut,
-    Zoom,
-    Blur,
-    Wipe,
-    Circle,
-    Split,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Forward,
-    Backward,
-    Flat,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Easing {
-    Linear,
-    EaseIn,
-    EaseOut,
-    EaseInOut,
-}
-
-impl Easing {
-    pub fn apply(&self, t: f64) -> f64 {
-        let t = t.clamp(0.0, 1.0);
-        match self {
-            Self::Linear => t,
-            Self::EaseIn => t * t * t,
-            Self::EaseOut => 1.0 - (1.0 - t).powi(3),
-            Self::EaseInOut if t < 0.5 => 4.0 * t * t * t,
-            Self::EaseInOut => 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0,
-        }
-    }
-}
-
-/// Parameters shared by CPU and GPU transitions.
-#[derive(Debug, Clone, Copy)]
-pub struct TransitionSpec {
-    pub effect: Effect,
-    pub direction: Direction,
-    pub easing: Easing,
-}
 
 /// The DRM fourcc for `ARGB8888` (memory order B, G, R, A).
 pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;

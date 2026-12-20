@@ -13,7 +13,9 @@ so a template author knows what to expect. The same document is exported to
 The source color comes from the wallpaper (or from `--color`):
 
 1. The first frame is decoded (a still image, a GIF's first frame, or a video's
-   first frame via `ffmpeg`) and downscaled to fit inside 160×160 pixels.
+   first frame: daemon workspace switches sample the poster decoded natively by
+   `lugwall-wallpaper`, while direct `lugwall palette generate` video sampling
+   uses `ffmpeg`) and downscaled to fit inside 160×160 pixels.
 2. Pixels with alpha ≥ 128 are bucketed by 5-bit RGB.
 3. Each bucket is scored by `population × (0.25 + average saturation +
    mid-lightness bonus)`.

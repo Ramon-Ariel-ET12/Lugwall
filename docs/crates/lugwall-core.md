@@ -1,8 +1,8 @@
 # `lugwall-core`
 
-Shared foundation: configuration, XDG locations, media classification and the
-cooperative cancellation flag. It depends on no other workspace crate and has no
-engine, Wayland or template logic.
+Shared foundation: configuration, XDG locations, render contract types, media
+classification hints and the cooperative cancellation flag. It depends on no
+other workspace crate and has no engine, Wayland or template logic.
 
 ## Modules
 
@@ -10,8 +10,9 @@ engine, Wayland or template logic.
 |---|---|
 | `config.rs` | `Config` and section structs, enums, validation, environment overrides, `effective_view` for `config get`. |
 | `paths.rs` | XDG path helpers (`config_dir`, `config_path`, `cache_dir`, `palette_cache_dir`, `palette_json_path`, `state_path`, `wallpapers_dir`, `user_templates_dir`, `system_template_dirs`), `expand_home_path`, `resolve_path`. |
-| `media.rs` | `MediaKind::{Image, Gif, Video}`, `media_kind`, `is_animated_media`. |
-| `cancel.rs` | Process-wide stop flag (`request_stop`, `is_stopped`) polled by cooperative helpers such as hooks and ffmpeg. |
+| `render.rs` | Shared rendering contract: `Effect`, `Easing`, `Direction`, `TransitionSpec`, `direction_for`, `ease`, `MAX_FRAME_PIXELS`, `checked_frame_bytes`. Backends implement pixels; they never redefine these types. |
+| `media.rs` | Extension hints `MediaKind::{Image, Gif, Video}`, `media_kind`, `is_animated_media`; used when no native decoder probe is available and by the palette engine's direct video sampling. |
+| `cancel.rs` | Process-wide stop flag (`request_stop`, `is_stopped`) polled by cooperative helpers such as hooks and template processes. |
 
 ## Configuration
 
@@ -104,15 +105,17 @@ XDG environment variable is ignored and falls back to `$HOME/.config` etc. If
 
 ## Media classification
 
-Extensions are lowercase-compared:
+Extensions are lowercase-compared as a hint:
 
-- `gif` → `Gif` (animated playback via external player; first frame decoded
-  internally for palettes).
-- `mp4`, `webm`, `mkv`, `avi`, `mov`, `m4v` → `Video` (external player; first
-  frame via `ffmpeg` for palettes).
+- `gif` → `Gif` (animated when the native decoder yields a second frame).
+- `mp4`, `webm`, `mkv`, `avi`, `mov`, `m4v` → `Video` (native decode; the
+  wallpaper engine probes the real decoder for animated/length/frames).
 - Anything else, including missing extension → `Image`.
 
-`is_animated_media` is true for GIF and video; both engines share this table.
+The wallpaper engine treats `is_animated_media` only as a fallback when the
+file is missing or FFmpeg cannot open it; real files are classified by decoding
+frames through `lugwall-wallpaper::media`. Direct `lugwall palette generate`
+video sampling remains in `lugwall-colors`.
 
 ## Cancellation
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::player::NullPlayer;
+use crate::player::{NativePlayer, NullPlayer, PlaybackEvent, PlaybackFrame};
 use crate::prep::{PreparedMedia, Preparer};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -644,6 +644,21 @@ fn test_d_reverse_preparation_completion_preserves_activation_order() {
     assert_eq!(by_seq[&3].destination_workspace.as_deref(), Some("4"));
     assert_eq!(by_seq[&2].source_workspace.as_deref(), Some("2"));
     assert_eq!(by_seq[&3].source_workspace.as_deref(), Some("3"));
+    assert_eq!(
+        by_seq[&1].source_wallpaper,
+        files[0].to_string_lossy(),
+        "first transition must start from the seeded workspace 1 image"
+    );
+    assert_eq!(
+        by_seq[&2].source_wallpaper,
+        files[1].to_string_lossy(),
+        "seq 2 must own workspace 2 as its source, not a delayed query"
+    );
+    assert_eq!(
+        by_seq[&3].source_wallpaper,
+        files[2].to_string_lossy(),
+        "seq 3 must own workspace 3 as its source"
+    );
 
     advance(&eng, t0, 10, 400, 10, &mut events);
     assert!(eng.active_transitions("DP-1").is_empty());
@@ -708,6 +723,236 @@ fn test_e_repeated_alternation_never_lets_old_destination_win() {
 }
 
 #[test]
+fn test_f_occluded_transition_renders_its_own_animation_and_reports_frames() {
+    let dir = temp_dir("f-occluded");
+    let backend = Arc::new(RecordingBackend::default());
+    let mut entries = Vec::new();
+    let mut images = Vec::new();
+    let mut files = Vec::new();
+    for (ws, rgb) in [(1, [200u8, 30, 30]), (2, [30, 200, 30]), (3, [30, 30, 200])] {
+        let p = dir.join(format!("ws{ws}.png"));
+        png(&p, 32, 24, rgb);
+        images.push((p.to_string_lossy().into_owned(), decoded(32, 24, rgb)));
+        entries.push((ws, p.clone()));
+        files.push(p);
+    }
+    let preparer = PrefilledPreparer::with(images);
+    let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &entries);
+    eng.seed_shown("DP-1", 1, &files[0].to_string_lossy());
+
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Circle, 200, Easing::Linear);
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Circle, 200, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    assert_eq!(eng.active_transitions("DP-1").len(), 2);
+
+    advance(&eng, t0, 20, 100, 10, &mut events);
+    let mid = eng.active_transitions("DP-1");
+    let first = mid.iter().find(|t| t.sequence_id == 1).unwrap();
+    let second = mid.iter().find(|t| t.sequence_id == 2).unwrap();
+    assert!((first.current_progress - 0.5).abs() < 0.03);
+    assert!((second.current_progress - 0.5).abs() < 0.03);
+    assert!(
+        first.rendered_frames > 0,
+        "occluded transition must render its own animation frames"
+    );
+    assert_eq!(first.rendered_frames, first.occluded_frames);
+    assert_eq!(first.composited_frames, 0);
+    assert_eq!(first.presented_frames, 0);
+    assert!(second.rendered_frames > 0);
+    assert_eq!(second.occluded_frames, 0);
+    assert!(second.composited_frames > 0);
+    assert!(second.presented_frames > 0);
+    assert_eq!(first.destination_workspace.as_deref(), Some("2"));
+    assert_eq!(second.destination_workspace.as_deref(), Some("3"));
+
+    advance(&eng, t0, 110, 450, 10, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    let completed: HashMap<u64, _> = events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::TransitionCompleted {
+                sequence_id,
+                rendered_frames,
+                composited_frames,
+                occluded_frames,
+                presented_frames,
+                terminal_frame_rendered,
+                progress,
+                ..
+            } => Some((
+                *sequence_id,
+                (
+                    *rendered_frames,
+                    *composited_frames,
+                    *occluded_frames,
+                    *presented_frames,
+                    *terminal_frame_rendered,
+                    *progress,
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
+    let old = completed[&1];
+    assert!(
+        old.0 >= 5,
+        "older transition rendered too few frames: {old:?}"
+    );
+    assert_eq!(old.1, 0, "occluded frames are not composited: {old:?}");
+    assert_eq!(old.2, old.0, "every older frame was occluded: {old:?}");
+    assert_eq!(
+        old.3, 0,
+        "older frames must not present over newer: {old:?}"
+    );
+    assert!(old.4, "older terminal frame must be rendered");
+    assert_eq!(old.5, 1.0);
+    let new = completed[&2];
+    assert!(
+        new.0 >= 5,
+        "newer transition rendered too few frames: {new:?}"
+    );
+    assert_eq!(new.2, 0);
+    assert!(new.3 > 0);
+    assert!(new.4);
+    assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 200]);
+    let counters = eng.diagnostics().counters;
+    assert_eq!(counters.failed_transitions, 0);
+    assert_eq!(counters.completed_transitions, 2);
+    assert!(counters.occluded_frames > 0);
+    assert!(counters.composited_frames > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_f_exposed_transition_keeps_rendering_after_a_newer_event() {
+    let dir = temp_dir("f-exposed");
+    let backend = Arc::new(RecordingBackend::default());
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let c = dir.join("c.png");
+    png(&a, 32, 24, [200, 30, 30]);
+    png(&b, 32, 24, [30, 200, 30]);
+    png(&c, 32, 24, [30, 30, 200]);
+    let preparer = PrefilledPreparer::with([
+        (
+            a.to_string_lossy().into_owned(),
+            decoded(32, 24, [200, 30, 30]),
+        ),
+        (
+            b.to_string_lossy().into_owned(),
+            decoded(32, 24, [30, 200, 30]),
+        ),
+        (
+            c.to_string_lossy().into_owned(),
+            decoded(32, 24, [30, 30, 200]),
+        ),
+    ]);
+    let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &a), (2, &b), (3, &c)]);
+    eng.seed_shown("DP-1", 1, &a.to_string_lossy());
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 300, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    advance(&eng, t0, 20, 60, 10, &mut events);
+    let before = eng.active_transitions("DP-1");
+    assert_eq!(before.len(), 1);
+    let rendered_before = before[0].rendered_frames;
+    let presented_before = before[0].presented_frames;
+    assert!(rendered_before > 0);
+    assert!(presented_before > 0);
+
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 300, Easing::Linear);
+    step_at(&eng, t0, 70, &mut events);
+    advance(&eng, t0, 80, 140, 10, &mut events);
+    let during = eng.active_transitions("DP-1");
+    let first = during.iter().find(|t| t.sequence_id == 1).unwrap();
+    assert!(
+        first.rendered_frames > rendered_before,
+        "older transition must keep generating frames after a newer event"
+    );
+    assert!(first.occluded_frames > 0);
+    assert_eq!(
+        first.presented_frames, presented_before,
+        "an occluded older transition must not present over the newer layer"
+    );
+    assert!(first.current_progress > 0.3);
+    advance(&eng, t0, 150, 700, 10, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    assert_eq!(eng.diagnostics().counters.failed_transitions, 0);
+    assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 200]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_g_presentation_backpressure_does_not_stop_animation_clocks() {
+    let dir = temp_dir("g-backpressure");
+    let backend = Arc::new(RecordingBackend::default());
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let c = dir.join("c.png");
+    png(&a, 32, 24, [210, 30, 30]);
+    png(&b, 32, 24, [30, 210, 30]);
+    png(&c, 32, 24, [30, 30, 210]);
+    let preparer = PrefilledPreparer::with([
+        (
+            a.to_string_lossy().into_owned(),
+            decoded(32, 24, [210, 30, 30]),
+        ),
+        (
+            b.to_string_lossy().into_owned(),
+            decoded(32, 24, [30, 210, 30]),
+        ),
+        (
+            c.to_string_lossy().into_owned(),
+            decoded(32, 24, [30, 30, 210]),
+        ),
+    ]);
+    let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &a), (2, &b), (3, &c)]);
+    eng.seed_shown("DP-1", 1, &a.to_string_lossy());
+    backend.set_backpressure_every(1);
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 200, Easing::Linear);
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 200, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    advance(&eng, t0, 20, 220, 10, &mut events);
+    let active = eng.active_transitions("DP-1");
+    let second = active
+        .iter()
+        .find(|t| t.sequence_id == 2)
+        .expect("backpressured final stays pending");
+    assert_eq!(second.current_progress, 1.0);
+    assert!(second.terminal_frame_rendered);
+    assert!(second.rendered_frames > 0);
+    assert_eq!(second.presented_frames, 0);
+    assert!(
+        second.rendered_frames >= 5,
+        "animation frames must still be generated under backpressure: {}",
+        second.rendered_frames
+    );
+    assert!(eng.diagnostics().counters.backpressure_retries > 0);
+    assert!(
+        eng.diagnostics().counters.completed_transitions >= 1,
+        "occluded older transition must not be blocked by the newer presentation"
+    );
+
+    backend.set_backpressure_every(0);
+    advance(&eng, t0, 240, 320, 20, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    assert_eq!(eng.diagnostics().counters.failed_transitions, 0);
+    assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 210]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_f_mixed_media_retains_resources_and_defers_player_changes() {
     let dir = temp_dir("f-media");
     let backend = Arc::new(RecordingBackend::default());
@@ -760,9 +1005,10 @@ fn test_f_mixed_media_retains_resources_and_defers_player_changes() {
         1,
         "final video must start exactly one player: {calls:?}"
     );
-    assert!(
-        calls.iter().all(|(_, p)| !p.ends_with("two.gif")),
-        "superseded GIF must not start a player: {calls:?}"
+    assert_eq!(
+        calls.iter().filter(|(_, p)| p.ends_with("two.gif")).count(),
+        1,
+        "the admitted GIF transition owns one native decoder: {calls:?}"
     );
     assert_eq!(
         eng.diagnostics().outputs["DP-1"].playing_path.as_deref(),
@@ -794,7 +1040,8 @@ fn test_f_mixed_media_retains_resources_and_defers_player_changes() {
     let calls = player.calls.lock().unwrap().clone();
     assert_eq!(
         calls.iter().filter(|(_, p)| p.ends_with("two.gif")).count(),
-        1
+        2,
+        "a later GIF assignment restarts its decoder after release: {calls:?}"
     );
     assert_eq!(final_rgb(&backend, "DP-1"), [40, 180, 40]);
 
@@ -1503,5 +1750,346 @@ fn seed_shown_records_frame_and_batch_failure_restores_previous_map() {
         Some(b.to_string_lossy().as_ref())
     );
     assert_eq!(final_rgb(&backend, "DP-1"), [30, 180, 30]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn drive_real(eng: &Engine, duration: Duration, events: &mut Vec<EngineEvent>) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        let report = eng.step_presentations(Instant::now());
+        events.extend(report.events);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+fn native_gif_and_video_play_and_transition_through_common_pipeline() {
+    let dir = temp_dir("native-media");
+    let backend = Arc::new(RecordingBackend::default());
+    let still = dir.join("one.png");
+    let final_still = dir.join("four.png");
+    png(&still, 32, 24, [180, 40, 40]);
+    png(&final_still, 32, 24, [40, 180, 40]);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let gif = fixtures.join("two_frame.gif");
+    let video = fixtures.join("tiny.mp4");
+
+    let player = Arc::new(NativePlayer::new());
+    let eng = engine_with(
+        &dir,
+        backend.clone(),
+        player.clone(),
+        Arc::new(NativePreparer),
+    );
+    eng.set_output_size("DP-1", 32, 24);
+    eng.set_effect(Effect::Fade);
+    eng.set_transition_ms(120);
+    let entries = vec![
+        ("1".to_string(), still.to_string_lossy().into_owned()),
+        ("2".to_string(), gif.to_string_lossy().into_owned()),
+        ("3".to_string(), video.to_string_lossy().into_owned()),
+        ("4".to_string(), final_still.to_string_lossy().into_owned()),
+    ];
+    eng.set_wallpapers_batch("DP-1", &entries, None).unwrap();
+    eng.seed_shown("DP-1", 1, &still.to_string_lossy());
+    let mut events = Vec::new();
+
+    // Image -> GIF: native decoder starts at admission, frames enter the
+    // transition and continue after completion.
+    let seq = eng
+        .submit_set(
+            "DP-1",
+            Some("2"),
+            &gif.to_string_lossy(),
+            Effect::Fade,
+            120,
+            Easing::Linear,
+            RequestKind::Workspace,
+            false,
+        )
+        .unwrap();
+    assert!(seq > 0);
+    drive_real(&eng, Duration::from_millis(450), &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert!(diag.counters.completed_transitions >= 1);
+    assert!(
+        diag.outputs["DP-1"].playback_frames_decoded >= 2,
+        "GIF decoder must produce multiple frames: {:?}",
+        diag.outputs["DP-1"]
+    );
+    assert!(
+        diag.outputs["DP-1"].playback_frames_presented > 0,
+        "live GIF frames must be presented: {:?}",
+        diag.outputs["DP-1"]
+    );
+    let frames_before = diag.outputs["DP-1"].playback_frames_presented;
+    assert_eq!(
+        diag.outputs["DP-1"].presented_wallpaper.as_deref(),
+        Some(gif.to_string_lossy().as_ref())
+    );
+
+    // GIF -> Video: both decoders remain alive while the transition runs.
+    let _ = eng
+        .submit_set(
+            "DP-1",
+            Some("3"),
+            &video.to_string_lossy(),
+            Effect::Slide,
+            160,
+            Easing::EaseOut,
+            RequestKind::Workspace,
+            false,
+        )
+        .unwrap();
+    drive_real(&eng, Duration::from_millis(120), &mut events);
+    let mid = eng.diagnostics();
+    assert!(!mid.outputs["DP-1"].playback_paths.is_empty());
+    drive_real(&eng, Duration::from_millis(500), &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert_eq!(
+        diag.outputs["DP-1"].presented_wallpaper.as_deref(),
+        Some(video.to_string_lossy().as_ref())
+    );
+    assert!(
+        diag.outputs["DP-1"].playback_frames_decoded >= 3,
+        "video frames must keep decoding after transition: {:?}",
+        diag.outputs["DP-1"]
+    );
+    assert!(
+        diag.outputs["DP-1"].playback_frames_presented > frames_before,
+        "live video frames must be presented"
+    );
+    assert!(
+        !diag.outputs["DP-1"]
+            .playback_paths
+            .iter()
+            .any(|p| p.ends_with("two_frame.gif")),
+        "released GIF decoder must be stopped: {:?}",
+        diag.outputs["DP-1"].playback_paths
+    );
+
+    // Video -> Image while the video source is still decoding: the decoder
+    // stays alive through the transition, then stops.
+    let _ = eng
+        .submit_set(
+            "DP-1",
+            Some("4"),
+            &final_still.to_string_lossy(),
+            Effect::Fade,
+            160,
+            Easing::Linear,
+            RequestKind::Workspace,
+            false,
+        )
+        .unwrap();
+    drive_real(&eng, Duration::from_millis(80), &mut events);
+    let during = eng.diagnostics();
+    assert!(
+        during.outputs["DP-1"]
+            .playback_paths
+            .iter()
+            .any(|p| p.ends_with("tiny.mp4")),
+        "outgoing video decoder stopped while transition active: {:?}",
+        during.outputs["DP-1"].playback_paths
+    );
+    drive_real(&eng, Duration::from_millis(500), &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert_eq!(final_rgb(&backend, "DP-1"), [40, 180, 40]);
+    assert!(diag.outputs["DP-1"].playback_paths.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_media_rapid_switches_keep_every_transition_and_final_media() {
+    let dir = temp_dir("native-rapid");
+    let backend = Arc::new(RecordingBackend::default());
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let gif = fixtures.join("two_frame.gif");
+    let video = fixtures.join("tiny.mp4");
+    let still = dir.join("still.png");
+    let still2 = dir.join("still2.png");
+    png(&still, 32, 24, [170, 20, 20]);
+    png(&still2, 32, 24, [20, 170, 20]);
+    let eng = engine_with(
+        &dir,
+        backend.clone(),
+        Arc::new(NativePlayer::new()),
+        Arc::new(NativePreparer),
+    );
+    eng.set_output_size("DP-1", 32, 24);
+    eng.set_output_size("DP-2", 32, 24);
+    let entries = vec![
+        ("1".to_string(), still.to_string_lossy().into_owned()),
+        ("2".to_string(), gif.to_string_lossy().into_owned()),
+        ("3".to_string(), video.to_string_lossy().into_owned()),
+        ("4".to_string(), still2.to_string_lossy().into_owned()),
+    ];
+    eng.set_wallpapers_batch("DP-1", &entries, None).unwrap();
+    eng.set_wallpapers_batch("DP-2", &entries, None).unwrap();
+    eng.seed_shown("DP-1", 1, &still.to_string_lossy());
+    eng.seed_shown("DP-2", 1, &still.to_string_lossy());
+    // Two monitors play different media concurrently.
+    let mut events = Vec::new();
+    let event = WorkspaceEvent {
+        sequence_id: 1,
+        output_id: "DP-1".into(),
+        workspace_id: 3,
+        workspace: "3".into(),
+        received_at: Instant::now(),
+    };
+    let _ = eng
+        .submit_workspace_event(event, Effect::Fade, 120, Easing::Linear)
+        .unwrap();
+    drive_real(&eng, Duration::from_millis(150), &mut events);
+    let event = WorkspaceEvent {
+        sequence_id: 2,
+        output_id: "DP-2".into(),
+        workspace_id: 2,
+        workspace: "2".into(),
+        received_at: Instant::now(),
+    };
+    let _ = eng
+        .submit_workspace_event(event, Effect::Fade, 120, Easing::Linear)
+        .unwrap();
+    drive_real(&eng, Duration::from_millis(250), &mut events);
+    let both = eng.diagnostics();
+    assert_eq!(both.counters.failed_transitions, 0);
+    assert!(both.outputs["DP-1"].playback_frames_decoded >= 2);
+    assert!(both.outputs["DP-2"].playback_frames_decoded >= 2);
+
+    // Rapid 4 -> 3 -> 4 -> 3 -> 4 burst while both media are decoding.
+    for (index, ws) in [4, 3, 4, 3, 4].iter().enumerate() {
+        let event = WorkspaceEvent {
+            sequence_id: index as u64 + 10,
+            output_id: "DP-1".into(),
+            workspace_id: *ws,
+            workspace: ws.to_string(),
+            received_at: Instant::now(),
+        };
+        let _ = eng
+            .submit_workspace_event(event, Effect::Slide, 120, Easing::Linear)
+            .unwrap();
+        drive_real(&eng, Duration::from_millis(15), &mut events);
+    }
+    drive_real(&eng, Duration::from_millis(600), &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert!(
+        diag.counters.started_transitions
+            == diag.counters.completed_transitions + diag.counters.failed_transitions,
+        "every admitted transition must reach a terminal state: {:?}",
+        diag.counters
+    );
+    assert!(diag.outputs["DP-1"].active_transitions.is_empty());
+    assert!(eng.shows("DP-1", 4));
+    assert_eq!(final_rgb(&backend, "DP-1"), [20, 170, 20]);
+    assert!(diag.outputs["DP-2"].active_transitions.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_i_live_media_frames_update_transitions_and_release_decoders() {
+    let dir = temp_dir("i-live-media");
+    let backend = Arc::new(RecordingBackend::default());
+    let still = dir.join("one.png");
+    let clip = dir.join("two.mp4");
+    png(&still, 32, 24, [140, 20, 20]);
+    std::fs::write(&clip, b"mp4").unwrap();
+    let preparer = PrefilledPreparer::with([
+        (
+            still.to_string_lossy().into_owned(),
+            decoded(32, 24, [140, 20, 20]),
+        ),
+        (
+            clip.to_string_lossy().into_owned(),
+            decoded(32, 24, [10, 20, 200]),
+        ),
+    ]);
+    let player = Arc::new(NullPlayer {
+        present: true,
+        ..Default::default()
+    });
+    let eng = engine_with(&dir, backend.clone(), player.clone(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &still), (2, &clip)]);
+    eng.seed_shown("DP-1", 1, &still.to_string_lossy());
+    let key = ("DP-1".to_string(), clip.to_string_lossy().into_owned());
+    let inject = |pts_us: i64, rgb: [u8; 3]| {
+        player
+            .events
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .push(PlaybackEvent::Frame(PlaybackFrame {
+                image: decoded(32, 24, rgb),
+                pts_us,
+                duration_us: 80_000,
+            }));
+    };
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    inject(0, [10, 20, 200]);
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 200, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    let active = eng.active_transitions("DP-1");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].lifecycle_state, TransitionState::Running);
+    assert!(eng.diagnostics().outputs["DP-1"]
+        .playback_paths
+        .contains(&clip.to_string_lossy().into_owned()));
+
+    inject(80_000, [20, 200, 20]);
+    step_at(&eng, t0, 80, &mut events);
+    let active = eng.active_transitions("DP-1");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].lifecycle_state, TransitionState::Running);
+    assert!(active[0].rendered_frames >= 1);
+
+    inject(160_000, [200, 160, 20]);
+    step_at(&eng, t0, 160, &mut events);
+    inject(260_000, [40, 220, 220]);
+    step_at(&eng, t0, 200, &mut events);
+    step_at(&eng, t0, 260, &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.started_transitions, 1);
+    assert_eq!(diag.counters.completed_transitions, 1);
+    assert_eq!(diag.counters.released_transitions, 1);
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert_eq!(diag.counters.playback_frames_decoded, 4);
+    assert_eq!(diag.counters.playback_frames_dropped, 0);
+    assert_eq!(diag.counters.playback_errors, 0);
+    assert!(diag.counters.playback_frames_presented >= 1);
+    assert!(diag.outputs["DP-1"].active_transitions.is_empty());
+    assert_eq!(final_rgb(&backend, "DP-1"), [40, 220, 220]);
+
+    // Switching to a still must keep the outgoing video decoder alive while
+    // the transition references it, then stop it after release.
+    submit_ws(&eng, 2, "DP-1", 1, Effect::Slide, 100, Easing::Linear);
+    step_at(&eng, t0, 300, &mut events);
+    step_at(&eng, t0, 350, &mut events);
+    assert!(eng.diagnostics().outputs["DP-1"]
+        .playback_paths
+        .contains(&clip.to_string_lossy().into_owned()));
+    assert!(!player
+        .stops
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("two.mp4")));
+    step_at(&eng, t0, 450, &mut events);
+    let diag = eng.diagnostics();
+    assert!(diag.outputs["DP-1"].playback_paths.is_empty());
+    assert!(player
+        .stops
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("two.mp4")));
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert_eq!(final_rgb(&backend, "DP-1"), [140, 20, 20]);
     let _ = std::fs::remove_dir_all(&dir);
 }

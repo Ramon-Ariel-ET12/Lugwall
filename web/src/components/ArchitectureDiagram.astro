@@ -3,18 +3,18 @@ const es = Astro.currentLocale === 'es';
 
 const labels = es
   ? {
-      aria: 'lugwall-core es compartido por los motores de fondos y de color; lugwall-gpu es opcional para lugwall-wallpaper; la capa de aplicación lugwall enlaza ambos motores',
-      core: 'configuración · rutas XDG · tipo de medio',
-      wallpaper: 'asignaciones · transiciones · superficies',
+      aria: 'lugwall-core es compartido por los motores de fondos y de color; lugwall-wallpaper usa lugwall-cpu y, opcionalmente, lugwall-gpu; la capa de aplicación lugwall enlaza ambos motores',
+      core: 'configuración · rutas XDG · contrato de render',
+      wallpaper: 'asignaciones · multimedia nativa · transiciones · superficies',
       gpu: 'lugwall-gpu (opcional)',
       gpuSub: 'Vulkan · DMA-BUF',
       colors: 'extracción · paletas · plantillas',
       app: 'CLI · flujo de trabajo · demonio · estado',
     }
   : {
-      aria: 'lugwall-core is shared by the wallpaper and colors engines; lugwall-gpu is an optional helper for lugwall-wallpaper; the lugwall application layer links both engines',
-      core: 'config · XDG paths · media kind',
-      wallpaper: 'assignments · transitions · surfaces',
+      aria: 'lugwall-core is shared by the wallpaper and colors engines; lugwall-wallpaper uses lugwall-cpu and optionally lugwall-gpu; the lugwall application layer links both engines',
+      core: 'config · XDG paths · render contract',
+      wallpaper: 'assignments · native media · transitions · surfaces',
       gpu: 'lugwall-gpu (optional)',
       gpuSub: 'Vulkan · DMA-BUF',
       colors: 'extraction · palettes · templates',

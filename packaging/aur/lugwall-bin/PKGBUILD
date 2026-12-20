@@ -25,10 +25,10 @@ depends=(
   'glibc'
   # Rust binaries link libgcc_s (panic=unwind).
   'libgcc'
+  # Native FFmpeg media decoding is linked into the wallpaper engine.
+  'ffmpeg'
 )
 optdepends=(
-  'mpvpaper: animated (GIF/video) wallpapers'
-  'ffmpeg: first frame of a video wallpaper, for the palette'
   'hyprland: workspace-aware repaints'
   'vulkan-icd-loader: Vulkan loader (optional; CPU fallback works without it)'
   'vulkan-radeon: hardware-accelerated rendering on AMD GPUs'

@@ -41,7 +41,7 @@ Latest changes across releases and the unreleased tree, newest first.
         { label: 'Fixed', tone: 'fixed' },
       ],
       summary:
-        'GPU acceleration with Vulkan shaders and DMA-BUF presentation, new transitions and easing, a graphics backend setting and status diagnostics, per-monitor paint cancellation and one paint per workspace switch.',
+        'Native FFmpeg media playback with concurrent ordered transitions, GPU acceleration with Vulkan shaders and DMA-BUF presentation, a new lugwall-cpu crate and shared render contract, per-output diagnostics and a graphics backend setting.',
       href: 'changelog/',
     },
     {
@@ -140,9 +140,9 @@ lugwall status
 ```
 
 Live pixels need Hyprland (or another wlroots compositor with layer-shell).
-Animated wallpapers need `mpvpaper`; a video's first frame needs `ffmpeg`; GPU
-acceleration needs a Vulkan loader and a hardware driver. Everything else works
-without them. Known boundaries are listed in [Limitations](./reference/limitations/).
+Animated GIF/video wallpapers are decoded natively through the FFmpeg libraries
+(no `mpvpaper` process); GPU acceleration needs a Vulkan loader and a hardware
+driver. Everything else works without them. Known boundaries are listed in [Limitations](./reference/limitations/).
 
 Next: [install Lugwall](./getting-started/installation/), then follow the
 [quick start](./getting-started/quick-start/).

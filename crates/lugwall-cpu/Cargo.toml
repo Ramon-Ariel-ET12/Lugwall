@@ -1,0 +1,10 @@
+[package]
+name = "lugwall-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lugwall-core = { path = "../lugwall-core" }
+image = { workspace = true }
+libc = { workspace = true }

@@ -27,14 +27,14 @@ Ambos proporcionan y entran en conflicto con `lugwall`. Cualquiera de los dos in
 | `/usr/share/doc/lugwall/`, `/usr/share/licenses/lugwall/` | documentación y licencia MIT |
 
 :::note
-Dependencias opcionales: `mpvpaper` (fondos animados), `ffmpeg` (primer fotograma
-de un vídeo para la paleta), `hyprland` (repintados al cambiar de espacio de
-trabajo) y el cargador Vulkan más un controlador como `vulkan-radeon`,
-`vulkan-intel` o `vulkan-nouveau` (aceleración por hardware, en `optdepends`).
-Si falta una herramienta solo se desactiva ese paso o se vuelve a CPU y se
-informa; las excepciones son una selección explícita
-`graphics.backend = "gpu"`, que falla al arrancar si Vulkan no está disponible, y
-una asignación animada, que requiere `mpvpaper`.
+`ffmpeg` es una dependencia de ejecución: los fondos GIF y de vídeo se decodifican
+nativamente con las bibliotecas de FFmpeg dentro del demonio; no se usa
+`mpvpaper` ni ningún proceso reproductor externo. Dependencias opcionales:
+`hyprland` (repintados al cambiar de espacio de trabajo) y el cargador Vulkan
+más un controlador como `vulkan-radeon`, `vulkan-intel` o `vulkan-nouveau`
+(aceleración por hardware, en `optdepends`). Si falta un controlador Vulkan se
+vuelve a CPU y se informa; una selección explícita `graphics.backend = "gpu"`
+falla al arrancar si Vulkan no está disponible.
 :::
 
 :::caution
@@ -58,18 +58,23 @@ ejecuta `makepkg` para ambos paquetes en cada push.
 
 ## Desde el código fuente
 
-Requisitos: Rust **1.88+**. No se enlaza ninguna biblioteca de Wayland ni Vulkan del
-sistema en tiempo de compilación: `wayland-client` usa su backend puro en Rust y
-el backend GPU (`ash`) carga `libvulkan.so.1` dinámicamente en tiempo de
-ejecución, así que la característica `live` solo necesita libc/libgcc en tiempo de
-ejecución (más un cargador y controlador Vulkan para la aceleración GPU; sin
-Vulkan, `auto` vuelve a CPU).
+Requisitos: Rust **1.88+**, `pkg-config` y las bibliotecas de desarrollo de
+FFmpeg (`libavformat`, `libavcodec`, `libavutil`, `libswscale`); la decodificación
+nativa de GIF/vídeo las enlaza. En Arch instala `ffmpeg`; en Debian/Ubuntu
+instala `libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`. No se
+enlaza ninguna biblioteca de Wayland ni Vulkan del sistema en tiempo de
+compilación: `wayland-client` usa su backend puro en Rust y el backend GPU (`ash`)
+carga `libvulkan.so.1` dinámicamente en tiempo de ejecución, así que en ejecución
+se necesita libc/libgcc más `ffmpeg` (bibliotecas compartidas de FFmpeg) y,
+opcionalmente, un cargador y controlador Vulkan para aceleración GPU; sin Vulkan,
+`auto` vuelve a CPU.
 
 ```bash
-cargo build --workspace                     # único ejecutable, modo degradado
-cargo build -p lugwall --features live     # + backends layer-shell y GPU en vivo
-cargo build -p lugwall --features gpu      # + renderizador GPU solo (sin cabecera)
-cargo test --workspace --all-features       # también compila los backends live/GPU
+cargo build --workspace                        # único ejecutable, modo degradado
+cargo build -p lugwall --features live         # + layer-shell en vivo, presentación CPU
+cargo build -p lugwall --features live,gpu     # + renderizador GPU (compilación empaquetada)
+cargo build -p lugwall --features gpu          # + renderizador GPU solo (sin cabecera)
+cargo test --workspace --all-features          # también compila los backends live/GPU
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```

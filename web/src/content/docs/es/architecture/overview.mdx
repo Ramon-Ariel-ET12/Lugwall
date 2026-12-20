@@ -1,21 +1,23 @@
 ---
 title: Visión general del sistema
-description: Los cinco crates de Lugwall, los dos motores, el backend gráfico y el ciclo de vida del demonio.
+description: Los seis crates de Lugwall, los dos motores, los backends gráficos y el ciclo de vida del demonio.
 ---
 
 import ArchitectureDiagram from '../../../../components/ArchitectureDiagram.astro';
 
-Lugwall son cinco crates: una pequeña base compartida, dos motores de dominio,
-un crate de backend gráfico usado por el motor de fondos y una capa de aplicación
-fina. Los motores no dependen entre sí.
+Lugwall son seis crates: una pequeña base compartida, un backend de render CPU,
+un backend GPU opcional, dos motores de dominio y una capa de aplicación fina.
+Los motores no dependen entre sí; ambos renderizadores implementan el contrato
+compartido de `lugwall-core`.
 
 <ArchitectureDiagram />
 
 | Crate | Responsabilidad |
 |---|---|
-| `lugwall-core` | Las estructuras de `config.toml`, las ubicaciones XDG (configuración, caché, el directorio de plantillas del usuario, los directorios de plantillas del sistema, el JSON de paleta), las rutas de la caché/estado de paleta y `MediaKind` (imagen / GIF / vídeo). Sin lógica de motores. |
-| `lugwall-wallpaper` | Asignaciones por monitor y por espacio de trabajo, decodificación y ajuste de imágenes estáticas, mezcla de transiciones, renderizado de fotogramas neutral respecto al backend (`render::FrameRenderer`: referencia CPU y adaptador GPU opcional), reproducción animada mediante un reproductor externo, el observador de espacios de trabajo de Hyprland y la presentación detrás de `SurfaceBackend` (layer-shell en vivo con rutas `wl_shm` y DMA-BUF, o `NullBackend` cuando no hay compositor). |
-| `lugwall-gpu` | Backend Vulkan opcional (`ash`, cargado dinámicamente) usado cuando la característica `gpu` está activada: sondeo de dispositivo/formatos, texturas GPU, shaders de ajuste cover-fit, shaders de transición y desenfoque, lectura de vuelta de texturas y exportación DMA-BUF con modificadores de formato DRM. Todo el `unsafe` de Vulkan está aislado aquí detrás de tipos RAII; no depende de Wayland. |
+| `lugwall-core` | Las estructuras de `config.toml`, las ubicaciones XDG, el contrato de render compartido (`Effect`, `Easing`, `Direction`, `TransitionSpec`, límites de fotograma), pistas de medios y `MediaKind`. Sin lógica de motores. |
+| `lugwall-cpu` | Backend de píxeles CPU: ajuste cover-fit y renderizado de transiciones por efecto (`Transition`). `lugwall-wallpaper` lo adapta como `FrameRenderer::Cpu`. |
+| `lugwall-wallpaper` | Asignaciones por monitor y espacio, sondeo/primer fotograma/póster nativos con FFmpeg, sesiones decodificadoras acotadas (bucles GIF/vídeo, fotogramas inmutables con marca de tiempo), preparación asíncrona, composición concurrente de transiciones, observador de Hyprland y presentación tras `SurfaceBackend` (layer-shell con `wl_shm`/DMA-BUF o `NullBackend` sin compositor). |
+| `lugwall-gpu` | Backend Vulkan opcional (`ash`, cargado dinámicamente) con la característica `gpu`: sondeo de dispositivo/formatos, texturas GPU, shaders de cover-fit, transición y desenfoque usando el contrato compartido, lectura de vuelta y exportación DMA-BUF con modificadores DRM. Todo el `unsafe` de Vulkan está aislado en tipos RAII; no depende de Wayland. |
 | `lugwall-colors` | Extracción de color del primer fotograma de una imagen/GIF/vídeo, generación de paletas (asignaciones oscura + clara, compañero base16 de 16 ranuras), el documento JSON de paleta, la caché de paletas direccionada por contenido y el motor de plantillas: compilar, renderizar, escribir, hooks, además del catálogo de plantillas de usuario/sistema (`seed`, `restore`, fallback). |
 | `lugwall` | La capa de aplicación. Es dueña del flujo (fondo → paleta → JSON → plantillas), del demonio JSON-RPC, del archivo de estado duradero y de la CLI. Es el único crate que enlaza ambos motores. |
 
@@ -34,18 +36,26 @@ reinicia ni sobrescribe una animación anterior. Un compositor determinista por
 salida ordena capas opacas de pantalla completa por secuencia, presenta un único
 fotograma coherente por llamada de fotograma disponible y mantiene autoritativo
 el destino completado más reciente para que una finalización antigua tardía no
-lo sobrescriba. Solo la transición visible en curso se renderiza por tick; las
-animaciones ocluidas siguen avanzando lógicamente y se liberan de forma
-independiente. La preparación y los fotogramas de transición corren fuera del
-hilo de pintado en un grupo de trabajadores acotado, y los reproductores siguen
-al destino confirmado más reciente con parada diferida mientras una transición
-activa referencia la ruta en reproducción.
+lo sobrescriba. Cada transición pendiente renderiza sus propios fotogramas de
+forma independiente, incluidas las capas ocluidas; todas generan su fotograma
+terminal antes de liberarse, y los diagnósticos distinguen fotogramas
+renderizados, compuestos y ocluidos. La preparación corre fuera del hilo de
+pintado en un grupo de trabajadores acotado. Los fondos GIF/vídeo se decodifican
+nativamente en hilos decodificadores acotados por `(monitor, ruta)` que envían
+fotogramas inmutables con marca de tiempo por colas pequeñas; las sesiones siguen
+vivas mientras cualquier origen/destino de transición activa o la capa superior
+completada referencia la ruta, así que el vídeo saliente sigue animándose durante
+su transición y se detiene al liberarse. Un fotograma decodificado tardío nunca
+bloquea los relojes de transición; el último fotograma válido permanece visible.
 
 El renderizado y la presentación están separados detrás de
-`render::FrameRenderer`. La implementación CPU es la referencia; la
-implementación GPU (`gpu_render::GpuRenderer` más `lugwall-gpu`) sube los
-fotogramas decodificados una vez, hace el ajuste cover-fit y los fotogramas de
-transición en Vulkan y entrega la textura resultante al backend en vivo. El
+`render::FrameRenderer`. La implementación CPU (`CpuRenderer` sobre `lugwall-cpu`)
+es la referencia; la implementación GPU (`gpu_render::GpuRenderer` más
+`lugwall-gpu`) sube los fotogramas decodificados una vez, hace el ajuste
+cover-fit y los fotogramas de transición en Vulkan y entrega la textura
+resultante al backend en vivo. Ambos consumen los fotogramas inmutables actuales
+de origen/destino en cada tick, así que los fotogramas de vídeo en vivo entran a
+la transición sin reiniciar su reloj. El
 backend en vivo la presenta directamente mediante un DMA-BUF con triple búfer
 (`zwp_linux_dmabuf_v1`, sincronización explícita `linux-drm-syncobj-v1` cuando
 está disponible, sincronización implícita DMA-BUF en caso contrario) o, cuando
@@ -113,7 +123,7 @@ directamente. El demonio no tiene comandos públicos propios; la CLI es la
 interfaz y no se instala un segundo ejecutable.
 
 El apagado está ordenado: se responde primero a `daemon.quit`, después el demonio
-detiene los reproductores externos (hijos del demonio), publica
+detiene los decodificadores de reproducción nativos y recicla sus hilos, publica
 `engine.status_changed{daemon,stopping}`, elimina el socket y sale del bucle de
 aceptación.
 SIGTERM/SIGINT siguen el mismo camino; ningún hilo trabajador llama a

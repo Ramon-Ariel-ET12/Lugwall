@@ -1,184 +1,190 @@
-//! Animated wallpaper playback and poster-frame cache.
+//! Native animated wallpaper playback and poster-frame cache.
 //!
-//! Original design: GIF/video files are played by the external `mpvpaper`
-//! player (one instance per monitor, matched by exact argv token). Still poster
-//! frames bridge transitions and feed palette generation. The [`Player`] trait
-//! keeps this testable without the external binary.
+//! GIFs and videos are decoded by Lugwall itself through the FFmpeg libraries
+//! wrapped in [`crate::media`]. Each `(monitor, path)` playback session runs a
+//! decoder thread that produces timestamped, immutable frames for the engine;
+//! the paint thread only schedules and composes them. No external player
+//! process is spawned.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::decode::is_animated;
+use crate::decode::{is_animated, Decoded};
+use crate::media::{self, NativeDecoder};
+
+pub use crate::media::{poster_key, poster_path};
 
 #[derive(Debug, Error)]
 pub enum PlayerError {
-    #[error("mpvpaper is not installed")]
+    #[error("native media decoder is unavailable")]
     Missing,
     #[error("poster extraction failed: {0}")]
     Poster(String),
 }
 
-/// External animated-wallpaper player, injectable for tests.
+/// One decoded frame plus its presentation timeline in the media loop.
+#[derive(Clone)]
+pub struct PlaybackFrame {
+    pub image: Arc<Decoded>,
+    pub pts_us: i64,
+    pub duration_us: i64,
+}
+
+impl std::fmt::Debug for PlaybackFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaybackFrame")
+            .field("width", &self.image.width)
+            .field("height", &self.image.height)
+            .field("pts_us", &self.pts_us)
+            .field("duration_us", &self.duration_us)
+            .finish()
+    }
+}
+
+/// Asynchronous event from a native decoder session.
+#[derive(Debug)]
+pub enum PlaybackEvent {
+    Frame(PlaybackFrame),
+    Error(String),
+}
+
+/// Native playback service, injectable for deterministic tests.
 pub trait Player: Send + Sync {
     fn name(&self) -> &'static str;
     fn available(&self) -> bool;
-    /// Stop any playback on `monitor`.
+    /// Stop all playback for `monitor`.
     fn stop(&self, monitor: &str);
-    /// Start playback of `path` fullscreen on `monitor`.
+    /// Start native playback of `path` for `monitor`. Reuses an existing
+    /// session for the same `(monitor, path)` instead of restarting it.
     fn play(&self, monitor: &str, path: &str) -> Result<(), PlayerError>;
-    /// Whether a previously started player for `monitor` is still alive.
-    /// Test doubles keep the default; the real player probes its child.
+    /// Stop only one media source on `monitor`, leaving other concurrent
+    /// transition sources untouched.
+    fn stop_path(&self, _monitor: &str, _path: &str) {}
+    /// Whether any previously started playback for `monitor` is still alive.
     fn is_running(&self, _monitor: &str) -> bool {
         true
     }
+    /// Drain frames/errors produced by a session. Never blocks.
+    fn poll(&self, _monitor: &str, _path: &str) -> Vec<PlaybackEvent> {
+        Vec::new()
+    }
+    /// Wake callback used when a decoder publishes a frame.
+    fn set_wake_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
 }
 
-/// Production player driving `mpvpaper`, mirroring its documented CLI:
-/// `mpvpaper -o "<opts>" <monitor> <path>`.
-pub struct MpvpaperPlayer {
-    /// Extra mpv options string.
-    pub options: String,
-    children:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::process::Child>>>,
-    /// Children that were asked to stop and are reaped by the background
-    /// thread (with SIGTERM -> SIGKILL escalation), never by the paint thread.
-    stopping: std::sync::Arc<std::sync::Mutex<Vec<(std::time::Instant, std::process::Child)>>>,
-    reaper_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    reaper: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+type SessionKey = (String, String);
+
+struct Session {
+    cancel: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    rx: Receiver<PlaybackEvent>,
+    handle: Option<JoinHandle<()>>,
 }
 
-impl Default for MpvpaperPlayer {
+/// Production native decoder service: one bounded decoder thread per active
+/// `(monitor, media path)` pair.
+type WakeHook = Arc<dyn Fn() + Send + Sync>;
+
+pub struct NativePlayer {
+    sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
+    retired: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    wake: Arc<Mutex<Option<WakeHook>>>,
+}
+
+impl Default for NativePlayer {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativePlayer {
+    pub fn new() -> Self {
         Self {
-            options: "no-audio --loop --fs --panscan=1.0 --hwdec=auto-safe".into(),
-            children: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            stopping: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            reaper_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            reaper: std::sync::Mutex::new(None),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            retired: Arc::new(Mutex::new(Vec::new())),
+            wake: Arc::new(Mutex::new(None)),
         }
     }
-}
 
-impl Drop for MpvpaperPlayer {
-    fn drop(&mut self) {
-        self.reaper_stop
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut slot) = self.reaper.lock() {
-            if let Some(handle) = slot.take() {
+    fn reap_finished(&self) {
+        let mut retired = crate::locks::lock(&self.retired);
+        let mut index = 0;
+        while index < retired.len() {
+            if retired[index].is_finished() {
+                let handle = retired.remove(index);
                 let _ = handle.join();
+            } else {
+                index += 1;
             }
         }
-        if let Ok(mut kids) = self.children.lock() {
-            for (_, mut child) in kids.drain() {
-                kill_child(&mut child);
+    }
+
+    fn retire(&self, handles: Vec<JoinHandle<()>>) {
+        if handles.is_empty() {
+            return;
+        }
+        crate::locks::lock(&self.retired).extend(handles);
+        self.reap_finished();
+    }
+}
+
+impl Drop for NativePlayer {
+    fn drop(&mut self) {
+        let sessions = std::mem::take(&mut *crate::locks::lock(&self.sessions));
+        let mut handles = Vec::new();
+        for (_, session) in sessions {
+            session.cancel.store(true, Ordering::SeqCst);
+            drop(session.rx);
+            if let Some(handle) = session.handle {
+                handles.push(handle);
             }
         }
-        if let Ok(mut stopping) = self.stopping.lock() {
-            for (_, mut child) in stopping.drain(..) {
-                kill_child(&mut child);
-            }
+        handles.extend(std::mem::take(&mut *crate::locks::lock(&self.retired)));
+        for handle in handles {
+            let _ = handle.join();
         }
     }
 }
 
-#[cfg(unix)]
-fn kill_child(child: &mut std::process::Child) {
-    let pid = child.id() as i32;
-    if pid > 1 {
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[cfg(not(unix))]
-fn kill_child(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-impl MpvpaperPlayer {
-    fn start_reaper(&self) {
-        if let Ok(mut slot) = self.reaper.lock() {
-            if slot.is_some() {
-                return;
-            }
-            let kids = std::sync::Arc::clone(&self.children);
-            let stopping = std::sync::Arc::clone(&self.stopping);
-            let stop = std::sync::Arc::clone(&self.reaper_stop);
-            let handle = std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    if let Ok(mut map) = kids.lock() {
-                        map.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
-                    }
-                    if let Ok(mut pending) = stopping.lock() {
-                        let now = std::time::Instant::now();
-                        let mut idx = 0;
-                        while idx < pending.len() {
-                            let (asked, child) = &mut pending[idx];
-                            let exited = matches!(child.try_wait(), Ok(Some(_)));
-                            if exited {
-                                pending.remove(idx);
-                                continue;
-                            }
-                            if now.saturating_duration_since(*asked)
-                                >= std::time::Duration::from_millis(500)
-                            {
-                                let pid = child.id() as i32;
-                                if pid > 1 {
-                                    #[cfg(unix)]
-                                    unsafe {
-                                        libc::kill(-pid, libc::SIGKILL);
-                                    }
-                                }
-                                let _ = child.kill();
-                            }
-                            idx += 1;
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            });
-            *slot = Some(handle);
-        }
-    }
-}
-
-impl Player for MpvpaperPlayer {
+impl Player for NativePlayer {
     fn name(&self) -> &'static str {
-        "mpvpaper"
+        "native"
     }
 
     fn available(&self) -> bool {
-        which("mpvpaper").is_some()
+        true
+    }
+
+    fn set_wake_hook(&self, hook: WakeHook) {
+        *crate::locks::lock(&self.wake) = Some(hook);
     }
 
     fn stop(&self, monitor: &str) {
-        // Only our own child (and the process group we created for it) is
-        // terminated: never kill unrelated mpvpaper instances by name. Signal
-        // it and hand it to the reaper so the paint thread never blocks in wait.
-        let removed = {
-            let mut kids = crate::locks::lock(&self.children);
-            kids.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
-            kids.remove(monitor)
+        let removed: Vec<Session> = {
+            let mut sessions = crate::locks::lock(&self.sessions);
+            let keys: Vec<SessionKey> = sessions
+                .keys()
+                .filter(|(m, _)| m == monitor)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| sessions.remove(&key))
+                .collect()
         };
-        if let Some(child) = removed {
-            self.start_reaper();
-            let pid = child.id() as i32;
-            if pid > 1 {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-pid, libc::SIGTERM);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = child.kill();
-            crate::locks::lock(&self.stopping).push((std::time::Instant::now(), child));
+        self.stop_sessions(removed);
+    }
+
+    fn stop_path(&self, monitor: &str, path: &str) {
+        let removed =
+            crate::locks::lock(&self.sessions).remove(&(monitor.to_string(), path.to_string()));
+        if let Some(session) = removed {
+            self.stop_sessions(vec![session]);
         }
     }
 
@@ -186,50 +192,147 @@ impl Player for MpvpaperPlayer {
         if lugwall_core::cancel::is_stopped() {
             return Err(PlayerError::Poster("daemon is stopping".into()));
         }
-        if !self.available() {
-            return Err(PlayerError::Missing);
+        if !Path::new(path).is_file() {
+            return Err(PlayerError::Poster(format!("media file not found: {path}")));
         }
-        self.start_reaper();
-        self.stop(monitor);
-        let mut cmd = std::process::Command::new("mpvpaper");
-        cmd.args(["-o", &self.options, monitor, path]);
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::null());
-        cmd.stderr(std::process::Stdio::null());
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        match cmd.spawn() {
-            Ok(child) => {
-                crate::locks::lock(&self.children).insert(monitor.to_string(), child);
-                Ok(())
+        self.reap_finished();
+        let key = (monitor.to_string(), path.to_string());
+        {
+            let sessions = crate::locks::lock(&self.sessions);
+            if let Some(session) = sessions.get(&key) {
+                if session.running.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
             }
-            Err(e) => Err(PlayerError::Poster(e.to_string())),
         }
+        let (tx, rx) = mpsc::sync_channel::<PlaybackEvent>(2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_running = Arc::clone(&running);
+        let wake = Arc::clone(&self.wake);
+        let path_owned = path.to_string();
+        let handle = std::thread::spawn(move || {
+            let notify = || {
+                if let Some(cb) = crate::locks::lock(&wake).as_ref() {
+                    cb();
+                }
+            };
+            let mut loop_offset: i64 = 0;
+            let mut last_pts: i64 = 0;
+            let mut last_duration: i64 = 1;
+            let mut decoder = match NativeDecoder::open(Path::new(&path_owned)) {
+                Ok(d) => d,
+                Err(err) => {
+                    let _ = tx.send(PlaybackEvent::Error(err));
+                    worker_running.store(false, Ordering::SeqCst);
+                    notify();
+                    return;
+                }
+            };
+            while !worker_cancel.load(Ordering::SeqCst) {
+                match decoder.next_frame() {
+                    Ok(Some(frame)) => {
+                        last_pts = frame.timing.pts_us;
+                        last_duration = frame.timing.duration_us.max(1);
+                        let event = PlaybackEvent::Frame(PlaybackFrame {
+                            image: frame.image,
+                            pts_us: loop_offset.saturating_add(last_pts),
+                            duration_us: last_duration,
+                        });
+                        if tx.send(event).is_err() {
+                            break;
+                        }
+                        notify();
+                    }
+                    Ok(None) => {
+                        let span = decoder
+                            .info()
+                            .duration_us
+                            .max(last_pts.saturating_add(last_duration))
+                            .max(1);
+                        loop_offset = loop_offset.saturating_add(span);
+                        if decoder.rewind().is_err() {
+                            break;
+                        }
+                        last_pts = 0;
+                        last_duration = 1;
+                    }
+                    Err(err) => {
+                        let _ = tx.send(PlaybackEvent::Error(err));
+                        break;
+                    }
+                }
+            }
+            worker_running.store(false, Ordering::SeqCst);
+            notify();
+        });
+        let mut sessions = crate::locks::lock(&self.sessions);
+        let previous = sessions.insert(
+            key,
+            Session {
+                cancel,
+                running,
+                rx,
+                handle: Some(handle),
+            },
+        );
+        drop(sessions);
+        if let Some(previous) = previous {
+            self.stop_sessions(vec![previous]);
+        }
+        Ok(())
     }
 
     fn is_running(&self, monitor: &str) -> bool {
-        let mut kids = crate::locks::lock(&self.children);
-        let Some(child) = kids.get_mut(monitor) else {
-            return false;
+        let sessions = crate::locks::lock(&self.sessions);
+        sessions
+            .iter()
+            .any(|((m, _), s)| m == monitor && s.running.load(Ordering::SeqCst))
+    }
+
+    fn poll(&self, monitor: &str, path: &str) -> Vec<PlaybackEvent> {
+        let key = (monitor.to_string(), path.to_string());
+        let sessions = crate::locks::lock(&self.sessions);
+        let Some(session) = sessions.get(&key) else {
+            return Vec::new();
         };
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                kids.remove(monitor);
-                false
+        // Pull at most the bounded channel's capacity per step: a fast decoder
+        // must see backpressure instead of flooding the engine timeline.
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            match session.rx.try_recv() {
+                Ok(event) => out.push(event),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
-            Ok(None) => true,
-            Err(_) => false,
         }
+        out
     }
 }
 
-/// Test double: records calls, never spawns.
+impl NativePlayer {
+    fn stop_sessions(&self, sessions: Vec<Session>) {
+        let mut handles = Vec::new();
+        for session in sessions {
+            session.cancel.store(true, Ordering::SeqCst);
+            drop(session.rx);
+            if let Some(handle) = session.handle {
+                handles.push(handle);
+            }
+        }
+        self.retire(handles);
+    }
+}
+
+/// Test double: records lifecycle calls and can deliver scripted frames.
 #[derive(Debug, Default)]
 pub struct NullPlayer {
-    pub calls: std::sync::Mutex<Vec<(String, String)>>,
-    /// Monitors passed to `stop`, so tests can assert player release.
-    pub stops: std::sync::Mutex<Vec<String>>,
+    pub calls: Mutex<Vec<(String, String)>>,
+    /// Monitors or `monitor:path` pairs passed to stop, so tests can assert
+    /// media release and deferred player changes.
+    pub stops: Mutex<Vec<String>>,
     pub present: bool,
+    pub events: Mutex<HashMap<(String, String), Vec<PlaybackEvent>>>,
 }
 
 impl Player for NullPlayer {
@@ -245,6 +348,10 @@ impl Player for NullPlayer {
         crate::locks::lock(&self.stops).push(monitor.to_string());
     }
 
+    fn stop_path(&self, monitor: &str, path: &str) {
+        crate::locks::lock(&self.stops).push(format!("{monitor}:{path}"));
+    }
+
     fn play(&self, monitor: &str, path: &str) -> Result<(), PlayerError> {
         if !self.present {
             return Err(PlayerError::Missing);
@@ -252,67 +359,22 @@ impl Player for NullPlayer {
         crate::locks::lock(&self.calls).push((monitor.to_string(), path.to_string()));
         Ok(())
     }
-}
 
-fn which(bin: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(bin))
-            .find(|p| is_executable(p))
-    })
-}
-
-#[cfg(unix)]
-fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p)
-        .map(|m| m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(p: &Path) -> bool {
-    p.is_file()
+    fn poll(&self, monitor: &str, path: &str) -> Vec<PlaybackEvent> {
+        let key = (monitor.to_string(), path.to_string());
+        let mut events = crate::locks::lock(&self.events);
+        events.remove(&key).unwrap_or_default()
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Poster cache
 // ---------------------------------------------------------------------------
 
-/// Cache key input for a video path: path + size + mtime (edits invalidate).
-pub fn poster_key(video: &Path) -> String {
-    let meta = std::fs::metadata(video).ok();
-    let (size, secs, nanos) = match meta {
-        Some(m) => {
-            let (secs, nanos) = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| (d.as_secs(), d.subsec_nanos()))
-                .unwrap_or((0, 0));
-            (m.len(), secs, nanos as u64)
-        }
-        None => (0, 0, 0),
-    };
-    let mut h = Sha256::new();
-    h.update(video.as_os_str().as_encoded_bytes());
-    h.update([0]);
-    h.update(size.to_le_bytes());
-    h.update([0]);
-    h.update(secs.to_le_bytes());
-    h.update(nanos.to_le_bytes());
-    format!("{:x}", h.finalize())
-}
-
-pub fn poster_path(cache_dir: &Path, video: &Path) -> PathBuf {
-    cache_dir.join(format!("{}.jpg", poster_key(video)))
-}
-
 const POSTER_CACHE_CAP: usize = 16;
-const POSTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Ensure a JPEG poster exists for `video`; returns its path.
-/// Uses `ffmpeg` (`-ss 1 -vframes 1`); missing ffmpeg or failure → error.
+/// Ensure a cached JPEG poster exists for an animated wallpaper, decoded and
+/// encoded natively (no external process).
 pub fn ensure_poster(cache_dir: &Path, video: &Path) -> Result<PathBuf, PlayerError> {
     if lugwall_core::cancel::is_stopped() {
         return Err(PlayerError::Poster("daemon is stopping".into()));
@@ -321,127 +383,11 @@ pub fn ensure_poster(cache_dir: &Path, video: &Path) -> Result<PathBuf, PlayerEr
     if out.is_file() {
         return Ok(out);
     }
-    if which("ffmpeg").is_none() {
-        return Err(PlayerError::Poster("ffmpeg not installed".into()));
-    }
-    std::fs::create_dir_all(cache_dir)
-        .map_err(|e| PlayerError::Poster(format!("cannot create poster dir: {e}")))?;
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (tmp, poster_file) = (0..64)
-        .find_map(|_| {
-            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut name = out.file_name().unwrap_or_default().to_os_string();
-            name.push(format!(".tmp.{}.{}", std::process::id(), seq));
-            let tmp = cache_dir.join(name);
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-            }
-            match opts.open(&tmp) {
-                Ok(file) => Some(Ok((tmp, file))),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(e) => Some(Err(e)),
-            }
-        })
-        .ok_or_else(|| PlayerError::Poster("cannot allocate poster temp file".into()))
-        .and_then(|r| r.map_err(|e| PlayerError::Poster(e.to_string())))?;
-    // Write through the already-open file description via /proc/self/fd so an
-    // attacker able to churn names in the cache directory cannot swap the temp
-    // path for a symlink between creation and ffmpeg's open. The child inherits
-    // this single descriptor (FD_CLOEXEC cleared only for it) and the parent
-    // closes its copy immediately after spawn.
-    #[cfg(target_os = "linux")]
-    let output_arg = {
-        use std::os::fd::AsRawFd;
-        format!("/proc/self/fd/{}", poster_file.as_raw_fd())
-    };
-    #[cfg(not(target_os = "linux"))]
-    let output_arg = tmp.to_string_lossy().into_owned();
-    let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.args(["-y", "-loglevel", "error", "-ss", "1", "-i"])
-        .arg(video)
-        .args([
-            "-vframes", "1", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2",
-        ])
-        .arg(&output_arg)
-        // A detached daemon's stdout may be a readiness pipe or /dev/null;
-        // never let ffmpeg inherit (and write into) it.
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    // Clear FD_CLOEXEC only in the forked child immediately before exec, so a
-    // concurrent spawn on another daemon thread cannot inherit this descriptor
-    // during the window between clearing and spawning.
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = poster_file.as_raw_fd();
-        unsafe {
-            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    let mut child = match cmd.spawn() {
-        Ok(child) => {
-            drop(poster_file);
-            child
-        }
-        Err(e) => {
-            drop(poster_file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(PlayerError::Poster(e.to_string()));
-        }
-    };
-    let deadline = std::time::Instant::now() + POSTER_TIMEOUT;
-    let status = loop {
-        if lugwall_core::cancel::is_stopped() {
-            kill_child(&mut child);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(PlayerError::Poster("daemon is stopping".into()));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                kill_child(&mut child);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(PlayerError::Poster("ffmpeg extraction timed out".into()));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(e) => {
-                kill_child(&mut child);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(PlayerError::Poster(e.to_string()));
-            }
-        }
-    };
-    let ok = status.is_some_and(|s| s.success())
-        && std::fs::metadata(&tmp)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(PlayerError::Poster("ffmpeg extraction failed".into()));
-    }
-    if let Err(e) = std::fs::rename(&tmp, &out) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(PlayerError::Poster(e.to_string()));
-    }
-    prune_posters(cache_dir, &out);
-    Ok(out)
+    let probe = media::probe(video).map_err(PlayerError::Poster)?;
+    let written =
+        media::write_poster(cache_dir, video, &probe.first).map_err(PlayerError::Poster)?;
+    prune_posters(cache_dir, &written);
+    Ok(written)
 }
 
 fn prune_posters(cache_dir: &Path, keep: &Path) {
@@ -459,7 +405,7 @@ fn prune_posters(cache_dir: &Path, keep: &Path) {
                     .modified()
                     .ok()
                     .and_then(|m| now.duration_since(m).ok())
-                    .map(|age| age > POSTER_TIMEOUT)
+                    .map(|age| age > std::time::Duration::from_secs(15))
                     .unwrap_or(false)
                 {
                     let _ = std::fs::remove_file(&path);
@@ -482,7 +428,7 @@ fn prune_posters(cache_dir: &Path, keep: &Path) {
     for (modified, path) in posters.into_iter().take(excess) {
         let fresh = now
             .duration_since(modified)
-            .map(|age| age < POSTER_TIMEOUT)
+            .map(|age| age < std::time::Duration::from_secs(15))
             .unwrap_or(false);
         if !fresh {
             let _ = std::fs::remove_file(path);
@@ -517,7 +463,6 @@ mod tests {
         let f = dir.join("v.mp4");
         std::fs::write(&f, b"one").unwrap();
         let k1 = poster_key(&f);
-        // Bump mtime explicitly (same-second filesystems would otherwise tie).
         filetime_set(&f);
         std::fs::write(&f, b"two!").unwrap();
         let k2 = poster_key(&f);

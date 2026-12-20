@@ -106,6 +106,8 @@ the daemon to apply a changed `graphics.backend`.
     "overload_events": 0,
     "max_concurrent_transitions": 4,
     "max_pending_requests": 4,
+    "composited_frames": 84,
+    "occluded_frames": 42,
     "presented_frames": 84,
     "backpressure_retries": 0,
     "gpu_fallbacks": 0
@@ -134,7 +136,12 @@ the daemon to apply a changed `graphics.backend`.
           "easing": "linear",
           "direction": "backward",
           "rendered_frames": 6,
+          "composited_frames": 6,
+          "occluded_frames": 0,
           "presented_frames": 6,
+          "terminal_frame_rendered": false,
+          "last_frame_at_ms": 120434,
+          "next_due_ms": 120451,
           "last_frame_interval_ms": 16.7,
           "max_frame_interval_ms": 17.1,
           "request_kind": "workspace"
@@ -150,7 +157,13 @@ the daemon to apply a changed `graphics.backend`.
       "presented_sequence": 13,
       "incomplete": false,
       "frame_callback_ready": true,
+      "presentation_backpressure": false,
       "playing_path": null,
+      "playback_paths": [],
+      "playback_frames_decoded": 0,
+      "playback_frames_presented": 0,
+      "playback_frames_dropped": 0,
+      "playback_errors": [],
       "active_peak": 5,
       "active_render_targets": 2
     }
@@ -159,12 +172,17 @@ the daemon to apply a changed `graphics.backend`.
 ```
 
 Outputs expose sequence counters, active/pending counts, presented
-workspace/wallpaper/sequence, frame-callback readiness, player path, peak
-concurrency and active render target count. Every active transition exposes its
-immutable identity (sequence, output, source/destination workspace and paths),
-start time, duration, progress, lifecycle state (`created`, `running`,
-`completed`, `released`, or exceptional `failed`), effect/easing/direction,
-frame counts and frame-interval diagnostics. Counters let clients distinguish
+workspace/wallpaper/sequence, frame-callback readiness, presentation
+backpressure, playing path, active native `playback_paths` and
+`playback_frames_decoded/presented/dropped` plus per-path `playback_errors`,
+peak concurrency and active render target count. `status.player` is `"native"`
+when the built-in FFmpeg decoder is available; no external player is spawned.
+Every active transition exposes its immutable identity (sequence, output,
+source/destination workspace and paths), start time, duration, progress,
+lifecycle state (`created`, `running`, `completed`, `released`, or exceptional
+`failed`), effect/easing/direction, rendered/composited/occluded/presented frame
+counts, terminal-frame state, next due time and frame-interval diagnostics.
+Occluded transitions render their own frames without presenting them. Counters let clients distinguish
 preparation failures, overloaded pending queues and GPU fallbacks from active
 animation progress. `started_transitions`/`completed_transitions`/
 `released_transitions` balance once an output settles; started transitions are

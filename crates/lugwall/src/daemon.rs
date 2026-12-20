@@ -264,7 +264,7 @@ impl Handler for Daemon {
 impl Daemon {
     fn status(&self) -> Value {
         let state = self.load_state();
-        // One availability probe (a PATH scan) feeds both fields.
+        // Native FFmpeg decoding is compiled into the wallpaper engine.
         let player = self.pipeline.player_name();
         let degraded = self.pipeline.wallpaper_degraded();
         let stage = |outcome: &crate::state::StageOutcome| -> &'static str {
@@ -289,8 +289,8 @@ impl Daemon {
             "state": if self.stopping.load(Ordering::SeqCst) { "stopping" } else { "running" },
             "uptime_s": now_ms().saturating_sub(self.start_ms) / 1000,
             "degraded": degraded,
-            // Animated wallpapers need an external player (mpvpaper); a client
-            // can hide video entries when this is false.
+            // Native GIF/video decoding is built into the daemon; clients can
+            // hide animated entries when a stripped test player reports none.
             "animated_supported": player.is_some(),
             "player": player,
             "engines": {
@@ -1036,8 +1036,8 @@ fn wait_for_ready(mut child: std::process::Child, reader: std::io::PipeReader) -
                     let _ = child.wait();
                     return 1;
                 }
-                // A descendant (ffmpeg, a player) can write to the inherited
-                // stdout; the protocol is prefix-matched and noise is ignored.
+                // A descendant helper can write to the inherited stdout; the
+                // protocol is prefix-matched and noise is ignored.
             }
             Ok(None) => {
                 let status = child.wait();

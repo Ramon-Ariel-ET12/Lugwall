@@ -42,17 +42,20 @@ catalog (system defaults, user copies, seeding, restore, fallback), the daemon
 with its IPC and events, and the CLI.
 
 Known boundaries are documented in [Limitations](https://ramon-ariel-et12.github.io/Lugwall/reference/limitations/):
-live pixels need Hyprland with the `live` feature, animated wallpapers need
-`mpvpaper`, and a video's first frame needs `ffmpeg`.
+live pixels need Hyprland with the `live` feature; animated GIF/video wallpapers
+are decoded natively by Lugwall through the FFmpeg libraries, with no external
+player process (`ffmpeg` is still used by the palette CLI when sampling a video
+file directly).
 
 ## Layout
 
 ```text
 crates/
-  lugwall-core        configuration, XDG paths, media classification
-  lugwall-wallpaper   assignments, decode/cover-fit, transitions, player,
-                       workspace watcher, renderer abstraction, layer-shell
-                       backend (wl_shm + DMA-BUF)
+  lugwall-core        configuration, XDG paths, shared render contract, media hints
+  lugwall-cpu         CPU renderer: cover-fit and transition pixel execution
+  lugwall-wallpaper   assignments, native FFmpeg decode/playback, cover-fit,
+                       transitions, workspace watcher, renderer abstraction,
+                       layer-shell backend (wl_shm + DMA-BUF)
   lugwall-gpu         optional Vulkan renderer (ash): GPU textures, scaling,
                        transitions, blur, readback, DMA-BUF export
   lugwall-colors      extraction, palettes, JSON export, cache,
@@ -74,14 +77,15 @@ paru -S lugwall-git     # builds the latest master with cargo
 ```
 
 The package builds the single `lugwall` executable with the live layer-shell
-and GPU backends and installs the default templates to
-`/usr/share/lugwall/templates/`. Optional
-dependencies (`mpvpaper`, `ffmpeg`, `hyprland`, and a Vulkan driver such as
-`vulkan-radeon`/`vulkan-intel`/`vulkan-nouveau`) enable animated wallpapers,
-video palettes, workspace-following and hardware acceleration; a missing one is
-reported and falls back to CPU; an explicit `graphics.backend = "gpu"` selection
-fails at startup if Vulkan is unavailable, and animated assignments require
-`mpvpaper`.
+and GPU backends (`--features live,gpu`) and installs the default templates to
+`/usr/share/lugwall/templates/`. `ffmpeg` is a runtime dependency because native
+GIF/video decoding links the FFmpeg libraries. Optional dependencies
+(`hyprland`, a Vulkan loader and a driver such as
+`vulkan-radeon`/`vulkan-intel`/`vulkan-nouveau`) enable workspace-following and
+hardware acceleration; when Vulkan is missing, `auto` falls back to CPU. An
+explicit `graphics.backend = "gpu"` selection fails at startup if Vulkan is
+unavailable. Building from source needs Rust 1.88+, `pkg-config` and the FFmpeg
+development libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`).
 
 See [Installation](https://ramon-ariel-et12.github.io/Lugwall/getting-started/installation/) for building from source and the
 systemd user unit.
@@ -177,18 +181,22 @@ any of it without touching the wallpaper again.
 ## Build and test
 
 ```bash
-cargo build --workspace                     # single lugwall executable (degraded-capable)
-cargo build -p lugwall --features live     # + live layer-shell and GPU backends
-cargo build -p lugwall --features gpu      # headless GPU rendering build
+cargo build --workspace                        # single lugwall executable (degraded-capable)
+cargo build -p lugwall --features live         # + live layer-shell, CPU presentation
+cargo build -p lugwall --features live,gpu     # + GPU renderer (packaged build)
+cargo build -p lugwall --features gpu          # headless GPU rendering build
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```
 
-Requirements: Rust 1.88+. No system Wayland or Vulkan library is linked at build
-time: `wayland-client` is pure Rust and `ash` loads `libvulkan.so.1` dynamically
-at runtime (a missing loader or GPU makes the GPU backend fall back to CPU in
-`auto` mode).
+Requirements: Rust 1.88+, `pkg-config` and the FFmpeg development libraries
+(`libavformat`, `libavcodec`, `libavutil`, `libswscale`) for native GIF/video
+decoding. No system Wayland or Vulkan library is linked at build time:
+`wayland-client` is pure Rust and `ash` loads `libvulkan.so.1` dynamically at
+runtime (a missing loader or GPU makes the GPU backend fall back to CPU in `auto`
+mode). Runtime needs the FFmpeg shared libraries (`ffmpeg` package) for animated
+wallpapers.
 
 ### Build the documentation
 

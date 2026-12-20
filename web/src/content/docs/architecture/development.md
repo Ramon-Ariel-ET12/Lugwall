@@ -12,8 +12,9 @@ and test commands, the benchmarks, and how the Arch packages are produced.
 Cargo.toml               workspace manifest (rust-version = 1.88)
 Cargo.lock               committed lockfile
 crates/
-  lugwall-core          configuration, XDG paths, media classification
-  lugwall-wallpaper     assignments, decoding, transitions, player, layer-shell
+  lugwall-core          configuration, XDG paths, shared render contract, media hints
+  lugwall-cpu           CPU renderer: cover-fit, transition pixel execution
+  lugwall-wallpaper     assignments, native FFmpeg decode/playback, transitions, layer-shell
   lugwall-gpu           optional Vulkan renderer (ash, dynamically loaded)
   lugwall-colors        extraction, palettes, JSON, cache, templates + catalog
   lugwall               application layer: pipeline, daemon, IPC, CLI
@@ -29,8 +30,9 @@ CHANGELOG.md             changelog source of truth
 ```
 
 The dependency direction is one-way: the engines depend on `lugwall-core`, the
-application layer links both engines, and only `lugwall-wallpaper` uses the
-optional `lugwall-gpu` crate. See [System overview](../overview/) and
+application layer links both engines, `lugwall-wallpaper` uses `lugwall-cpu` and
+the optional `lugwall-gpu` crate, and both backends share the render contract in
+`lugwall-core`. See [System overview](../overview/) and
 [Design decisions](../decisions/).
 
 ## Toolchain and build features
@@ -38,6 +40,10 @@ optional `lugwall-gpu` crate. See [System overview](../overview/) and
 Requirements:
 
 - Rust **1.88+** (the MSRV is checked in CI).
+- `pkg-config` and FFmpeg development libraries (`libavformat`, `libavcodec`,
+  `libavutil`, `libswscale`); native GIF/video decoding links them. On Arch
+  install `ffmpeg`; on Debian/Ubuntu install `libavformat-dev libavcodec-dev
+  libavutil-dev libswscale-dev`.
 - No system Wayland or Vulkan development libraries are needed at build time.
   `wayland-client` is pure Rust and `ash` loads `libvulkan.so.1` at runtime.
 
@@ -45,14 +51,16 @@ Features on the `lugwall` crate:
 
 | Feature | Builds | Use |
 |---|---|---|
-| default | single `lugwall` executable | assignments, palettes, templates; no compositor output |
-| `live` | layer-shell backend and GPU support | packaged builds and live Wayland use |
+| default | single `lugwall` executable | assignments, native media probe/poster, palettes, templates; no compositor output |
+| `live` | layer-shell backend with CPU rendering | live Wayland without Vulkan |
+| `live,gpu` | layer-shell backend and GPU support | packaged builds and hardware-accelerated Wayland |
 | `gpu` | headless GPU rendering/readback | GPU-only builds and tests |
 
 ```bash
-cargo build --workspace                     # single executable, degraded-capable
-cargo build -p lugwall --features live     # + live layer-shell and GPU backends
-cargo build -p lugwall --features gpu      # + GPU renderer only (headless)
+cargo build --workspace                        # single executable, degraded-capable
+cargo build -p lugwall --features live         # + live layer-shell, CPU presentation
+cargo build -p lugwall --features live,gpu     # + GPU renderer (packaged build)
+cargo build -p lugwall --features gpu          # + GPU renderer only (headless)
 ```
 
 A build without `live` still stores assignments, generates palettes, exports
@@ -143,8 +151,8 @@ source outside `packaging/`.
 ### `lugwall-git`
 
 `packaging/aur/lugwall-git/PKGBUILD` builds `master` with
-`cargo build --release --locked -p lugwall --features live`, runs the workspace
-tests, and installs the same layout (binary, license, config example, service,
+`cargo build --release --locked -p lugwall --features live,gpu`, runs the
+workspace tests, and installs the same layout (binary, license, config example, service,
 documentation and templates). Its `pkgver()` falls back to
 `r<count>.g<short-sha>` when no tag is reachable.
 

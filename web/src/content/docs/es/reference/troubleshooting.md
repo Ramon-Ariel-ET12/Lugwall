@@ -119,7 +119,7 @@ son:
 | `GPU unavailable: …` | No hay un dispositivo Vulkan de hardware utilizable (falta cargador/controlador, o es un rasterizador por software como `llvmpipe`/`lavapipe`, que se rechaza). Instala un controlador Vulkan de hardware. |
 | `no common DMA-BUF format modifier between GPU and compositor` | La GPU y el compositor no comparten ningún formato/modificador DRM utilizable. Usa `auto`/`cpu`, o `gpu` para presentación `wl_shm (gpu readback)`. |
 | `DMA-BUF setup failed: …` | Falló la conexión o negociación de la ruta DMA-BUF de la GPU; el motor volvió a CPU. |
-| `built without the gpu feature` / `built without the live feature` | El binario se compiló sin esa característica; usa el paquete o compila con `--features live`. |
+| `built without the gpu feature` / `built without the live feature` | El binario se compiló sin esa característica; usa el paquete o compila con `--features live` (presentación CPU) o `--features live,gpu`. |
 | `no compositor: …` | Sin conexión Wayland en vivo; el backend es headless. |
 
 **`graphics.backend = "gpu"` falla al arrancar**
@@ -145,17 +145,21 @@ error en `fallback_reason`; un fallo DMA-BUF en una salida vuelve a lectura
 
 **`ffmpeg is not installed (it is needed for a video's first frame)`**
 
-Las paletas de vídeo muestrean el primer fotograma mediante `ffmpeg` (con un
-límite de 15 s). Instala `ffmpeg`, o usa una imagen estática o un GIF; los GIF se
-decodifican internamente. Sin `ffmpeg`, una asignación de vídeo falla su etapa de
-color mientras el fondo en sí puede seguir reproduciéndose.
+Las cadenas de paleta del demonio muestrean el póster decodificado nativamente,
+pero `lugwall palette generate <vídeo>` directo usa el ejecutable `ffmpeg`
+(límite de 15 s). Instala `ffmpeg`, o usa una imagen estática, un GIF o un cambio
+de espacio del demonio.
 
-**`mpvpaper is not installed` / fallan las asignaciones animadas**
+**`animated_supported` es falso / errores del decodificador nativo**
 
-La reproducción de fondos GIF y de vídeo se delega a `mpvpaper`, una instancia
-por monitor. Instálalo o usa una imagen estática. `lugwall status --json` informa
-`animated_supported` y el `player` detectado. Sin `mpvpaper`, los fondos estáticos
-y el motor de color no se ven afectados.
+`lugwall status --json` informa `"player": "native"` y
+`runtime.outputs.<monitor>.playback_paths`,
+`playback_frames_decoded/presented/dropped` y `playback_errors`. Las asignaciones
+animadas necesitan las bibliotecas compartidas de FFmpeg en ejecución (paquete
+`ffmpeg`) y en compilación (`pkg-config` más cabeceras de desarrollo de FFmpeg).
+Si falta una biblioteca, la validación/preparación falla explícitamente; un error
+del decodificador durante la reproducción mantiene el último fotograma válido en
+pantalla. No hay ningún proceso `mpvpaper`.
 
 **Errores de extracción de paleta**
 

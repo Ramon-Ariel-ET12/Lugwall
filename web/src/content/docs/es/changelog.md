@@ -16,6 +16,28 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Añadido
 
+- Decodificación nativa de fondos GIF/vídeo mediante las bibliotecas de FFmpeg
+  (`libavformat`/`libavcodec`/`libavutil`/`libswscale`) tras el pequeño shim C en
+  `crates/lugwall-wallpaper/src/media`: sondeo real del decodificador y primer
+  fotograma, pósteres JPEG codificados nativamente, hilos decodificadores
+  acotados por `(monitor, ruta)`, fotogramas BGRA inmutables con marca de tiempo,
+  bucle y colas acotadas. Las transiciones activas reciben fotogramas de medios
+  en vivo sin reiniciar sus relojes; los decodificadores siguen vivos mientras
+  los referencia un origen/destino de transición activa o la capa superior
+  completada y se detienen al liberarse. `status.player` es `"native"`; se
+  eliminan `mpvpaper` y los procesos reproductores externos. Nuevos campos de
+  `status.runtime` informan `playback_paths`, `playback_frames_decoded`,
+  `playback_frames_presented`, `playback_frames_dropped`, `playback_errors` y
+  contadores equivalentes.
+- Crate `lugwall-cpu`: ajuste cover-fit y todo el motor de píxeles CPU de
+  transiciones (todos los efectos, preparación de desenfoque, intercambio de
+  fotogramas en vivo, máscara circular exacta) extraído de `lugwall-wallpaper`.
+  Los tipos compartidos `Effect`/`Easing`/`Direction`/`TransitionSpec` viven una
+  sola vez en `lugwall-core::render` para ambos backends CPU y GPU.
+- Pruebas con fixtures GIF/MP4 reales para sondeo nativo, generación de primer
+  fotograma/póster, transiciones con medios en vivo, cambios rápidos con medios
+  animados, reproducción concurrente multimonitor y ciclo de vida por referencias
+  del decodificador; la suite determinista A–H existente sigue en verde.
 - Motor de transiciones concurrente: admisión ordenada por salida, varias
   transiciones activas e independientes en la misma salida (límite de 16 activas
   y 64 pendientes), instantáneas inmutables de origen/destino, relojes basados
@@ -26,17 +48,17 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   sobrescriban destinos nuevos.
 - Diagnóstico aditivo `status.runtime`: contadores de secuencia por salida,
   recuentos activos/pendientes, espacio/fondo/secuencia presentados, estado de
-  la llamada de fotograma, ruta del reproductor, objetivos de render activos,
-  contadores de ciclo de vida y datos de progreso/identidad/intervalos por
-  transición.
+  la llamada de fotograma, rutas de reproducción/contadores de fotogramas,
+  objetivos de render activos, contadores de ciclo de vida y datos de
+  progreso/identidad/intervalos por transición.
 - Preparación asíncrona acotada (`PrepService`, cuatro trabajadores, cola de 128)
   con resultados etiquetados con su identidad, fuera del hilo de pintado; los
   medios de origen y destino de una transición sobreviven al desalojo de caché.
 - Ritmo por salida con llamadas de fotograma Wayland y respaldo de 50 ms, además
   de adquisición no bloqueante de ranuras SHM/DMA-BUF con reintento explícito de
-  2 ms; el reproductor y los medios se separan de las transiciones, con parada
-  diferida mientras una transición activa referencia el medio en reproducción y
-  reciclado de `mpvpaper` fuera del hilo de pintado.
+  2 ms; el ciclo de medios nativos se separa de las transiciones, con sesiones
+  decodificadoras vivas mientras una transición activa referencia la ruta y
+  reciclado de hilos fuera del hilo de pintado.
 - Pruebas deterministas obligatorias A–H (4→3→4, recorrido rápido, relojes
   independientes, preparación inversa, alternancia repetida, medios mixtos,
   aislamiento multimonitor y estrés con contrapresión) y una prueba de extremo a
@@ -108,6 +130,11 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Cambiado
 
+- La característica `live` (layer-shell Wayland) ya no implica `gpu` (Vulkan);
+  la presentación CPU mediante `wl_shm` funciona con `--features live`. Las
+  compilaciones empaquetadas usan `--features live,gpu`. Compilar desde el código
+  ahora requiere `pkg-config` y bibliotecas de desarrollo de FFmpeg; los paquetes
+  de Arch dependen de `ffmpeg` en ejecución y ya no listan `mpvpaper`.
 - Los eventos de espacio se capturan al llegar como instantáneas inmutables con
   secuencia (id de espacio, salida, marca temporal) y se envían directamente al
   motor; una consulta tardía del espacio activo ya no puede sustituir la
@@ -119,8 +146,9 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 - **Incompatible:** el proyecto se ha renombrado de Wallflux a Lugwall. Todos los
   identificadores y rutas activos cambian con él: los crates del espacio de
-  trabajo son ahora `lugwall-core`, `lugwall-colors`, `lugwall-wallpaper`,
-  `lugwall-gpu` y `lugwall`; el binario y la CLI son `lugwall`; las rutas de
+  trabajo son ahora `lugwall-core`, `lugwall-cpu`, `lugwall-colors`,
+  `lugwall-wallpaper`, `lugwall-gpu` y `lugwall`; el binario y la CLI son
+  `lugwall`; las rutas de
   configuración, caché y ejecución usan `lugwall` (`~/.config/lugwall`,
   `~/.cache/lugwall`, `$XDG_RUNTIME_DIR/lugwall/lugwall.sock`); las variables de
   entorno usan el prefijo `LUGWALL_*`; y la unidad de usuario y los paquetes de
@@ -142,12 +170,13 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   `switch_transition` añadida en 0.2.2 se ha eliminado; `transition: "none"`
   sigue haciendo un corte.
 
-- `lugwall-wallpaper` renderiza ahora a través de un trait `FrameRenderer`
-  neutral respecto al backend (referencia CPU y adaptador GPU) y comparte los
-  fotogramas de entrada de las transiciones sin copia. La característica
-  empaquetada `live` activa el soporte GPU; las compilaciones solo CPU siguen
-  disponibles y cambiar `graphics.backend` exige reiniciar el demonio
-  (`daemon.reload` conserva el renderizador en marcha).
+- `lugwall-wallpaper` renderiza a través de un trait `FrameRenderer` neutral
+  respecto al backend, con adaptador CPU sobre `lugwall-cpu` y adaptador GPU
+  opcional sobre `lugwall-gpu`; los fotogramas de entrada se comparten sin copia
+  y los medios en vivo actualizan las transiciones activas. Las compilaciones
+  empaquetadas usan `live,gpu`; las compilaciones solo CPU siguen disponibles y
+  cambiar `graphics.backend` exige reiniciar el demonio (`daemon.reload` conserva
+  el renderizador en marcha).
 - `lugwall status` imprime el backend gráfico seleccionado y el método de
   presentación; `--json` y la respuesta IPC `status` incluyen el objeto
   `graphics` completo.
@@ -162,6 +191,9 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Eliminado
 
+- La reproducción externa con `mpvpaper` y la extracción de pósteres con un
+  subproceso `ffmpeg` para fondos; ambos se sustituyen por el decodificador
+  multimedia nativo de FFmpeg en `lugwall-wallpaper`.
 - El ejemplo clásico `hyprland.conf`. Hyprland 0.5x usa la configuración Lua, y
   `hypr_lua.lua` lo reemplaza.
 
@@ -188,6 +220,18 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Corregido
 
+- Cada transición iniciada renderiza ahora sus propios fotogramas de animación
+  de forma independiente, incluidas las transiciones ocultas bajo una capa opaca
+  más nueva. Antes solo la transición de mayor secuencia producía fotogramas,
+  mientras las anteriores solo avanzaban el tiempo transcurrido y se marcaban
+  completadas, omitiendo silenciosamente su trabajo de animación. Las
+  transiciones ocluidas generan ahora su fotograma terminal antes de liberarse,
+  las instantáneas de origen vienen del destino activado anteriormente, y
+  `status.runtime` informa conteos de fotogramas renderizados, compuestos,
+  ocluidos y presentados más el estado del fotograma terminal para distinguir
+  esos caminos. El renderizado de círculo usa copias exactas por intervalos de
+  fila (la misma máscara que el shader GPU) para que las transiciones
+  concurrentes rápidas sigan respondiendo.
 - El cambio de espacio usa ahora el efecto, suavizado y duración activos
   seleccionados en tiempo de ejecución (por ejemplo `circle` desde Quickshell)
   en lugar de volver a los valores por defecto del archivo de configuración
@@ -197,8 +241,9 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   fondo del último espacio en lugar de un destino obsoleto. Los eventos nuevos
   nunca cancelan ni reinician transiciones en marcha; un fallo de preparación
   conserva la imagen anterior y nunca asocia medios de otro espacio; los cortes
-  de reafirmación no interrumpen animaciones activas; y los reproductores de
-  vídeo/GIF no se detienen antes de tiempo ni quedan huérfanos.
+  de reafirmación no interrumpen animaciones activas; los decodificadores nativos
+  GIF/vídeo siguen vivos mientras una transición los referencia, nunca los inician
+  peticiones sustituidas y se detienen/reciclan al liberarse o apagar.
 
 - Las ranuras de sincronización explícita conservan la sesión de líneas
   temporales con la que se confirmaron tras reiniciar la superficie o retirar

@@ -10,6 +10,27 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Added
 
+- Native GIF/video wallpaper decoding through FFmpeg's libraries
+  (`libavformat`/`libavcodec`/`libavutil`/`libswscale`) behind the small C shim
+  in `crates/lugwall-wallpaper/src/media`: real decoder probing and first frame,
+  natively encoded JPEG posters, bounded per-`(monitor, path)` decoder threads,
+  timestamped immutable BGRA frames, looping and bounded queues. Active
+  transitions receive live media frames without restarting their clocks;
+  decoders stay alive while referenced by an active transition
+  source/destination or the completed top layer and stop after release.
+  `status.player` is `"native"`; `mpvpaper` and external player processes are
+  removed. New `status.runtime` fields report `playback_paths`,
+  `playback_frames_decoded`, `playback_frames_presented`,
+  `playback_frames_dropped`, `playback_errors` and matching counters.
+- `lugwall-cpu` crate: cover-fit scaling and the complete CPU transition pixel
+  engine (all effects, blur preparation, live frame swap, exact circle mask)
+  moved out of `lugwall-wallpaper`. Shared `Effect`/`Easing`/`Direction`/
+  `TransitionSpec` types live once in `lugwall-core::render` for both CPU and
+  GPU backends.
+- Real GIF/MP4 fixture tests for native probing, first-frame/poster generation,
+  transitions with live media, rapid switching with animated media,
+  multi-monitor concurrent playback and decoder reference lifetime; the existing
+  A–H deterministic concurrency suite remains green.
 - Concurrent wallpaper transition engine: per-output ordered admission,
   multiple independently advancing transitions on the same output (bounded at
   16 active and 64 pending), immutable source/destination snapshots, elapsed-time
@@ -19,16 +40,16 @@ Version 0.2.3 is in the tree but not tagged yet.
   output and prevents older transitions from overwriting newer destinations.
 - Additive `status.runtime` diagnostics: per-output sequence counters,
   active/pending counts, presented workspace/wallpaper/sequence, frame-callback
-  readiness, player path, active render-target count, lifecycle counters and
-  per-transition progress/identity/frame-interval data.
+  readiness, playback paths/frame counters, active render-target count,
+  lifecycle counters and per-transition progress/identity/frame-interval data.
 - Bounded asynchronous media preparation (`PrepService`, four workers, queue cap
   128) with identity-tagged results, off the paint thread; a transition's source
   and destination media stay alive across cache eviction.
 - Per-output Wayland frame-callback pacing with a 50 ms fallback and non-blocking
-  SHM/DMA-BUF slot acquisition with explicit 2 ms retry scheduling; media/player
-  lifecycle is independent from transitions, with deferred player stop while an
-  active transition references the playing path and off-thread `mpvpaper`
-  reaping.
+  SHM/DMA-BUF slot acquisition with explicit 2 ms retry scheduling; native media
+  lifecycle is independent from transitions, with decoder sessions kept while an
+  active transition references the media path and workers reaped off the paint
+  thread.
 - Mandatory deterministic concurrency tests A–H (4→3→4, rapid traversal,
   independent clocks, reverse preparation completion, repeated alternation,
   mixed media, multi-monitor isolation, stress with backpressure) and an
@@ -96,6 +117,11 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Changed
 
+- The `live` feature (Wayland layer-shell) no longer implies `gpu` (Vulkan); CPU
+  presentation via `wl_shm` works with `--features live`. Packaged builds use
+  `--features live,gpu`. Building from source now requires `pkg-config` and the
+  FFmpeg development libraries; the Arch packages depend on `ffmpeg` at runtime
+  and no longer list `mpvpaper`.
 - Workspace events are captured at ingestion as immutable sequence-tagged
   snapshots (workspace id, output, timestamp) and submitted directly to the
   engine; a delayed active-workspace query can no longer replace the event's
@@ -106,8 +132,8 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 - **Breaking:** the project was renamed from Wallflux to Lugwall. Every active
   identifier and path changed with it: the workspace crates are now
-  `lugwall-core`, `lugwall-colors`, `lugwall-wallpaper`, `lugwall-gpu` and
-  `lugwall`; the binary and CLI are `lugwall`; configuration, cache and runtime
+  `lugwall-core`, `lugwall-cpu`, `lugwall-colors`, `lugwall-wallpaper`,
+  `lugwall-gpu` and `lugwall`; the binary and CLI are `lugwall`; configuration, cache and runtime
   paths use `lugwall` (`~/.config/lugwall`, `~/.cache/lugwall`,
   `$XDG_RUNTIME_DIR/lugwall/lugwall.sock`); environment variables use the
   `LUGWALL_*` prefix; and the user unit and Arch packages are `lugwall.service`,
@@ -125,10 +151,11 @@ Version 0.2.3 is in the tree but not tagged yet.
 - `[wallpaper] transition` is the animation of every paint again: an explicit
   `set`, a preview and a workspace switch. The `switch_transition` key added in
   0.2.2 has been removed; `transition: "none"` still snaps.
-- `lugwall-wallpaper` now renders through a backend-neutral `FrameRenderer`
-  trait (CPU reference and GPU adapter) and shares transition input frames
-  zero-copy. The packaged `live` feature enables GPU support; CPU-only builds
-  remain available and `graphics.backend` changes require a daemon restart
+- `lugwall-wallpaper` renders through a backend-neutral `FrameRenderer` trait
+  with a CPU adapter over `lugwall-cpu` and an optional GPU adapter over
+  `lugwall-gpu`; transition input frames are shared zero-copy and live media
+  frames update active transitions. Packaged builds use `live,gpu`; CPU-only
+  builds remain available and `graphics.backend` changes require a daemon restart
   (`daemon.reload` keeps the running renderer).
 - `lugwall status` prints the selected graphics backend and presentation
   method; `--json` and the `status` IPC reply include the full `graphics`
@@ -143,6 +170,9 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Removed
 
+- External `mpvpaper` playback and poster extraction through an `ffmpeg`
+  subprocess for wallpapers; both are replaced by the native FFmpeg media
+  decoder in `lugwall-wallpaper`.
 - The classic `hyprland.conf` example. Hyprland 0.5x uses the Lua config, and
   `hypr_lua.lua` replaces it.
 
@@ -167,6 +197,16 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Fixed
 
+- Every started transition now renders its own animation frames independently,
+  including transitions hidden below a newer opaque layer. Previously only the
+  highest-sequence transition produced frames while older active transitions
+  merely advanced elapsed time and were marked completed, so their animation
+  work was silently skipped. Occluded transitions now render their terminal
+  frame before release, transition source snapshots come from the previously
+  activated destination, and `status.runtime` reports rendered, composited,
+  occluded and presented frame counts plus terminal-frame state so the three
+  paths are distinguishable. Circle rendering uses exact row-interval copies
+  (same mask as the GPU shader) so rapid concurrent transitions stay responsive.
 - Workspace switches now use the live transition effect, easing and duration
   selected at runtime (for example `circle` from Quickshell) instead of falling
   back to config-file defaults when no `[wallpaper]` entry is present.
@@ -175,8 +215,9 @@ Version 0.2.3 is in the tree but not tagged yet.
   with the last workspace's wallpaper instead of a stale destination. Running
   transitions are never cancelled or reset by newer events; preparation
   failures keep the previous display and never attach another workspace's
-  media; re-assert cuts no longer interrupt an active animation; and video/GIF
-  players are not stopped prematurely during a transition or left orphaned.
+  media; re-assert cuts no longer interrupt an active animation; native GIF/video
+  decoders remain alive while a transition references them, are never started by
+  superseded requests, and stop/reap after release or shutdown.
 
 - Explicit-sync slots now retain the timeline session they were committed on
   across surface resets and GPU-slot retirement; old slots are never checked

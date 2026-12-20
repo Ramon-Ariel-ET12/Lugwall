@@ -290,18 +290,24 @@ Consulta [Limitaciones](../../reference/limitations/).
 
 ## Fondos animados
 
-Los fondos GIF y de vídeo se entregan a `mpvpaper`, una instancia por monitor.
-Lugwall no decodifica vídeo por sí mismo. Un fotograma póster une el cambio y la
-paleta se extrae de ese póster (o de la imagen estática).
-
-Sin `mpvpaper`, una asignación animada se informa como error del motor de fondos;
-las imágenes estáticas no se ven afectadas.
+Los fondos GIF y de vídeo los decodifica nativamente Lugwall con las bibliotecas
+de FFmpeg; no se lanza ningún proceso reproductor externo. Un hilo decodificador
+acotado por `(monitor, ruta)` activo produce fotogramas inmutables con marca de
+tiempo, entra al mismo compositor concurrente de transiciones que las imágenes
+estáticas y repite en bucle al llegar al final. Los medios animados siguen
+decodificándose mientras una transición activa los referencia como origen o
+destino, y se detienen al liberarse. La paleta muestrea un póster codificado
+nativamente (o la imagen estática). `lugwall status --json` informa
+`"player": "native"` y `runtime.outputs.<monitor>.playback_paths` /
+`playback_frames_decoded/presented/dropped/errors`. El audio del vídeo no se
+reproduce.
 
 ## Modo degradado
 
 Una compilación sin la característica `live`, o una sesión sin un compositor
-compatible, sigue guardando asignaciones, generando paletas y renderizando
-plantillas, pero nada llega a la pantalla. `lugwall status` informa
+compatible, sigue guardando asignaciones, sondeando/preparando medios de forma
+nativa, generando paletas y renderizando plantillas, pero nada llega a la
+pantalla. `lugwall status` informa
 `degraded: true` y nombra el backend del fondo; el bloque `graphics` informa el
 renderizador seleccionado y el método de presentación (por ejemplo `headless` o
 `headless (gpu readback)`).

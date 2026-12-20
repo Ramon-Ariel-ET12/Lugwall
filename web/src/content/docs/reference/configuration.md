@@ -103,13 +103,17 @@ synchronous backend submission add to completion latency. See
 
 `graphics.backend` selects wallpaper rendering and presentation:
 
-- `auto` (default) uses the GPU backend only when hardware rendering **and**
-  DMA-BUF presentation without a CPU round trip are available. Otherwise it uses the CPU
-  backend and records why in `lugwall status --json` (`graphics.fallback_reason`).
+- `auto` (default) uses the GPU backend only when the binary was built with
+  the `gpu` feature, hardware rendering is available **and** DMA-BUF presentation
+  works without a CPU round trip. Otherwise it uses the CPU backend and records
+  why in `lugwall status --json` (`graphics.fallback_reason`).
 - `cpu` forces the CPU renderer and never initializes Vulkan.
-- `gpu` requires a hardware GPU; initialization failure is a startup error.
-  When the compositor shares no usable DMA-BUF format it still renders on the
-  GPU and presents through `wl_shm` readback, reported in `graphics.presentation`.
+- `gpu` requires a build with the `gpu` feature and a hardware GPU;
+  initialization failure is a startup error. When the compositor shares no
+  usable DMA-BUF format it still renders on the GPU and presents through
+  `wl_shm` readback, reported in `graphics.presentation`. A build with only
+  `--features live` presents CPU frames through `wl_shm`; packaged builds use
+  `live,gpu`.
 
 Palette extraction and image decoding stay on the CPU for both backends. The
 graphics backend is chosen when the daemon starts; `lugwall reload` does not

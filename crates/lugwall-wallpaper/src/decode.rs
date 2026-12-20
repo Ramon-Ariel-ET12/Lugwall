@@ -23,9 +23,11 @@ pub enum DecodeError {
     TooLarge { path: String, pixels: u64 },
 }
 
-/// True when `path` should be handed to the external player (GIF or video).
+/// True when the native decoder sees more than one frame (GIF/video/animated
+/// image). Nonexistent paths fall back to the extension hint for pure unit
+/// classification tests; real files are probed through the decoder.
 pub fn is_animated(path: &str) -> bool {
-    lugwall_core::is_animated_media(Path::new(path))
+    crate::media::is_animated(Path::new(path))
 }
 
 /// Decoded still image in the compositor's byte order: ARGB8888
@@ -43,29 +45,13 @@ pub struct Decoded {
 }
 
 /// Max decoded pixels (prevents accidental multi-hundred-megapixel decodes).
-pub const MAX_PIXELS: u64 = 64_000_000;
+pub const MAX_PIXELS: u64 = lugwall_core::render::MAX_FRAME_PIXELS;
 /// Max encoded image bytes read into memory.
 pub const MAX_ENCODED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Checked frame byte count for any backend. Rejects zero and absurd sizes.
 pub(crate) fn checked_frame_bytes(width: u32, height: u32) -> Result<usize, String> {
-    if width == 0 || height == 0 {
-        return Err(format!("invalid frame size {width}x{height}"));
-    }
-    let pixels = u64::from(width)
-        .checked_mul(u64::from(height))
-        .ok_or_else(|| "frame dimensions overflow".to_string())?;
-    if pixels > MAX_PIXELS {
-        return Err(format!(
-            "frame {width}x{height} exceeds the {MAX_PIXELS}-pixel limit"
-        ));
-    }
-    usize::try_from(
-        pixels
-            .checked_mul(4)
-            .ok_or_else(|| "frame bytes overflow".to_string())?,
-    )
-    .map_err(|_| "frame bytes do not fit in memory".to_string())
+    lugwall_core::render::checked_frame_bytes(width, height)
 }
 
 /// Validate a still image without decoding its pixels: the file must be
@@ -229,80 +215,9 @@ fn to_backend_order(bytes: &mut [u8]) {
 }
 
 /// Scale `src` to fill `dst_w`×`dst_h` exactly (cover): resize so the smaller
-/// ratio covers, then center-crop. Returns RGBA bytes.
+/// ratio covers, then center-crop. Delegates pixel work to the CPU backend.
 pub fn cover_fit(src: &Decoded, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let filter = if dst_w >= src.width || dst_h >= src.height {
-        // Lanczos3 keeps detail when a small wallpaper is scaled up to a large
-        // output; bilinear visibly softens it.
-        image::imageops::FilterType::Lanczos3
-    } else {
-        image::imageops::FilterType::Triangle
-    };
-    cover_fit_with(src, dst_w, dst_h, filter)
-}
-
-/// Cover-fit with an explicit resize filter.
-fn cover_fit_with(
-    src: &Decoded,
-    dst_w: u32,
-    dst_h: u32,
-    filter: image::imageops::FilterType,
-) -> Vec<u8> {
-    if dst_w == 0 || dst_h == 0 {
-        return Vec::new();
-    }
-    let Ok(out_bytes) = checked_frame_bytes(dst_w, dst_h) else {
-        return Vec::new();
-    };
-    if src.width == 0 || src.height == 0 {
-        return vec![0; out_bytes];
-    }
-    let Some(src_bytes) = checked_frame_bytes(src.width, src.height).ok() else {
-        return Vec::new();
-    };
-    if src.width != dst_w || src.height != dst_h {
-        // Validate the decoded buffer before `RgbaImage::from_raw` can panic.
-        if src.rgba.len() != src_bytes {
-            return Vec::new();
-        }
-    }
-    // Native resolution (the common case for a 1080p wallpaper on a 1080p
-    // output): copy the pixels. Resampling an identity transform through
-    // Lanczos3 was the most expensive step of a switch — it allocated ~48 MB of
-    // float intermediates per frame and left the allocator holding them.
-    if src.width == dst_w && src.height == dst_h {
-        return src.rgba.clone();
-    }
-    let img: image::RgbaImage =
-        match image::RgbaImage::from_raw(src.width, src.height, src.rgba.clone()) {
-            Some(img) => img,
-            None => return Vec::new(),
-        };
-    // Crop the source to the target aspect ratio first, then resize that view
-    // straight to the target: one resize instead of resize-then-crop (which
-    // produced a full intermediate image and a second full-frame copy).
-    let scale = (dst_w as f64 / src.width as f64).max(dst_h as f64 / src.height as f64);
-    let crop_w = ((dst_w as f64 / scale).round() as u32).clamp(1, src.width);
-    let crop_h = ((dst_h as f64 / scale).round() as u32).clamp(1, src.height);
-    let x = (src.width - crop_w) / 2;
-    let y = (src.height - crop_h) / 2;
-    // `imageops::resize` needs an owned view (a `SubImage` does not implement
-    // `GenericImageView` in this `image` version), so the crop is materialised.
-    // `SubImage` derefs to `SubImageInner`, which implements
-    // `GenericImageView`; resizing the view avoids materialising the crop
-    // (one full-frame copy per non-native fit).
-    let cropped = image::imageops::crop_imm(&img, x, y, crop_w, crop_h);
-    let out = image::imageops::resize(&*cropped, dst_w, dst_h, filter).into_raw();
-    if dst_w > src.width || dst_h > src.height {
-        // A Lanczos upscale works on f32 buffers (~24 MB at 1080p). The
-        // allocator keeps those pages resident, which showed up as ~50 MB per
-        // wallpaper in the daemon's RSS. Hand them back once the frame exists.
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        unsafe {
-            libc::malloc_trim(0)
-        };
-    }
-    out
+    lugwall_cpu::cover_fit_bgra(&src.rgba, src.width, src.height, dst_w, dst_h)
 }
 
 #[cfg(test)]

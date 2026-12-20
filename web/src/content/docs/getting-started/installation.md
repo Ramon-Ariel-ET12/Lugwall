@@ -27,13 +27,13 @@ Both provide and conflict with `lugwall`. Either one installs:
 | `/usr/share/doc/lugwall/`, `/usr/share/licenses/lugwall/` | docs and MIT license |
 
 :::note
-Optional dependencies: `mpvpaper` (animated wallpapers), `ffmpeg` (a video's
-first frame for the palette), `hyprland` (workspace-aware repaints), and the
-Vulkan loader plus a driver such as `vulkan-radeon`, `vulkan-intel` or
+`ffmpeg` is a runtime dependency: GIF and video wallpapers are decoded natively
+through the FFmpeg libraries inside the daemon; no `mpvpaper` or external player
+process is used. Optional dependencies: `hyprland` (workspace-aware repaints) and
+the Vulkan loader plus a driver such as `vulkan-radeon`, `vulkan-intel` or
 `vulkan-nouveau` (hardware acceleration, listed under `optdepends`). A missing
-tool only disables that step or falls back to CPU and is reported; the exception
-is an explicit `graphics.backend = "gpu"` selection, which fails at startup if
-Vulkan is unavailable, and an animated assignment, which requires `mpvpaper`.
+Vulkan driver falls back to CPU and is reported; an explicit
+`graphics.backend = "gpu"` selection fails at startup if Vulkan is unavailable.
 :::
 
 :::caution
@@ -57,17 +57,22 @@ packages on every push.
 
 ## From source
 
-Requirements: Rust **1.88+**. No system Wayland or Vulkan library is linked at
-build time: `wayland-client` uses its pure-Rust backend and the GPU backend
-(`ash`) loads `libvulkan.so.1` dynamically at runtime, so the `live` feature
-needs only libc/libgcc at runtime (plus a Vulkan loader and driver for GPU
-acceleration; absent Vulkan falls back to CPU in `auto` mode).
+Requirements: Rust **1.88+**, `pkg-config` and the FFmpeg development libraries
+(`libavformat`, `libavcodec`, `libavutil`, `libswscale`); native GIF/video
+decoding links them. On Arch install `ffmpeg`; on Debian/Ubuntu install
+`libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`. No system Wayland
+or Vulkan library is linked at build time: `wayland-client` uses its pure-Rust
+backend and the GPU backend (`ash`) loads `libvulkan.so.1` dynamically at
+runtime, so runtime needs libc/libgcc plus `ffmpeg` (FFmpeg shared libraries),
+and optionally a Vulkan loader and driver for GPU acceleration; absent Vulkan
+falls back to CPU in `auto` mode.
 
 ```bash
-cargo build --workspace                     # single executable, degraded-capable
-cargo build -p lugwall --features live     # + live layer-shell and GPU backends
-cargo build -p lugwall --features gpu      # + GPU renderer only (headless)
-cargo test --workspace --all-features       # also compiles the live/GPU backends
+cargo build --workspace                        # single executable, degraded-capable
+cargo build -p lugwall --features live         # + live layer-shell, CPU presentation
+cargo build -p lugwall --features live,gpu     # + GPU renderer (packaged build)
+cargo build -p lugwall --features gpu          # + GPU renderer only (headless)
+cargo test --workspace --all-features          # also compiles the live/GPU backends
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```

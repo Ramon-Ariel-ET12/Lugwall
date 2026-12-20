@@ -42,7 +42,7 @@ reciente al más antiguo.
         { label: 'Corregido', tone: 'fixed' },
       ],
       summary:
-        'Aceleración GPU con shaders Vulkan y presentación DMA-BUF, nuevas transiciones y suavizado, ajuste de backend gráfico y diagnóstico en status, cancelación de pintados por monitor y un solo pintado por cambio de espacio.',
+        'Reproducción multimedia nativa con FFmpeg y transiciones ordenadas concurrentes, aceleración GPU con shaders Vulkan y presentación DMA-BUF, nuevo crate lugwall-cpu y contrato de render compartido, diagnóstico por salida y ajuste de backend gráfico.',
       href: 'changelog/',
     },
     {
@@ -142,9 +142,9 @@ lugwall status
 ```
 
 Los píxeles en vivo necesitan Hyprland (u otro compositor wlroots con layer-shell).
-Los fondos animados necesitan `mpvpaper`; el primer fotograma de un vídeo necesita
-`ffmpeg`; la aceleración GPU necesita un cargador Vulkan y un controlador de
-hardware. Todo lo demás funciona sin ellos. Las fronteras conocidas están en
+Los fondos animados GIF/vídeo se decodifican nativamente con las bibliotecas de
+FFmpeg (sin proceso `mpvpaper`); la aceleración GPU necesita un cargador Vulkan y
+un controlador de hardware. Todo lo demás funciona sin ellos. Las fronteras conocidas están en
 [Limitaciones](./reference/limitations/).
 
 Siguiente: [instalar Lugwall](./getting-started/installation/) y después seguir el

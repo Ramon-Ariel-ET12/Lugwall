@@ -21,10 +21,9 @@ license=('MIT')
 depends=(
   'glibc'
   'libgcc'
+  'ffmpeg'
 )
 optdepends=(
-  'mpvpaper: animated (GIF/video) wallpapers'
-  'ffmpeg: first frame of a video wallpaper, for the palette'
   'hyprland: workspace-aware repaints'
   'vulkan-icd-loader: Vulkan loader (optional; CPU fallback works without it)'
   'vulkan-radeon: hardware-accelerated rendering on AMD GPUs'
@@ -32,7 +31,7 @@ optdepends=(
   'vulkan-nouveau: hardware-accelerated rendering on NVIDIA GPUs (open driver)'
   'nvidia-utils: hardware-accelerated rendering on NVIDIA GPUs (proprietary driver)'
 )
-makedepends=('cargo' 'rust' 'git')
+makedepends=('cargo' 'rust' 'git' 'ffmpeg')
 provides=('lugwall')
 conflicts=('lugwall' 'lugwall-bin')
 install=lugwall.install
@@ -58,7 +57,7 @@ build() {
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/usr/src/lugwall"
   # The daemon needs the `live` feature: without it, it runs degraded
   # (assignments, palettes and templates work; no pixels reach the screen).
-  cargo build --release --locked -p lugwall --features live
+  cargo build --release --locked -p lugwall --features live,gpu
 }
 
 check() {
@@ -66,7 +65,7 @@ check() {
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/usr/src/lugwall"
   # The tests sandbox themselves (temp HOME/XDG dirs, stub PATH): no compositor,
   # display or network is needed.
-  cargo test --release --locked --workspace --features lugwall/live
+  cargo test --release --locked --workspace --features lugwall/live,lugwall/gpu
 }
 
 package() {

@@ -1,9 +1,8 @@
-//! Media classification shared by the engines.
+//! Media classification hints shared by the engines.
 //!
-//! The wallpaper engine presents GIFs and videos through the external player;
-//! the color engine takes the first frame of either. Keeping the extension
-//! table in one place means both engines agree on what a "video" is without
-//! depending on each other.
+//! The wallpaper engine performs its own native decoder probe to decide whether
+//! media is animated and which frames it contains; extension hints are used for
+//! missing paths and for the palette engine's direct video sampling.
 
 use std::path::Path;
 
@@ -12,11 +11,11 @@ use std::path::Path;
 pub enum MediaKind {
     /// A still image (PNG, JPEG, …).
     Image,
-    /// An animated GIF: played as-is by the wallpaper engine, first frame by
-    /// the color engine.
+    /// An animated GIF: decoded natively by the wallpaper engine; the first
+    /// frame is used for palettes.
     Gif,
-    /// A video file: played by the wallpaper engine, first frame (via `ffmpeg`)
-    /// by the color engine.
+    /// A video container: decoded natively by the wallpaper engine; the palette
+    /// engine can sample a first frame for direct CLI generation.
     Video,
 }
 
@@ -39,7 +38,7 @@ pub fn media_kind(path: &Path) -> MediaKind {
     }
 }
 
-/// True when the wallpaper engine must hand this file to the external player.
+/// Extension-based animated hint used when no native probe is available.
 pub fn is_animated_media(path: &Path) -> bool {
     !matches!(media_kind(path), MediaKind::Image)
 }

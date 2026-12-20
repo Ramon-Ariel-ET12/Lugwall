@@ -85,7 +85,8 @@ fn main() {
         tr.prepare().expect("prepare");
         let mut out = runtime.renderer.create_target(w, h).expect("target");
         for step in 1..=6 {
-            tr.render(&mut out, step as f64 / 6.0).expect("render");
+            tr.render(&mut out, &old, &new, step as f64 / 6.0)
+                .expect("render");
             runtime
                 .backend
                 .present_frame(&monitor, &out, w, h)

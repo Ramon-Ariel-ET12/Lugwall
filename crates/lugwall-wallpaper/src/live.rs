@@ -23,8 +23,11 @@
 
 use std::collections::HashMap;
 use std::os::unix::io::{AsFd, AsRawFd};
+#[cfg(feature = "gpu")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use wayland_client::{
@@ -565,7 +568,7 @@ mod drm_syncobj {
                 ));
             }
             // Vulkan/DRM do not guarantee FD_CLOEXEC on returned descriptors;
-            // child hooks/ffmpeg/mpvpaper must not inherit the syncobj fd.
+            // spawned helper processes must not inherit the syncobj fd.
             let rc = unsafe { libc::fcntl(req.fd, libc::F_SETFD, libc::FD_CLOEXEC) };
             if rc < 0 {
                 let err = last_error();
@@ -1171,6 +1174,9 @@ impl Live {
 
     /// Drop the GPU presentation integration and every per-output sync/DMA-BUF
     /// object (used when the engine falls back to CPU frames).
+    #[cfg(not(feature = "gpu"))]
+    fn detach_gpu(&mut self) {}
+
     #[cfg(feature = "gpu")]
     fn detach_gpu(&mut self) {
         let any_gpu = self.gpu.is_some()
@@ -1537,6 +1543,7 @@ impl Live {
     /// Bounded wayland roundtrip: equivalent to `EventQueue::roundtrip` but
     /// uses `wl_display.sync` plus a poll deadline, so a wedged compositor
     /// cannot block the paint thread indefinitely.
+    #[cfg(feature = "gpu")]
     fn roundtrip_until(&mut self, deadline: Instant) -> Result<(), String> {
         self.state.roundtrip_done = false;
         let _callback = self.conn.display().sync(&self.qh, ());
@@ -2322,7 +2329,7 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for State {
 
 impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, SlotTag> for State {
     fn event(
-        state: &mut Self,
+        _state: &mut Self,
         _: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
         event: zwp_linux_buffer_params_v1::Event,
         _: &SlotTag,
@@ -2332,7 +2339,7 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, SlotTag> for S
         if matches!(event, zwp_linux_buffer_params_v1::Event::Failed) {
             #[cfg(feature = "gpu")]
             {
-                state.gpu_import_failed = true;
+                _state.gpu_import_failed = true;
             }
         }
     }

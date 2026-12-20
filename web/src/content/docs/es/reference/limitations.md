@@ -20,20 +20,26 @@ plan; es la frontera actual.
   eventos `focusedmon`/`workspace`/`moveworkspace`/`monitor*`/`createworkspace`.
   En otro compositor, asigna por monitor/espacio explícitamente (`lugwall set`) y
   se mantendrán aplicados; solo se pierde el cambio automático.
-- **Los fondos animados necesitan `mpvpaper`.** Lugwall no decodifica vídeo: entrega
-  el archivo al reproductor, una instancia por monitor, y une el cambio con un
-  fotograma póster. Sin `mpvpaper`, una asignación animada es un error informado
-  por el motor de fondos (los fondos estáticos no se ven afectados).
-- **El primer fotograma de un vídeo necesita `ffmpeg`.** Solo para la paleta. Sin
-  él, no se pueden extraer los colores de un vídeo (el error nombra `ffmpeg`); los
-  GIF se decodifican internamente y no necesitan nada.
+- **Los fondos animados se decodifican nativamente, solo vídeo.** Los fondos GIF
+  y de vídeo los decodifica Lugwall con las bibliotecas de FFmpeg dentro del
+  demonio; no se lanza `mpvpaper` ni otro proceso reproductor externo, y el
+  paquete `ffmpeg` del sistema aporta las bibliotecas compartidas. El audio no se
+  reproduce; la pista de vídeo se repite en bucle. Un fallo del decodificador
+  mantiene el último fotograma válido e incrementa
+  `runtime.outputs.<monitor>.playback_errors` sin detener los relojes de
+  transición.
+- **El muestreo directo de vídeo para paletas sigue usando `ffmpeg`.** Las cadenas
+  de paleta/tema del demonio muestrean el póster decodificado nativamente, pero
+  `lugwall palette generate` sobre un archivo de vídeo ejecuta el `ffmpeg`
+  opcional (límite de 15 s) para extraer su primer fotograma; los GIF e imágenes se
+  decodifican con el crate `image`.
 
 ## Aceleración por hardware
 
 - **El renderizado GPU necesita un cargador de Vulkan y un controlador de
-  hardware.** La compilación empaquetada incluye el backend GPU;
-  `graphics.backend = "cpu"` nunca lo inicializa, y una compilación sin las
-  características `live`/`gpu` se queda solo en CPU. Los rasterizadores por
+  hardware.** La compilación empaquetada incluye la característica `gpu` junto con
+  `live`; `graphics.backend = "cpu"` nunca lo inicializa, y una compilación solo
+  con `live` se queda en CPU. Los rasterizadores por
   software (`llvmpipe`/`lavapipe`) se rechazan; si faltan controlador,
   dispositivo o cargador de Vulkan, `auto` vuelve a CPU (con un motivo) y `gpu`
   falla el arranque con un error claro.
@@ -104,10 +110,10 @@ plan; es la frontera actual.
   de la CLI es el punto en el que informa un error de transporte aunque el demonio
   siga trabajando.
 - **El apagado detiene primero el hilo de pintado.** Un `daemon.quit`/SIGTERM
-  activa una señal de parada, cancela los hooks y ffmpeg activos, espera hasta
+  activa una señal de parada, cancela los hooks y ayudantes activos, espera hasta
   6 s a un pintado en curso (el tiempo de espera del fence Vulkan es 5 s) y
-  después detiene los reproductores externos; un
-  pintado bloqueado se omite, así que no queda ningún reproductor huérfano. El socket se enlaza antes del primer
+  después detiene los decodificadores de reproducción nativos y recicla sus
+  hilos; un pintado bloqueado se omite. El socket se enlaza antes del primer
   pintado, pero `lugwall daemon run` publica la disponibilidad solo después de que
   terminen la paleta y el pintado iniciales (con un límite de 10 s); una cadena más
   lenta continúa en segundo plano.
@@ -141,7 +147,7 @@ plan; es la frontera actual.
 - El comportamiento en vivo del backend layer-shell (píxeles reales) no puede
   cubrirse con la suite hermética: necesita un compositor en ejecución. Se
   verificó manualmente en Hyprland 0.57.2 / AMD RADV: pintado CPU por `wl_shm`,
-  transiciones, cambio por espacio de trabajo, reproducción de vídeo con
-  `mpvpaper`, y la ruta GPU DMA-BUF con sincronización explícita
+  transiciones, cambio por espacio de trabajo, reproducción nativa de vídeo
+  durante transiciones, y la ruta GPU DMA-BUF con sincronización explícita
   (`examples/live_gpu_smoke.rs`, que afirma el modo de presentación
   seleccionado, y el bloque `graphics` del estado del demonio).

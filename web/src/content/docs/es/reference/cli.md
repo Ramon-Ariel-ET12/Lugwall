@@ -96,8 +96,8 @@ lugwall events [--event palette.changed]
 
 Por qué existe un proceso separado: el fondo debe sobrevivir al comando que lo
 estableció, animar sus transiciones, poseer una superficie layer-shell por salida
-en el hilo que las creó y mantener los hijos de `mpvpaper`. Todo lo demás se
-ejecuta en tu proceso. Solo hay un ejecutable: el demonio es `lugwall` ejecutándose
+en el hilo que las creó y mantener los hilos decodificadores nativos de
+reproducción. Todo lo demás se ejecuta en tu proceso. Solo hay un ejecutable: el demonio es `lugwall` ejecutándose
 en su modo oculto `__daemon`, así que el proceso sigue siendo identificable
 —`pgrep -af 'lugwall __daemon'`, `systemctl --user status lugwall`—. Ese modo
 interno solo acepta opciones de transporte (`--foreground`, `--socket`,

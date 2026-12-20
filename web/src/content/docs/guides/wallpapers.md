@@ -271,17 +271,20 @@ stay applied; only automatic following is lost. See
 
 ## Animated wallpapers
 
-GIF and video assignments are handed to `mpvpaper`, one instance per monitor.
-Lugwall does not decode video itself. A poster frame bridges the switch, and
-the palette is extracted from that poster (or the still image).
-
-Without `mpvpaper`, an animated assignment is reported as a wallpaper error;
-still wallpapers are unaffected.
+GIF and video assignments are decoded natively by Lugwall through FFmpeg's
+libraries; no external player process is started. A bounded decoder thread per
+active `(monitor, path)` produces timestamped immutable frames, enters the same
+concurrent transition compositor as stills, and loops when it reaches the end.
+Animated media keeps decoding while an active transition references it as a
+source or destination, and stops after release. The palette samples a natively
+encoded poster frame (or the still image). `lugwall status --json` reports
+`"player": "native"` and `runtime.outputs.<monitor>.playback_paths` /
+`playback_frames_decoded/presented/dropped/errors`. Video audio is not played.
 
 ## Degraded mode
 
 A build without the `live` feature, or a session without a supported compositor,
-still stores assignments, generates palettes and renders templates — nothing
-reaches the screen. `lugwall status` reports `degraded: true` and names the
+still stores assignments, probes/prepares media natively, generates palettes and
+renders templates — nothing reaches the screen. `lugwall status` reports `degraded: true` and names the
 wallpaper backend; the `graphics` block reports the selected renderer and
 presentation method (for example `headless` or `headless (gpu readback)`).

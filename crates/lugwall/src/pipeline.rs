@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lugwall_colors::{Palette, RequestedMode, Source};
 use lugwall_core::{Config, EasingKind, TransitionKind};
-use lugwall_wallpaper::player::MpvpaperPlayer;
+use lugwall_wallpaper::player::NativePlayer;
 use lugwall_wallpaper::transition::{Easing, Effect};
 use lugwall_wallpaper::{
     watch::Switch, Engine, EngineDiagnostics, EngineEvent, PaintRequest, RequestKind, RequestState,
@@ -124,7 +124,7 @@ enum Job {
     /// Reconcile monitors/active workspaces after hotplug or reload.
     Reconcile,
     /// Shutdown: stop after the job that is running, so no paint can start
-    /// after the players were stopped (which would orphan a player).
+    /// after native playback sessions were stopped.
     Stop,
 }
 
@@ -160,7 +160,7 @@ struct Inner {
     /// Last reported compositor availability, to publish transitions only.
     backend_was_degraded: AtomicBool,
     /// The worker thread, observed on shutdown so it does not paint after the
-    /// players were stopped (which would orphan one).
+    /// native playback decoders were stopped.
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Dedicated presentation owner: the only thread that steps the engine,
     /// advances transitions and calls the Wayland/GPU backend.
@@ -223,7 +223,7 @@ impl Pipeline {
             Engine::open_with_graphics(
                 &config.wallpapers_dir(),
                 poster_dir.clone(),
-                Arc::new(MpvpaperPlayer::default()),
+                Arc::new(NativePlayer::new()),
                 runtime.backend,
                 runtime.renderer,
                 runtime.info,
@@ -343,9 +343,9 @@ impl Pipeline {
         self.inner.engine.degraded()
     }
 
-    /// Stop the presentation/application threads, then every external player
-    /// (shutdown path). Every transition/request still pending is failed as an
-    /// explicit shutdown exception so no lifecycle entry remains non-terminal.
+    /// Stop the presentation/application threads, then every native playback
+    /// decoder (shutdown path). Every transition/request still pending is
+    /// failed as an explicit shutdown exception so no lifecycle remains open.
     pub fn stop_players(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
         lugwall_core::cancel::request_stop();
@@ -410,7 +410,7 @@ impl Pipeline {
         self.inner.engine.get(monitor, workspace)
     }
 
-    /// Name of the player that animated wallpapers use, when available.
+    /// Name of the native media backend, when available.
     pub fn player_name(&self) -> Option<&'static str> {
         self.inner.engine.player_name()
     }

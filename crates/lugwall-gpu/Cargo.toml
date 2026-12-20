@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 ash.workspace = true
 libc.workspace = true
+lugwall-core = { path = "../lugwall-core" }
 thiserror.workspace = true
 
 [build-dependencies]

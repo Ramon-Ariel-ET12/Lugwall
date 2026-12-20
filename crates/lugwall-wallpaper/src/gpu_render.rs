@@ -22,6 +22,10 @@ impl GpuRenderer {
 }
 
 struct GpuJob {
+    gpu: vg::Gpu,
+    old: vg::Texture,
+    new: vg::Texture,
+    spec: vg::TransitionSpec,
     transition: vg::Transition,
 }
 
@@ -31,44 +35,31 @@ impl FrameTransition for GpuJob {
         Ok(())
     }
 
-    fn render(&mut self, out: &mut Frame, progress: f64) -> Result<(), RenderError> {
+    fn render(
+        &mut self,
+        out: &mut Frame,
+        old: &Frame,
+        new: &Frame,
+        progress: f64,
+    ) -> Result<(), RenderError> {
         let Frame::Gpu(target) = out else {
             return Err(RenderError::Backend(
                 "GPU transition needs a GPU target".into(),
             ));
         };
+        let (Frame::Gpu(old_tex), Frame::Gpu(new_tex)) = (old, new) else {
+            return Err(RenderError::Backend(
+                "GPU transition needs GPU frames".into(),
+            ));
+        };
+        if !old_tex.same(&self.old) || !new_tex.same(&self.new) {
+            self.old = old_tex.clone();
+            self.new = new_tex.clone();
+            self.transition = vg::Transition::new(&self.gpu, &self.old, &self.new, self.spec)?;
+            self.transition.prepare()?;
+        }
         self.transition.render_into(target, progress)?;
         Ok(())
-    }
-}
-
-fn map_effect(effect: Effect) -> vg::Effect {
-    match effect {
-        Effect::Slide => vg::Effect::Slide,
-        Effect::Fade => vg::Effect::Fade,
-        Effect::Cut => vg::Effect::Cut,
-        Effect::Zoom => vg::Effect::Zoom,
-        Effect::Blur => vg::Effect::Blur,
-        Effect::Wipe => vg::Effect::Wipe,
-        Effect::Circle => vg::Effect::Circle,
-        Effect::Split => vg::Effect::Split,
-    }
-}
-
-fn map_direction(direction: Direction) -> vg::Direction {
-    match direction {
-        Direction::Forward => vg::Direction::Forward,
-        Direction::Backward => vg::Direction::Backward,
-        Direction::Flat => vg::Direction::Flat,
-    }
-}
-
-fn map_easing(easing: Easing) -> vg::Easing {
-    match easing {
-        Easing::Linear => vg::Easing::Linear,
-        Easing::EaseIn => vg::Easing::EaseIn,
-        Easing::EaseOut => vg::Easing::EaseOut,
-        Easing::EaseInOut => vg::Easing::EaseInOut,
     }
 }
 
@@ -114,12 +105,18 @@ impl FrameRenderer for GpuRenderer {
             ));
         };
         let spec = vg::TransitionSpec {
-            effect: map_effect(effect),
-            direction: map_direction(direction),
-            easing: map_easing(easing),
+            effect,
+            direction,
+            easing,
         };
         let transition = vg::Transition::new(&self.gpu, old_tex, new_tex, spec)?;
-        Ok(Box::new(GpuJob { transition }))
+        Ok(Box::new(GpuJob {
+            gpu: self.gpu.clone(),
+            old: old_tex.clone(),
+            new: new_tex.clone(),
+            spec,
+            transition,
+        }))
     }
 
     fn frame_bytes(&self, frame: &Frame) -> Result<Vec<u8>, RenderError> {

@@ -14,8 +14,10 @@ las plantillas.
 El color fuente viene del fondo de pantalla (o de `--color`):
 
 1. Se decodifica el primer fotograma (una imagen estática, el primer fotograma de
-   un GIF o el de un vídeo mediante `ffmpeg`) y se reduce para caber en
-   160×160 píxeles.
+   un GIF o el de un vídeo: los cambios de espacio del demonio muestrean el
+   póster decodificado nativamente por `lugwall-wallpaper`, mientras que el
+   muestreo directo de vídeo de `lugwall palette generate` usa `ffmpeg`) y se
+   reduce para caber en 160×160 píxeles.
 2. Los píxeles con alfa ≥ 128 se agrupan por RGB de 5 bits.
 3. Cada grupo se puntúa por `población × (0,25 + saturación media + bonus de
    luminosidad media)`.

@@ -92,8 +92,8 @@ screen. The workspace watcher and the pipeline worker therefore only signal; the
 never paint directly.
 
 **Consequence.** Shutdown cancels active helpers and waits up to 6 seconds for
-the paint thread (covering the 5 s Vulkan fence timeout), then stops external
-players and seals the event hub with the final `stopping` notice.
+the paint thread (covering the 5 s Vulkan fence timeout), then stops native
+playback decoders and seals the event hub with the final `stopping` notice.
 
 ## Workspaces are sequential, transitions are concurrent
 
@@ -118,11 +118,11 @@ another workspace's media.
 animations advance every tick without waiting for one another; a full active set
 queues prepared requests in order and pending overflow is an explicit counted
 overload error, not an unbounded queue. Preparation uses a bounded worker pool;
-decoding/poster extraction never runs on the paint thread. The daemon has a
-dedicated paint thread and a separate theme-sync thread so palette/template work
-cannot stall animation, and the watcher submits events directly to the engine.
-Post-switch cut re-asserts are deferred until the output has no active
-animation.
+probing, first-frame decode and native poster generation never run on the paint
+thread. The daemon has a dedicated paint thread and a separate theme-sync thread
+so palette/template work cannot stall animation, and the watcher submits events
+directly to the engine. Post-switch cut re-asserts are deferred until the output
+has no active animation.
 
 ## One output compositor with immutable opaque layers
 
@@ -131,11 +131,14 @@ Every transition owns private render state and immutable `Arc<Frame>` source and
 destination snapshots. Layers are ordered by sequence id; because all current
 effects produce full-screen opaque frames, the highest-sequence layer is the
 visible composed frame and exactly one coherent frame is presented per output
-per available compositor callback. A newer transition captures the currently
-presented composite as its source snapshot. `completed_top` records the newest
-completed destination, so a late older completion cannot overwrite a newer
-final wallpaper. Only the visible running transition is rendered per tick; older
-layers continue advancing logically and complete/release independently.
+per available compositor callback. A newer transition captures the immutable
+destination snapshot of the previously activated transition (or seeded image) as
+its source snapshot. `completed_top` records the newest completed destination,
+so a late older completion cannot overwrite a newer final wallpaper. Every due
+transition renders its own frames independently into a private target,
+including occluded layers; the highest-sequence frame is selected for
+composition, occluded frames are counted separately, and each transition still
+generates its terminal frame before release.
 
 **Why.** Letting many transitions each submit fullscreen frames to the same
 surface would race on buffers and let an older final frame win. Opaque top-wins
@@ -146,11 +149,12 @@ keep GPU/CPU resources alive across cache eviction without aliasing.
 
 **Consequence.** Duration remains a timeline target, not a guarantee of physical
 presentation. Final frames are retried on backpressure until accepted or a 5 s
-stall bound fails the transition; intermediate frames can be skipped.
-`FrameRenderer::clone_frame`/private targets are the only snapshot mechanisms;
-shared mutable targets are not allowed. Diagnostics (`status.runtime`) identify
-per-output and per-transition progress, lifecycle, frame counts and frame
-intervals.
+stall bound fails the transition; backpressure never stops independent clocks
+or frame generation. `FrameRenderer::clone_frame`/private targets are the only
+snapshot mechanisms; shared mutable targets are not allowed. Diagnostics
+(`status.runtime`) identify per-output and per-transition progress, lifecycle,
+rendered/composited/occluded/presented frame counts, terminal-frame state and
+frame intervals.
 
 ## Frame callbacks belong to outputs, not transitions
 
@@ -159,30 +163,64 @@ callbacks (tagged with output id, callback sequence and generation). Every
 commit requests a callback before `commit`; the output opens for its next frame
 when the matching `Done` arrives or after a 50 ms fallback. SHM/DMA-BUF slot
 acquisition is non-blocking and reports backpressure; the scheduler retries at an
-explicit 2 ms deadline without sleeping or polling inside the paint path. Media/
-player lifecycle is independent: players start only for the newest committed
-animated destination, stop is deferred while any active transition references
-the playing path, and teardown is reaped off the paint thread.
+explicit 2 ms deadline without sleeping or polling inside the paint path. Media
+lifecycle is reference-driven: one bounded native decoder session exists per
+animated `(output, path)` referenced by an active transition source, active
+transition destination or the completed top layer; unreferenced sessions stop
+and retire workers off the paint thread.
 
 **Why.** A transition must not own or replace callback state: losing or
 attributing a callback across transition churn was a freeze source, and blocking
 on a full slot ring blocked every active transition on that output. Tying
-playback directly to a transition prematurely killed players needed by outgoing
-animations or started stale players for superseded requests.
+playback directly to a completed destination prematurely stopped decoders still
+needed by an outgoing video transition and started stale decoders for superseded
+requests.
 
 **Consequence.** A missed callback or busy slot cannot permanently freeze all
 animations; other outputs continue advancing. GPU/CPU frames remain immutable
 reference-counted snapshots with per-transition targets and deferred removal
-once no presentation or snapshot references them. GPU failures still fall back
-to CPU and record `fallback_reason`.
+once no presentation or snapshot references them. Live video frames update the
+active transition source/destination snapshots without restarting clocks; a lagging
+decoder keeps the last valid frame visible and drops late frames with counters.
+GPU failures still fall back to CPU and record `fallback_reason`.
+
+## Native multimedia inside the wallpaper engine
+
+**Decision.** GIF and video wallpapers are decoded natively through FFmpeg's
+`libavformat`/`libavcodec`/`libavutil`/`libswscale` C libraries, wrapped by a
+small C shim in `crates/lugwall-wallpaper/src/media`. The wallpaper engine owns
+media probe/first frame, native JPEG poster generation, decoder worker threads,
+timestamped immutable BGRA frames and looping. No `mpvpaper` or other external
+player process is spawned; the paint thread only schedules frames.
+
+**Why.** Delegating animation to a separate compositor-level player separated
+the wallpaper from Lugwall's transitions: the old video could stop during a
+switch, the poster and palette depended on an external `ffmpeg` command, and
+playback state did not belong to the engine's resource lifecycle. Native decoding
+lets GIF/video frames enter the same concurrent transition compositor as stills,
+keeps media alive while a transition references it, and makes diagnostics
+report decoded/presented/dropped frames and decoder errors.
+
+**Consequence.** Builds require `pkg-config` and FFmpeg development libraries;
+packages depend on `ffmpeg` at runtime. The FFmpeg ABI is isolated behind
+`ffmpeg_shim.c` with opaque handles and packed BGRA output. A bounded
+`sync_channel(2)` per session plus an engine-side pending frame queue provide
+backpressure; frames that arrive late are dropped rather than delaying animation
+clocks. `status.player` reports `native`; only video frames are played (no audio),
+transitions use the configured effect for animated media too, and direct
+`lugwall palette generate` video sampling keeps its optional `ffmpeg` CLI path.
 
 ## Transitions render, the engine schedules
 
-**Decision.** `transition::Transition` owns per-effect pixel work and shared
-frame inputs; `Engine` owns ordered admission, independent elapsed-time clocks,
-lifecycle completion/release, composition selection, backpressure retries and
-backend presentation. Effects remain enum variants resolved with a `match`, and
-`Transition::prepare` runs effect-specific setup before the clock starts.
+**Decision.** The shared render contract (`Effect`, `Easing`, `Direction`,
+`TransitionSpec`) lives once in `lugwall-core::render`. `lugwall-cpu::Transition`
+owns CPU per-effect pixel work and shared frame inputs; `Engine` owns ordered
+admission, independent elapsed-time clocks, lifecycle completion/release,
+composition selection, backpressure retries and backend presentation. Effects
+remain enum variants resolved with a `match`, and `Transition::prepare` runs
+effect-specific setup before the clock starts. FrameTransition::render receives
+the current immutable source/destination frames every tick so live media
+updates do not restart a transition.
 
 **Why.** Adding an effect should not duplicate admission, pacing, composition or
 Wayland behaviour. Keeping clocks independent of frame count means an occluded or
@@ -197,11 +235,13 @@ output, and `duration_ms` is not an end-to-end display guarantee.
 ## Graphics backends share one pipeline
 
 **Decision.** Rendering is split into a backend-neutral `FrameRenderer` trait
-with two implementations: the CPU reference renderer in `lugwall-wallpaper` and
-an optional GPU renderer in the new `lugwall-gpu` crate, selected at daemon
-startup by `[graphics] backend`. The GPU path uses direct Vulkan via `ash`
-(dynamically loaded at runtime) with headless rendering and `linux-dmabuf`
-presentation; it does not use `wgpu`, EGL or a swapchain.
+implemented by a CPU adapter over the `lugwall-cpu` crate and an optional GPU
+adapter over `lugwall-gpu`, selected at daemon startup by `[graphics] backend`.
+The `live` feature (Wayland layer-shell) and the `gpu` feature (Vulkan) are
+independent; packaged builds enable `live,gpu`, while `live` alone presents CPU
+frames through `wl_shm`. The GPU path uses direct Vulkan via `ash` (dynamically
+loaded at runtime) with headless rendering and `linux-dmabuf` presentation; it
+does not use `wgpu`, EGL or a swapchain.
 
 **Why.** The wayland path must avoid GPU → CPU → GPU round trips, so the renderer
 cannot be independent from presentation: `auto` only selects the GPU when a
@@ -217,11 +257,13 @@ one small module in `live.rs`. Decoding and palette extraction stay on CPU: the
 palette works on a 160 px thumbnail where a transfer costs more than the compute,
 and decoding is the shared input stage.
 
-**Consequence.** CPU and GPU produce the same logical frames; correctness tests
-pin scaling and transition tolerances (at most one 8-bit level difference for
-resampling and float effects, exact endpoints, identical palettes because palette
-extraction is shared CPU code). A GPU render failure switches the engine to CPU
-at runtime, a DMA-BUF failure falls back to `wl_shm` readback per output, and
+**Consequence.** CPU and GPU use the same effect/easing/direction types from
+`lugwall-core` and produce the same logical frames; correctness tests pin scaling
+and transition tolerances (at most one 8-bit level difference for resampling and
+float effects, exact endpoints, identical palettes because palette extraction is
+shared CPU code). `lugwall-cpu` owns the reference effect tests and cover-fit
+implementation. A GPU render failure switches the engine to CPU at runtime, a
+DMA-BUF failure falls back to `wl_shm` readback per output, and
 `graphics.backend` changes require a daemon restart (`daemon.reload` keeps the
 active renderer). Diagnostics are additive on `status.graphics`; existing status
 fields are unchanged. The benchmark examples (`graphics_bench`, `palette_bench`,

@@ -17,7 +17,7 @@ path = "src/bin/lugwall.rs"
 [features]
 # Live layer-shell presentation, forwarded to the wallpaper engine. Enabled by
 # the packaged build; without it the daemon degrades to assignments + colors.
-live = ["lugwall-wallpaper/live", "lugwall-wallpaper/gpu"]
+live = ["lugwall-wallpaper/live"]
 # Explicit GPU-only build (headless GPU rendering/readback).
 gpu = ["lugwall-wallpaper/gpu"]
 

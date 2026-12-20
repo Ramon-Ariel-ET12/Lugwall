@@ -488,8 +488,18 @@ name = "lugwall-core"
 version = "0.2.3"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "toml",
+]
+
+[[package]]
+name = "lugwall-cpu"
+version = "0.2.3"
+dependencies = [
+ "image",
+ "libc",
+ "lugwall-core",
 ]
 
 [[package]]
@@ -498,6 +508,7 @@ version = "0.2.3"
 dependencies = [
  "ash",
  "libc",
+ "lugwall-core",
  "naga",
  "thiserror 1.0.69",
 ]
@@ -506,10 +517,13 @@ dependencies = [
 name = "lugwall-wallpaper"
 version = "0.2.3"
 dependencies = [
+ "cc",
  "image",
  "libc",
  "lugwall-core",
+ "lugwall-cpu",
  "lugwall-gpu",
+ "pkg-config",
  "serde",
  "serde_json",
  "sha2",

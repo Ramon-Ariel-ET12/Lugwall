@@ -301,12 +301,18 @@ impl FrameTransition for MidFailJob {
         self.inner.prepare()
     }
 
-    fn render(&mut self, out: &mut Frame, progress: f64) -> Result<(), RenderError> {
+    fn render(
+        &mut self,
+        out: &mut Frame,
+        old: &Frame,
+        new: &Frame,
+        progress: f64,
+    ) -> Result<(), RenderError> {
         if self.rendered >= 1 {
             return Err(RenderError::Gpu("simulated failure mid-transition".into()));
         }
         self.rendered += 1;
-        self.inner.render(out, progress)
+        self.inner.render(out, old, new, progress)
     }
 }
 

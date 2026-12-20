@@ -295,7 +295,7 @@ enum DaemonSub {
     Restart(DaemonRunArgs),
     /// Ask the running daemon for its version, uptime and engine state
     Status,
-    /// Stop the running daemon and its external players
+    /// Stop the running daemon and its native playback decoders
     Stop,
 }
 

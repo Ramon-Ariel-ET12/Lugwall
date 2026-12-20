@@ -154,7 +154,10 @@ pub enum EngineEvent {
         started_at: Instant,
         completed_at: Instant,
         rendered_frames: u32,
+        composited_frames: u32,
+        occluded_frames: u32,
         presented_frames: u32,
+        terminal_frame_rendered: bool,
         progress: f64,
     },
     TransitionFailed {
@@ -216,9 +219,15 @@ pub struct EngineCounters {
     pub overload_events: u64,
     pub max_concurrent_transitions: usize,
     pub max_pending_requests: usize,
+    pub composited_frames: u64,
+    pub occluded_frames: u64,
     pub presented_frames: u64,
     pub backpressure_retries: u64,
     pub gpu_fallbacks: u64,
+    pub playback_frames_decoded: u64,
+    pub playback_frames_dropped: u64,
+    pub playback_frames_presented: u64,
+    pub playback_errors: u64,
 }
 
 /// Diagnostic view of one live transition.
@@ -242,7 +251,12 @@ pub struct TransitionDiagnostics {
     pub easing: String,
     pub direction: String,
     pub rendered_frames: u32,
+    pub composited_frames: u32,
+    pub occluded_frames: u32,
     pub presented_frames: u32,
+    pub terminal_frame_rendered: bool,
+    pub last_frame_at_ms: u64,
+    pub next_due_ms: u64,
     pub last_frame_interval_ms: f64,
     pub max_frame_interval_ms: f64,
     pub request_kind: RequestKind,
@@ -263,7 +277,13 @@ pub struct OutputDiagnostics {
     pub presented_sequence: Option<u64>,
     pub incomplete: bool,
     pub frame_callback_ready: bool,
+    pub presentation_backpressure: bool,
     pub playing_path: Option<String>,
+    pub playback_paths: Vec<String>,
+    pub playback_frames_decoded: u64,
+    pub playback_frames_presented: u64,
+    pub playback_frames_dropped: u64,
+    pub playback_errors: Vec<String>,
     pub active_peak: usize,
     pub active_render_targets: usize,
 }
@@ -316,26 +336,30 @@ pub(crate) struct ActiveTransition {
     pub height: u32,
     /// Renderer job, present until the transition reaches completion or fails.
     pub render: Option<Box<dyn crate::render::FrameTransition>>,
-    /// Last successfully presented frame owned by this transition.
+    /// Latest rendered frame owned by this transition.
     pub front: Option<std::sync::Arc<Frame>>,
-    /// Reusable scratch frame and the progress rendered into it.
+    /// Reusable scratch frame for rendering the next sample.
     pub scratch: Option<Frame>,
-    pub scratch_progress: Option<f64>,
+    /// Previous front kept alive until its presentation reference drops, so it
+    /// can become the next scratch target without allocating every frame.
+    pub recycle: Option<std::sync::Arc<Frame>>,
     pub next_due: Instant,
-    /// True when the final destination is currently being retried through
-    /// presentation backpressure.
-    pub final_pending: bool,
-    pub final_presented: bool,
+    /// True once the progress-1.0 (or instant Cut) frame was generated. This
+    /// is distinct from lifecycle completion: a top transition still has to
+    /// present it, while an occluded transition can release after rendering.
+    pub terminal_frame_rendered: bool,
+    /// True when the current `front` frame reached the backend.
+    pub front_presented: bool,
     pub rendered_frames: u32,
+    pub composited_frames: u32,
+    pub occluded_frames: u32,
     pub presented_frames: u32,
+    pub last_frame_at: Option<Instant>,
     pub last_presented_at: Option<Instant>,
     pub last_frame_interval: Option<std::time::Duration>,
     pub max_frame_interval: Option<std::time::Duration>,
     pub last_reported_progress: f64,
     pub request_kind: RequestKind,
-    /// A destination already played by the external player: don't paint its
-    /// poster over the live player surface.
-    pub live_player_match: bool,
 }
 
 impl ActiveTransition {
@@ -409,7 +433,15 @@ impl ActiveTransition {
             }
             .into(),
             rendered_frames: self.rendered_frames,
+            composited_frames: self.composited_frames,
+            occluded_frames: self.occluded_frames,
             presented_frames: self.presented_frames,
+            terminal_frame_rendered: self.terminal_frame_rendered,
+            last_frame_at_ms: self
+                .last_frame_at
+                .map(|at| at.saturating_duration_since(epoch).as_millis() as u64)
+                .unwrap_or(0),
+            next_due_ms: self.next_due.saturating_duration_since(epoch).as_millis() as u64,
             last_frame_interval_ms: self
                 .last_frame_interval
                 .map(|d| d.as_secs_f64() * 1000.0)
@@ -421,10 +453,4 @@ impl ActiveTransition {
             request_kind: self.request_kind,
         }
     }
-}
-
-/// One deterministic opaque-layer compositor operation. Layers are ordered
-/// from oldest to newest; the newest full-opaque layer is the visible one.
-pub(crate) fn visible_layer_sequence(layers: impl IntoIterator<Item = u64>) -> Option<u64> {
-    layers.into_iter().max()
 }

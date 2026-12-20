@@ -9,10 +9,12 @@ tests. Treat them as review checklist items when changing the implementation.
   commits happen on the dedicated paint thread that owns
   `Engine::step_presentations`. The workspace watcher, IPC threads and
   palette/theme worker never paint; they submit requests/notices.
-- External players (`mpvpaper`) are owned by the daemon; stopping a monitor or
-  the daemon stops its children so no player is orphaned. A single player per
-  monitor is reconciled from the newest committed destination, with teardown
-  handled off the paint thread.
+- Native playback decoders are owned by `lugwall-wallpaper`; there is no
+  external player process. Each active `(monitor, path)` session is a bounded
+  decoder thread feeding timestamped immutable frames. Sessions are reconciled
+  from all animated paths referenced by active transition sources/destinations
+  and the completed top layer; stopping a monitor, removing an output or
+  shutting down stops its decoders and reaps workers off the paint thread.
 - `locks::lock/read/write` recover from poisoned locks intentionally; do not
   introduce `unwrap()` on a lock that a paint thread can hold.
 
@@ -58,15 +60,19 @@ tests. Treat them as review checklist items when changing the implementation.
   counted, never an unbounded queue. Every started transition reaches a terminal
   state.
 - Progress is elapsed-time based: `(now - started_at) / duration`. All active
-  transitions advance every scheduler step and complete independently, even
-  when visually occluded. Only the highest-sequence layer is visible because
-  every current effect renders a full-screen opaque frame; older layers cannot
-  overwrite a newer destination. `completed_top` records the newest completed
-  destination, and late older completions never replace it.
-- A new transition's source snapshot is the output's currently presented
-  composite frame (blank on first paint), and its source workspace is the
-  previously activated destination workspace. Newer layers never mutate the
-  snapshots of older transitions.
+  transitions advance every scheduler step, render each due frame into their
+  own target and complete independently, even when visually occluded. A
+  transition only releases after its progress-1.0 terminal frame was generated;
+  occluded frames are counted in `occluded_frames` and are not presented. Only
+  the highest-sequence layer is visible because every current effect renders a
+  full-screen opaque frame; older layers cannot overwrite a newer destination.
+  `completed_top` records the newest completed destination, and late older
+  completions never replace it.
+- A new transition's source snapshot is the immutable destination snapshot of
+  the previously activated transition (or the seeded image), never a delayed
+  global query or a partially presented composite frame. Its source workspace
+  is that snapshot's workspace. Newer layers never mutate the snapshots of
+  older transitions.
 - `duration_ms` is a timeline target, not an end-to-end display guarantee.
 - Re-asserts/startup use forced cuts; an event storm cannot replay an animation
   that is already heading to the same target.
@@ -76,7 +82,9 @@ tests. Treat them as review checklist items when changing the implementation.
 - One paint thread owns presentation for all outputs; transitions never own
   frame callbacks. The live backend keeps per-output callback sequence state,
   requests `wl_surface.frame` before each commit, and falls back to 50 ms pacing
-  when a callback is lost. One coherent frame per output is presented per tick.
+  when a callback is lost. Independent transition frames are rendered even when
+  presentation is backpressured; one composed coherent frame per output is
+  presented per tick.
 - Buffer/GPU slot acquisition is non-blocking and returns `Backpressure` when
   all triple-buffered slots are busy; the scheduler retries at an explicit 2 ms
   retry deadline. It never sleeps/polls inside the paint path, never reuses an
@@ -93,11 +101,14 @@ tests. Treat them as review checklist items when changing the implementation.
   destination on CPU rather than an older layer.
 - Media lifecycle is separate from transition lifecycle: preparation/decoding
   runs in a bounded worker pool off the paint thread, active transitions retain
-  the frames they need regardless of cache eviction, an external player starts
-  only for the newest completed animated destination, and stopping is deferred
-  while any active transition still references the playing path. One player
-  exists per output; superseded requests never start one. Player teardown is
-  reaped off the paint thread.
+  the immutable frames they need regardless of cache eviction, and native
+  decoder sessions are kept alive for every animated path still referenced by
+  an active transition source/destination or the completed top layer. A newer
+  event never stops the outgoing video decoder before its transition releases;
+  queued requests that never start never open a decoder. Decoder queues and the
+  engine's per-path pending queue are bounded; late frames are dropped with
+  counters instead of blocking clocks or unbounded memory growth. A decoder
+  error never stops transition progress or clears the last valid frame.
 - Shutdown/output removal are the only lifecycle cancellation exceptions: they
   move pending/active entries to `Failed`/`Released` explicit terminal states
   and stop their players.
@@ -173,8 +184,8 @@ tests. Treat them as review checklist items when changing the implementation.
   daemon fails without touching the running instance's state. Socket file mode
   is `0600`, peer credentials must match the UID, and non-socket/symlink paths
   are refused.
-- Shutdown stops players before sealing the event hub with the final
-  `stopping` notice; after sealing, no handler may emit events.
+- Shutdown stops native playback decoders before sealing the event hub with
+  the final `stopping` notice; after sealing, no handler may emit events.
 
 ## Resource limits and graphics correctness
 
@@ -198,6 +209,13 @@ tests. Treat them as review checklist items when changing the implementation.
   8-bit level difference on scaling/transitions, exact endpoints and circle
   masks, identical palettes.
 - Runtime diagnostics (`status.runtime`) expose per-output sequence counters,
-  active/pending counts, presented state, frame callback readiness, player path,
-  active render target counts and per-transition identity/progress/lifecycle;
-  `LUGWALL_DEBUG` logs start/completion/failure events, not per-frame noise.
+  active/pending counts, presented state, frame callback readiness, playing
+  path, active playback paths plus decoded/presented/dropped/error playback
+  counters, active render target counts and per-transition
+  identity/progress/lifecycle; `LUGWALL_DEBUG` logs start/completion/failure
+  events, not per-frame noise.
+- Backend contract types (`Effect`, `Easing`, `Direction`, `TransitionSpec`) are
+  defined once in `lugwall-core::render`; CPU (`lugwall-cpu`) and GPU
+  (`lugwall-gpu`) implement pixels without redefining names or easing curves.
+  New transition frames (`FrameTransition::render`) accept the current immutable
+  source/destination frames so live video updates do not restart clocks.

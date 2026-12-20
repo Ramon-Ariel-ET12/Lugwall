@@ -15,10 +15,12 @@ with the compositor live in `lugwall-wallpaper/src/live.rs`.
 - The SPIR-V binary is embedded in the crate and validated in CI with
   `spirv-val --target-env vulkan1.1` (generated with Vulkan 1.1-compatible
   capabilities).
-- `Cargo.toml` depends on `ash` (feature `loaded`, `std`), `libc` and
-  `thiserror`. `ash` loads `libvulkan.so.1` at runtime; a missing loader or no
-  suitable hardware device is reported as an error and higher layers fall back
-  to CPU.
+- `Cargo.toml` depends on `ash` (feature `loaded`, `std`), `libc`,
+  `lugwall-core` and `thiserror`. `Effect`/`Easing`/`Direction`/`TransitionSpec`
+  are re-exported from `lugwall-core::render`; the GPU backend does not define a
+  parallel effect vocabulary. `ash` loads `libvulkan.so.1` at runtime; a missing
+  loader or no suitable hardware device is reported as an error and higher
+  layers fall back to CPU.
 
 ## Public API
 
@@ -37,10 +39,11 @@ Re-exported from `lib.rs`:
   `height`, `readback()`, `same()`.
 - `DmaBufTexture`: exported texture with `fd`, `stride`, `offset`, `modifier`,
   `drm_format`, `width`, `height`; `texture()`/`into_texture()`.
-- `Transition` + `TransitionSpec { effect, direction, easing }`: uploads input
-  frames and renders transition/blur frames into a target texture via
-  `Transition::new`, `prepare()` (one-time blur setup), `render_into(target,
-  progress)`.
+- `Transition` + shared `TransitionSpec { effect, direction, easing }`:
+  uploads input frames and renders transition/blur frames into a target texture
+  via `Transition::new`, `prepare()` (one-time blur setup), `render_into(target,
+  progress)`. `GpuRenderer` rebuilds the backend transition when active media
+  frames change, keeping animation progress independent.
 - `Effect` (`Slide`, `Fade`, `Cut`, `Zoom`, `Blur`, `Wipe`, `Circle`, `Split`),
   `Direction` (`Forward`, `Backward`, `Flat`), `Easing` (`Linear`, `EaseIn`,
   `EaseOut`, `EaseInOut`) with `Easing::apply(t)`.
@@ -90,10 +93,12 @@ enforces:
 ## Used by `lugwall-wallpaper`
 
 - `gpu_render::GpuRenderer` wraps `Gpu` and implements `FrameRenderer`:
-  - uploads decoded BGRA frames once; `scale_cover` matches CPU crop/filter
-    choices (Lanczos3/Triangle as implemented in the shader);
-  - transition jobs prepare and render on GPU; animated frames render into a
-    work target and copy into the DMA-BUF presentation buffer;
+  - uploads decoded BGRA frames once; `scale_cover` matches the `lugwall-cpu`
+    `cover_fit_bgra` crop/filter choices (Lanczos3/Triangle as implemented in
+    the shader);
+  - transition jobs accept the current immutable old/new frames on every render,
+    preparing and rendering on GPU; animated media frames render into a work
+    target and copy into the DMA-BUF presentation buffer;
   - `Frame::Gpu(Texture)` lets the live backend attach a DMA-BUF without CPU
     readback; `readback()` is the fallback for `wl_shm (gpu readback)`. Texture
     handles are reference-counted (`Arc<TextureInner>`), so active transition

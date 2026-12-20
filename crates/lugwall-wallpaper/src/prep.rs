@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::decode::{self, is_animated, Decoded};
-use crate::player;
+use crate::decode::{self, Decoded};
+use crate::media;
 
 /// Input for one background preparation job.
 #[derive(Debug, Clone)]
@@ -31,7 +31,7 @@ pub struct PreparedMedia {
     pub image: Arc<Decoded>,
     /// Image the color engine should sample (still file or poster path).
     pub palette_path: PathBuf,
-    /// True for GIF/video media handed to the external player.
+    /// True for GIF/video media decoded natively during playback.
     pub animated: bool,
 }
 
@@ -49,24 +49,28 @@ pub trait Preparer: Send + Sync {
     fn prepare(&self, job: &PrepJob) -> Result<PreparedMedia, String>;
 }
 
-/// Production preparer: header-validated decode or ffmpeg poster extraction.
+/// Production preparer: native FFmpeg probe, first frame and poster extraction.
 #[derive(Debug, Default)]
 pub struct NativePreparer;
 
 impl Preparer for NativePreparer {
     fn prepare(&self, job: &PrepJob) -> Result<PreparedMedia, String> {
-        let animated = is_animated(&job.path);
-        if animated {
-            let poster = player::ensure_poster(&job.poster_dir, Path::new(&job.path))
-                .map_err(|e| e.to_string())?;
-            let image = decode::load(&poster.to_string_lossy()).map_err(|e| e.to_string())?;
+        let path = Path::new(&job.path);
+        // Probe through the real decoder: the first two frames determine
+        // whether the media is animated, independent of its extension.
+        let probe = media::probe(path)?;
+        if probe.animated {
+            let poster = media::write_poster(&job.poster_dir, path, &probe.first)?;
             Ok(PreparedMedia {
-                image,
+                image: probe.first,
                 palette_path: poster,
                 animated: true,
             })
         } else {
-            let image = decode::load(&job.path).map_err(|e| e.to_string())?;
+            // Keep the image crate path for static images where it succeeds
+            // (existing pixel-order and decode tests); fall back to the native
+            // FFmpeg frame for formats only the decoder supports.
+            let image = decode::load(&job.path).unwrap_or(probe.first);
             Ok(PreparedMedia {
                 image,
                 palette_path: PathBuf::from(&job.path),

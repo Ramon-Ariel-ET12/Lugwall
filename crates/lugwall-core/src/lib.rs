@@ -9,6 +9,7 @@ pub mod cancel;
 pub mod config;
 pub mod media;
 pub mod paths;
+pub mod render;
 
 pub use config::{
     Config, ConfigError, EasingKind, GraphicsKind, GraphicsSection, PaletteSection,
@@ -18,4 +19,7 @@ pub use media::{is_animated_media, media_kind, MediaKind};
 pub use paths::{
     cache_dir, config_dir, config_path, expand_home, palette_cache_dir, palette_json_path,
     resolve_path, state_path, system_template_dirs, user_templates_dir,
+};
+pub use render::{
+    checked_frame_bytes, direction_for, ease, Direction, Easing, Effect, TransitionSpec,
 };

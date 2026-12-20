@@ -5,18 +5,20 @@ description: The five crates behind Lugwall, the two engines, the graphics backe
 
 import ArchitectureDiagram from '../../../components/ArchitectureDiagram.astro';
 
-Lugwall is five crates: a small shared foundation, two domain engines, a
-graphics backend crate used by the wallpaper engine, and a thin application
-layer. The engines do not depend on each other.
+Lugwall is six crates: a small shared foundation, a CPU rendering backend, an
+optional GPU backend, two domain engines and a thin application layer. The
+engines do not depend on each other; both renderers implement the shared
+contract in `lugwall-core`.
 
 <ArchitectureDiagram />
 
 
 | Crate | Responsibility |
 |---|---|
-| `lugwall-core` | The `config.toml` structures, XDG locations (config, cache, the user template directory, the system template directories, the palette JSON), the palette cache/state paths, and `MediaKind` (image / GIF / video). No engine logic. |
-| `lugwall-wallpaper` | Per-monitor and per-workspace assignments, still-image decoding and cover-fit, transition blending, backend-neutral frame rendering (`render::FrameRenderer`: CPU reference and optional GPU adapter), animated playback through an external player, the Hyprland workspace watcher, and presentation behind `SurfaceBackend` (live layer-shell with `wl_shm` and DMA-BUF paths, or `NullBackend` when there is no compositor). |
-| `lugwall-gpu` | Optional Vulkan backend (`ash`, dynamically loaded) used when the `gpu` feature is enabled: device/format probing, GPU textures, cover-fit scaling shaders, transition and blur shaders, texture readback and DMA-BUF export with DRM format modifiers. All Vulkan `unsafe` is isolated here behind RAII types; it has no Wayland dependency. |
+| `lugwall-core` | The `config.toml` structures, XDG locations, shared render contract (`Effect`, `Easing`, `Direction`, `TransitionSpec`, frame limits), media hints and `MediaKind`. No engine logic. |
+| `lugwall-cpu` | CPU pixel backend: cover-fit scaling and per-effect transition rendering (`Transition`). `lugwall-wallpaper` adapts it as `FrameRenderer::Cpu`. |
+| `lugwall-wallpaper` | Per-monitor and per-workspace assignments, native FFmpeg media probing/first frames/posters, bounded native decoder sessions (GIF/video loops, immutable timestamped frames), asynchronous preparation, concurrent transition composition, the Hyprland workspace watcher, and presentation behind `SurfaceBackend` (live layer-shell with `wl_shm` and DMA-BUF paths, or `NullBackend` when there is no compositor). |
+| `lugwall-gpu` | Optional Vulkan backend (`ash`, dynamically loaded) used when the `gpu` feature is enabled: device/format probing, GPU textures, cover-fit scaling shaders, transition and blur shaders using the shared core contract, texture readback and DMA-BUF export with DRM format modifiers. All Vulkan `unsafe` is isolated here behind RAII types; it has no Wayland dependency. |
 | `lugwall-colors` | Color extraction from an image/GIF/video first frame, palette generation (dark + light assignments, 16-slot base16 companion), the JSON palette document, the content-addressed palette cache, and the template engine: compile, render, write, hooks, plus the user/system template catalog (`seed`, `restore`, fallback). |
 | `lugwall` | The application layer. It owns the workflow (wallpaper → palette → JSON → templates), the JSON-RPC daemon, the durable state file and the CLI. It is the only crate that links both engines. |
 
@@ -35,17 +37,24 @@ never cancels, resets or overwrites an older animation. A deterministic
 per-output compositor orders full-screen opaque layers by sequence id, presents
 one coherent frame per available Wayland frame callback, and keeps the newest
 completed destination authoritative so a late older completion cannot overwrite
-it. Only the visible running transition is rendered per tick; occluded
-animations keep advancing logically and release independently. Preparation and
-transition frames run off the paint thread in a bounded worker pool, and media
-players follow the newest committed destination with deferred stop while an
-active transition still references the playing path.
+it. Every due transition renders its own frames independently, including
+occluded layers; each still renders its terminal frame before release, and
+diagnostics distinguish rendered, composited and occluded frames. Preparation
+runs off the paint thread in a bounded worker pool. GIF/video wallpapers are
+decoded natively by bounded per-`(monitor, path)` decoder threads feeding
+timestamped immutable frames through small queues; sessions are kept alive while
+any active transition source/destination or the completed top layer references
+the path, so outgoing video keeps animating during its transition and is stopped
+after release. Delayed decoder frames never block transition clocks; the last
+valid frame stays visible.
 
 Rendering and presentation are separate behind `render::FrameRenderer`. The CPU
-implementation is the reference; the GPU implementation (`gpu_render::GpuRenderer`
-plus `lugwall-gpu`) uploads decoded frames once, performs cover-fit scaling and
-transition frames in Vulkan, and hands the resulting texture to the live
-backend. The live backend presents it either directly through a triple-buffered
+implementation (`CpuRenderer` over `lugwall-cpu`) is the reference; the GPU
+implementation (`gpu_render::GpuRenderer` plus `lugwall-gpu`) uploads decoded
+frames once, performs cover-fit scaling and transition frames in Vulkan, and
+hands the resulting texture to the live backend. Both consume the current
+immutable source/destination frames every tick, so live video frames enter the
+transition without restarting its clock. The live backend presents it either directly through a triple-buffered
 DMA-BUF (`zwp_linux_dmabuf_v1`, explicit `linux-drm-syncobj-v1` when available,
 implicit DMA-BUF synchronization otherwise) or, when no shared format/modifier
 exists, through a `wl_shm` readback. `backend::select_graphics` chooses the
@@ -108,7 +117,7 @@ stays attached for systemd, which invokes `/usr/bin/lugwall __daemon
 the interface, and no second executable is installed.
 
 Shutdown is ordered: `daemon.quit` is answered first, then the daemon stops
-external players (children of the daemon), publishes
+native playback decoders and joins/reaps their workers, publishes
 `engine.status_changed{daemon,stopping}`, unlinks the socket and returns from
 the accept loop.
 SIGTERM/SIGINT take the same path; no worker thread calls `process::exit`.

@@ -108,6 +108,8 @@ demonio para aplicar un `graphics.backend` modificado.
     "overload_events": 0,
     "max_concurrent_transitions": 4,
     "max_pending_requests": 4,
+    "composited_frames": 84,
+    "occluded_frames": 42,
     "presented_frames": 84,
     "backpressure_retries": 0,
     "gpu_fallbacks": 0
@@ -136,7 +138,12 @@ demonio para aplicar un `graphics.backend` modificado.
           "easing": "linear",
           "direction": "backward",
           "rendered_frames": 6,
+          "composited_frames": 6,
+          "occluded_frames": 0,
           "presented_frames": 6,
+          "terminal_frame_rendered": false,
+          "last_frame_at_ms": 120434,
+          "next_due_ms": 120451,
           "last_frame_interval_ms": 16.7,
           "max_frame_interval_ms": 17.1,
           "request_kind": "workspace"
@@ -152,7 +159,13 @@ demonio para aplicar un `graphics.backend` modificado.
       "presented_sequence": 13,
       "incomplete": false,
       "frame_callback_ready": true,
+      "presentation_backpressure": false,
       "playing_path": null,
+      "playback_paths": [],
+      "playback_frames_decoded": 0,
+      "playback_frames_presented": 0,
+      "playback_frames_dropped": 0,
+      "playback_errors": [],
       "active_peak": 5,
       "active_render_targets": 2
     }
@@ -162,13 +175,17 @@ demonio para aplicar un `graphics.backend` modificado.
 
 Las salidas exponen contadores de secuencia, recuentos activos/pendientes,
 espacio/fondo/secuencia presentados, disponibilidad de llamadas de fotograma,
-ruta del reproductor, pico de concurrencia y objetivos de render activos. Cada
-transición activa expone su identidad inmutable (secuencia, salida, espacio y
-rutas de origen/destino), inicio, duración, progreso, estado de ciclo de vida
-(`created`, `running`, `completed`, `released` o `failed` excepcional),
-efecto/suavizado/dirección, conteos de fotogramas e intervalos. Los contadores
-permiten distinguir fallos de preparación, colas pendientes sobrecargadas y
-respaldo GPU del progreso real. `started_transitions`/`completed_transitions`/
+contrapresión de presentación, ruta en reproducción, `playback_paths` nativos
+activos, contadores `playback_frames_decoded/presented/dropped` y
+`playback_errors` por ruta, pico de concurrencia y objetivos de render activos.
+`status.player` es `"native"` cuando el decodificador FFmpeg integrado está
+disponible; no se lanza ningún reproductor externo. Cada transición activa expone su identidad
+inmutable (secuencia, salida, espacio y rutas de origen/destino), inicio,
+duración, progreso, estado de ciclo de vida (`created`, `running`, `completed`,
+`released` o `failed` excepcional), efecto/suavizado/dirección, conteos de
+fotogramas renderizados/compuestos/ocluidos/presentados, estado del fotograma
+terminal, próxima fecha y intervalos. Las transiciones ocluidas renderizan sus
+propios fotogramas sin presentarlos. `started_transitions`/`completed_transitions`/
 `released_transitions` quedan equilibrados al asentarse una salida; los eventos
 de espacio nuevos nunca cancelan transiciones ya iniciadas.
 

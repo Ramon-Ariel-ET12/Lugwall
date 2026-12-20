@@ -166,7 +166,9 @@ fn transition_metrics_cpu_vs_gpu() {
                 let mut cpu_out = vec![0u8; old.len()];
                 cpu_tr.render(&mut cpu_out, progress);
                 let mut gpu_out = renderer.create_target(w, h).unwrap();
-                gpu_tr.render(&mut gpu_out, progress).unwrap();
+                gpu_tr
+                    .render(&mut gpu_out, &old_gpu, &new_gpu, progress)
+                    .unwrap();
                 let gpu_bytes = renderer.frame_bytes(&gpu_out).unwrap();
                 let m = metrics(&cpu_out, &gpu_bytes);
                 if m.mae > worst_mae {
@@ -265,7 +267,9 @@ fn alpha_channel_is_preserved_and_matches_cpu() {
             let mut cpu_out = vec![0u8; old.len()];
             cpu_tr.render(&mut cpu_out, progress);
             let mut gpu_out = renderer.create_target(w, h).unwrap();
-            gpu_tr.render(&mut gpu_out, progress).unwrap();
+            gpu_tr
+                .render(&mut gpu_out, &old_gpu, &new_gpu, progress)
+                .unwrap();
             let gpu_bytes = renderer.frame_bytes(&gpu_out).unwrap();
             let m = metrics(&cpu_out, &gpu_bytes);
             assert!(m.max <= 1, "alpha max diff {} for {effect:?}", m.max);
@@ -317,7 +321,9 @@ fn easing_variants_match_cpu() {
         let mut cpu_out = vec![0u8; old.len()];
         cpu_tr.render(&mut cpu_out, 0.37);
         let mut gpu_out = renderer.create_target(w, h).unwrap();
-        gpu_tr.render(&mut gpu_out, 0.37).unwrap();
+        gpu_tr
+            .render(&mut gpu_out, &old_gpu, &new_gpu, 0.37)
+            .unwrap();
         let gpu_bytes = renderer.frame_bytes(&gpu_out).unwrap();
         let m = metrics(&cpu_out, &gpu_bytes);
         println!(
@@ -383,7 +389,9 @@ fn circle_parity_across_sizes_and_progress() {
                 let mut cpu_out = vec![0u8; old.len()];
                 cpu_tr.render(&mut cpu_out, progress);
                 let mut gpu_out = renderer.create_target(w, h).unwrap();
-                gpu_tr.render(&mut gpu_out, progress).unwrap();
+                gpu_tr
+                    .render(&mut gpu_out, &old_gpu, &new_gpu, progress)
+                    .unwrap();
                 let gpu_bytes = renderer.frame_bytes(&gpu_out).unwrap();
                 assert_eq!(cpu_out, gpu_bytes, "circle {w}x{h} {easing:?} p={progress}");
             }
@@ -469,7 +477,9 @@ fn full_hd_parity_tolerances() {
         let mut cpu_out = vec![0u8; old.len()];
         cpu_tr.render(&mut cpu_out, 0.37);
         let mut gpu_out = renderer.create_target(w, h).unwrap();
-        gpu_tr.render(&mut gpu_out, 0.37).unwrap();
+        gpu_tr
+            .render(&mut gpu_out, &old_gpu, &new_gpu, 0.37)
+            .unwrap();
         let gpu_bytes = renderer.frame_bytes(&gpu_out).unwrap();
         let m = metrics(&cpu_out, &gpu_bytes);
         println!(

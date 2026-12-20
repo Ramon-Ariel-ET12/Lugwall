@@ -19,7 +19,10 @@ cargo build --workspace --release --locked
 ```
 
 `--all-features` compiles the `live` and `gpu` code paths; the default build
-tests the degraded-capable binary.
+tests the degraded-capable binary. `cargo check -p lugwall --features live`
+verifies CPU-only live presentation without Vulkan. System build dependencies:
+`pkg-config` plus FFmpeg development libraries (`libavformat`, `libavcodec`,
+`libavutil`, `libswscale`).
 
 ## Test isolation
 
@@ -27,8 +30,10 @@ tests the degraded-capable binary.
   `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR`, `XDG_DATA_DIRS` and, where needed,
   `LUGWALL_*` variables. Process-environment tests serialize on a per-module
   `ENV_LOCK`.
-- Hooks/player tests use a stub `PATH` and temporary scripts so `mpvpaper` and
-  `ffmpeg` behavior can be simulated without external tools.
+- Native media tests use committed tiny GIF/MP4 fixtures in
+  `crates/lugwall-wallpaper/tests/fixtures/`, decoded through the real FFmpeg
+  libraries; no external `mpvpaper` or `ffmpeg` process is spawned. Hook and CLI
+  palette tests use a stub `PATH` and temporary scripts where needed.
 - The daemon integration tests spawn the built `lugwall` binary and use a fake
   compositor/socket environment; no display is required.
 - Network access is not used. Crate dependencies are locked by `Cargo.lock`.
@@ -37,10 +42,11 @@ tests the degraded-capable binary.
 
 | Crate | Where | What it covers |
 |---|---|---|
-| `lugwall-core` | `src/config.rs`, `src/paths.rs`, `src/media.rs` module tests | Config defaults/validation/env overrides/provenance, path resolution/fallbacks, media classification. |
+| `lugwall-core` | `src/config.rs`, `src/paths.rs`, `src/media.rs`, `src/render.rs` module tests | Config defaults/validation/env overrides/provenance, path resolution/fallbacks, media hints, shared effect/easing names, direction and frame limits. |
+| `lugwall-cpu` | `src/lib.rs`, `src/transition.rs` module tests | Cover-fit scaling, all effect endpoints/midpoints, slide/wipe/split/circle/zoom/blur semantics, exact circle integer mask, blank/tiny frames. |
 | `lugwall-colors` | Module tests in `rgb`, `extract`, `scheme`, `palette`, `cache`, `template/*` | Parsing/HSL/contrast/mix, source sampling and limits, variant ordering and readability, palette JSON round-trip, cache invalidation, template context/filters/strict errors/hooks/quoting/transaction rollback/roll-forward, catalog precedence/seed/restore. |
 | `lugwall-colors` | `tests/shipped_templates.rs` | Renders every file in `assets/templates/`, checks no unsubstituted keywords/color presence, validates `palette.json`, renders the full configured set through the catalog and tests seeding. |
-| `lugwall-wallpaper` | Module tests in `lib`, `scene`, `prep`, `assign`, `decode`, `transition`, `pacing`, `player`, `watch`, `monitor`, `live`, `render`, `backend`; `src/tests.rs` | Assignment validation/atomicity, decode caps/cover-fit, transition effects/endpoints, scheduler timing, watcher parsing/backoff, monitor JSON parsing, live slot/callback/sync bookkeeping. `src/tests.rs` holds the mandatory deterministic concurrency suite A–H (4→3→4, rapid 1..7 overlap, independent clocks, reverse preparation completion, repeated A/B/A/B/A integrity, mixed image/GIF/video player ownership, multi-monitor isolation, deterministic stress with scripted backpressure) plus cache/player/fallback/compatibility coverage using an injectable preparer, virtual `Instant` clock and recording backend. |
+| `lugwall-wallpaper` | Module tests in `lib`, `engine_*`, `scene`, `prep`, `media`, `assign`, `decode`, `transition`, `pacing`, `player`, `watch`, `monitor`, `live`, `render`, `backend`; `src/tests.rs` | Assignment validation/atomicity, native decoder fixtures/probe/poster, decode caps/cover-fit, scheduler timing, watcher parsing/backoff, monitor JSON parsing, live slot/callback/sync bookkeeping. `src/tests.rs` holds the mandatory deterministic concurrency suite A–I (4→3→4, rapid 1..7 overlap, independent clocks, reverse preparation completion, repeated A/B/A/B/A integrity, occluded and exposed transition frame rendering with rendered/composited/occluded/presented counters, mixed image/GIF/video decoder ownership, presentation backpressure not stopping clocks, multi-monitor isolation, deterministic stress with scripted backpressure, and scripted live-media frame delivery with deferred decoder release) plus native GIF/video pipeline and rapid-switch tests using real fixtures, virtual `Instant` clock and recording backend. |
 | `lugwall-wallpaper` | `tests/engine_graphics.rs` | Headless GPU paint path, multi-monitor CPU paints, CPU fallback after simulated GPU failures. |
 | `lugwall-wallpaper` | `tests/fallback_selection.rs` | CPU/GPU/auto backend selection rules and fallback reasons without requiring a display. |
 | `lugwall-wallpaper` | `tests/gpu_correctness.rs` (hardware-gated) | CPU reference vs GPU scaling (Lanczos3/Triangle/crop/odd sizes/1080p), all transition effects/directions, easing curves, alpha, exact endpoints and circle masks; tolerances at most one 8-bit level (MAE < 0.5 scaling, < 0.05 transitions), identical palettes because extraction is CPU. |
@@ -109,13 +115,30 @@ cargo run --release -p lugwall-wallpaper --features live,gpu --example live_gpu_
 Check `status.graphics` (`selected`, `presentation`, `explicit_sync`,
 `fallback_reason`) and `status.runtime` (`outputs.<monitor>` active/pending
 counts, sequence counters, presented workspace/wallpaper/sequence, frame
-callback readiness, playing path; transition identity/progress/lifecycle and
-frame-interval metrics; `counters` completed/started/released/failed,
-backpressure retries and peak concurrency). Exercise rapid workspace switching
-(`4 → 3 → 4` and `1 → 2 → 3 → 4 → 5 → 6 → 7`), verify all started transitions
-complete with `failed_transitions == 0` and the final presented destination
-belongs to the last workspace, then verify video playback through `mpvpaper`
-starts for the final video workspace and stops after switching away. Template
-output updates must follow the final committed workspace. `LUGWALL_DEBUG=1`
-emits one start/completion/failure line per transition (including rendered and
-presented frame counts and max frame interval), not per-frame logging.
+callback readiness, playing path, `playback_paths`,
+`playback_frames_decoded/presented/dropped/errors`; transition
+identity/progress/lifecycle and frame-interval metrics; `counters`
+completed/started/released/failed, playback counters, backpressure retries and
+peak concurrency). Exercise rapid workspace switching (`4 → 3 → 4` and
+`1 → 2 → 3 → 4 → 5 → 6 → 7`), verify all started transitions complete with
+`failed_transitions == 0`, the final presented destination belongs to the last
+workspace, and an animated workspace keeps `playback_frames_decoded` and
+`playback_frames_presented` increasing. While the animation plays,
+`pgrep -a 'mpvpaper|ffmpeg'` must be empty (playback is native). Verify the
+outgoing video decoder remains in `playback_paths` during its transition and
+disappears after release, and that two screenshots of a playing video differ.
+Template output updates must follow the final committed workspace.
+`LUGWALL_DEBUG=1` emits one start/completion/failure line per transition
+(including rendered and presented frame counts and max frame interval), not
+per-frame logging.
+
+Latest verification on Hyprland 0.57.2 / HDMI-A-1 / RADV with runtime
+`circle` + `linear` 200 ms transitions: a `4 → 3 → 4` burst ran 3 concurrent
+transitions (6 started = completed = released, 0 failed, 21 occluded / 18
+composited frames) and settled on the final workspace; a 50 ms `1 → … → 7`
+burst ran up to 4 concurrent transitions (15 started = completed = released, 0
+failed, 74 occluded / 49 composited frames) and settled on workspace 7. A
+workspace assigned a real MP4 produced increasing `playback_frames_decoded` and
+`playback_frames_presented` with zero `playback_errors`, no `mpvpaper`/`ffmpeg`
+children, and stopped the decoder after switching away. The CPU-only
+`--features live` build and the all-features CPU/GPU tests both pass.

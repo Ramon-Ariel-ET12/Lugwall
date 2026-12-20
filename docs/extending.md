@@ -33,24 +33,25 @@ user-visible behavior or interface changes.
 
 ## Add a wallpaper transition effect
 
-1. Add a variant to `Effect` in
-   `crates/lugwall-wallpaper/src/transition.rs`; extend `from_name`, `name`,
-   `is_instant` and the `NAME`/`NAMES` list used by `Effect::from_name` errors.
-2. Implement rendering in `Transition::render` (`match effect`). If the effect
-   needs per-transition setup (buffers/tables), allocate it in
-   `Transition::prepare` so the preparation cost stays outside the animation
-   clock. Add a direction rule if the effect is directional.
+1. Add a variant to `Effect` in `crates/lugwall-core/src/render.rs`; extend
+   `from_name`, `name`, `is_instant` and the `NAME`/`NAMES` list used by
+   `Effect::from_name` errors. Add the matching CLI/config parsing in
+   `lugwall-core/src/config.rs`.
+2. Implement rendering in `lugwall-cpu::Transition` (`match effect`). If the
+   effect needs per-transition setup (buffers/tables), allocate it in
+   `Transition::prepare` so preparation cost stays outside the animation clock.
+   `update_shared` must invalidate any state derived from the old frame.
 3. If GPU acceleration is supported:
-   - add the effect to `lugwall-gpu`'s `Effect` and `TransitionSpec` handling;
    - implement the shader branch in
      `crates/lugwall-gpu/shaders/effects.wgsl` and the descriptor/pipeline
-     dispatch in `vk.rs` (keep all `unsafe` there);
+     dispatch in `vk.rs` (keep all `unsafe` there; shared `Effect` comes from
+     `lugwall-core`);
    - implement the matching render path in
      `crates/lugwall-wallpaper/src/gpu_render.rs`;
    - keep CPU and GPU output within one 8-bit level; exact endpoints/masks.
 4. Extend tests:
-   - transition unit tests in `transition.rs` (endpoints, monotonic masks,
-     direction);
+   - transition unit tests in `crates/lugwall-cpu/src/transition.rs`
+     (endpoints, monotonic masks, direction);
    - `crates/lugwall-wallpaper/tests/gpu_correctness.rs` for hardware;
    - scheduler timing tests if timing semantics change;
    - `examples/transition_bench.rs` effect list;

@@ -1,8 +1,10 @@
 # Architecture
 
-Lugwall is one executable, `lugwall`, built from five crates. The CLI process
-runs local work directly and spawns the same executable in the hidden
-`lugwall __daemon` mode for work that must outlive a command.
+Lugwall is one executable, `lugwall`, built from six crates: shared core and
+render contract, CPU and optional GPU backends, two domain engines and the
+application layer. The CLI process runs local work directly and spawns the same
+executable in the hidden `lugwall __daemon` mode for work that must outlive a
+command.
 
 ## Runtime chain
 
@@ -11,7 +13,7 @@ lugwall set IMAGE
   └─ CLI (cli.rs) ── JSON-RPC ── daemon (daemon.rs)
                                    └─ Pipeline worker (pipeline.rs)
                                         ├─ Engine::set_wallpaper (wallpaper crate)
-                                        │    paints layer surface / starts mpvpaper
+                                        │    paints layer surface / starts native media decoders
                                         │    returns SetOutcome { palette_path }
                                         ├─ app::generate (colors crate)
                                         │    palette.json context + cache
@@ -29,10 +31,11 @@ the caller's process without a daemon or compositor.
 
 | Crate | Owns | Must not know |
 |---|---|---|
-| `lugwall-core` | `Config`, XDG path helpers, `MediaKind`, cancellation flag | engines, Wayland, templates |
+| `lugwall-core` | `Config`, XDG path helpers, shared render types (`Effect`/`Easing`/`Direction`/`TransitionSpec`), media hints, cancellation flag | engines, Wayland, templates |
+| `lugwall-cpu` | Cover-fit scaling and CPU transition pixel execution | Wayland, media decoding, palettes, config |
 | `lugwall-colors` | `Rgb`, extraction, `Palette`, cache, template compilation/rendering/catalog/hooks | wallpapers, monitors, desktop applications |
-| `lugwall-wallpaper` | Assignments, `Engine`, decode/cover-fit, transitions, pacing, player, watcher, live backend | palettes, templates |
-| `lugwall-gpu` | Vulkan device/textures/transitions/DMA-BUF export | Wayland, palettes, configuration |
+| `lugwall-wallpaper` | Assignments, `Engine`, native FFmpeg decode/playback, cover-fit, transitions, pacing, watcher, live backend | palettes, templates |
+| `lugwall-gpu` | Vulkan device/textures/transitions/DMA-BUF export | Wayland, media decoding, palettes, configuration |
 | `lugwall` | Workflow glue, pipeline worker, daemon, IPC, state, CLI | low-level pixel/color algorithms |
 
 The engines return plain values. `SetOutcome.palette_path` tells the application
@@ -59,14 +62,22 @@ JSON-RPC connection (`ipc::Client`) with a 60 s reply timeout.
   from the paint thread for workspace events and regenerates the palette/theme
   for the final destination without blocking animation.
 - **Paint thread** (`pipeline.rs`): the single presentation owner. It owns
-  `Engine::step_presentations`, checks backend `frame_ready`, presents at most
-  one coherent frame per output per available compositor callback, advances all
-  active transitions, and schedules deferred `Reassert` cuts once an output is
+  `Engine::step_presentations`, checks backend `frame_ready`, advances and
+  renders every active transition independently (including occluded layers),
+  presents at most one coherent composed frame per output per available
+  compositor callback, and schedules deferred `Reassert` cuts once an output is
   idle. All Wayland surfaces, SHM/DMA-BUF slots and GPU renderer calls happen
   here; watcher/worker/IPC threads never paint.
-- **Preparation workers** (`prep.rs`): a bounded pool of four workers decodes
-  stills and extracts/decodes GIF/video posters off the paint thread. Every
-  result carries the sequence/output/path identity of its request.
+- **Preparation workers** (`prep.rs`): a bounded pool of four workers probes
+  media natively, decodes stills/first frames and writes native JPEG posters off
+  the paint thread. Every result carries the sequence/output/path identity of
+  its request.
+- **Native media decoders** (`media/`, `player.rs`): one bounded worker thread
+  per active `(monitor, path)` pair decodes GIF/video frames with FFmpeg/swscale,
+  sends immutable timestamped BGRA frames through a `sync_channel(2)` and wakes
+  the paint thread. Sessions are reference-driven by active transition sources,
+  destinations and the completed top layer; stopping retires handles off the
+  paint thread. No `mpvpaper` or other external player process is spawned.
 - **Workspace watcher thread** (`watch::watch`): reads the Hyprland event socket
   and sends `Switch` values to the pipeline; reconnects with bounded backoff.
   The watcher callback captures the event's monotonic sequence and timestamp
@@ -118,7 +129,7 @@ palette/theme updates.
 | Assignments (`[workspaces]` TOML per monitor) | `lugwall-wallpaper::assign::Assignments` | `$XDG_CONFIG_HOME/lugwall/wallpapers/<monitor>.toml` |
 | Exported palette document | `lugwall-colors::Palette::export` / template publish | `$XDG_CACHE_HOME/lugwall/palette.json` |
 | Palette cache entries | `lugwall-colors::PaletteCache` | `$XDG_CACHE_HOME/lugwall/palette/<digest>.json` |
-| Video/GIF poster frames | `lugwall-wallpaper::player::ensure_poster` | `$XDG_CACHE_HOME/lugwall/posters/` |
+| Video/GIF poster frames | `lugwall-wallpaper::media::write_poster` / `player::ensure_poster` | `$XDG_CACHE_HOME/lugwall/posters/` |
 | Durable applied state | `lugwall::state::AppliedState` | `$XDG_CACHE_HOME/lugwall/state.json` |
 | User template copies | `lugwall_colors::template::Catalog` | configurable, default `$XDG_CONFIG_HOME/lugwall/templates/` |
 | System default templates | package install | `$XDG_DATA_DIRS`/lugwall/templates (default `/usr/share/lugwall/templates/`) |
@@ -132,9 +143,11 @@ them, so there is no second copy to drift. Corrupt state is moved to
 
 - `lugwall-wallpaper` has optional `live` (Wayland layer-shell) and `gpu`
   (Vulkan) features.
-- `lugwall` has `live` (enables `lugwall-wallpaper/live` + `gpu`) and `gpu`
-  (GPU renderer/readback without a live compositor connection).
-- Packaged builds use `--features live`.
+- `lugwall` has independent `live` (enables `lugwall-wallpaper/live`, CPU or
+  `gpu` renderer may be selected) and `gpu` (Vulkan renderer/readback without a
+  live compositor connection).
+- Packaged builds use `--features live,gpu`; a `--features live` build runs CPU
+  rendering and `wl_shm` presentation without Vulkan.
 - Without `live` or without a compositor, the engine uses `NullBackend` and
   reports `degraded: true`. Assignments, palettes, `palette.json` and templates
   still work; presentation is skipped.
@@ -157,12 +170,12 @@ Startup (`daemon::serve`):
 Shutdown (`Daemon::perform_shutdown` + `Pipeline::stop_players`):
 
 1. `daemon.quit` reply is sent before shutdown side effects run.
-2. Request stop, cancel helpers/hooks/ffmpeg, call `Engine::request_stop`
+2. Request stop, cancel helpers/hooks, call `Engine::request_stop`
    (which fails/releases every pending/active transition into its terminal
    state), enqueue `Job::Stop`, wake and join the paint/theme threads, wait up
    to 6 s for the worker thread (covering the 5 s Vulkan fence timeout), kill
    any remaining hooks.
-3. Stop all `mpvpaper` children.
+3. Stop all native playback decoders and join/reap their workers.
 4. Seal the event hub with `engine.status_changed{daemon,stopping}`.
 5. Unlink the socket while still holding the startup lock, then release it.
 
