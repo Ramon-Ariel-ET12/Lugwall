@@ -1592,6 +1592,24 @@ exit 0
             .unwrap();
     }
 
+    // Let the assignment paints settle and capture the baseline transition
+    // counter (in degraded/headless sandboxes transitions are instant, so each
+    // assignment above started one).
+    let baseline_started = loop {
+        let status: Value = c.call(methods::STATUS, json!({})).unwrap();
+        let diag = &status["runtime"]["outputs"]["TEST-0"];
+        let active_empty = diag["active_transitions"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(false);
+        if active_empty && diag["pending_transitions"] == json!(0) {
+            break status["runtime"]["counters"]["started_transitions"]
+                .as_u64()
+                .unwrap_or(0);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
     let dir = sb.root.join("run/hypr/testsig");
     std::fs::create_dir_all(&dir).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(dir.join(".socket2.sock")).unwrap();
@@ -1648,13 +1666,26 @@ exit 0
                 {
                     let status: Value = c.call(methods::STATUS, json!({})).unwrap();
                     let diag = &status["runtime"]["outputs"]["TEST-0"];
-                    if diag["presented_workspace"] == json!("4")
+                    let last_changed_is_final = notes
+                        .iter()
+                        .rev()
+                        .find(|n| n["method"] == json!("wallpaper.changed"))
+                        .map(|n| {
+                            n["params"]["workspace"] == json!("4")
+                                && n["params"]["path"] == json!(w(4))
+                        })
+                        .unwrap_or(false);
+                    if last_changed_is_final
+                        && diag["presented_workspace"] == json!("4")
                         && diag["active_transitions"]
                             .as_array()
                             .map(|a| a.is_empty())
                             .unwrap_or(false)
                         && diag["pending_transitions"] == json!(0)
-                        && status["runtime"]["counters"]["started_transitions"].as_u64() >= Some(7)
+                        && status["runtime"]["counters"]["started_transitions"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            >= baseline_started + 7
                     {
                         break;
                     }
@@ -1677,7 +1708,7 @@ exit 0
             .unwrap_or(false)
             && diag["pending_transitions"] == json!(0)
             && counters["failed_transitions"] == json!(0)
-            && counters["started_transitions"].as_u64().unwrap_or(0) >= 7
+            && counters["started_transitions"].as_u64().unwrap_or(0) >= baseline_started + 7
             && counters["started_transitions"] == counters["completed_transitions"]
             && counters["released_transitions"] == counters["completed_transitions"]
         {
@@ -1699,7 +1730,7 @@ exit 0
         "{status}"
     );
     assert!(
-        counters["started_transitions"].as_u64().unwrap() >= 7,
+        counters["started_transitions"].as_u64().unwrap() >= baseline_started + 7,
         "{status}"
     );
     let changed: Vec<&Value> = notes
@@ -1718,11 +1749,15 @@ exit 0
             .any(|n| n["method"] == json!("palette.changed")),
         "final palette update was not published: {notes:?}"
     );
-    assert!(
-        notes
-            .iter()
-            .filter(|n| n["method"] == json!("wallpaper.changed"))
-            .all(|n| n["params"]["workspace"] == json!("4")),
-        "a stale workspace commit reached subscribers: {notes:?}"
+    let last_changed = changed.last().expect("a wallpaper.changed event");
+    assert_eq!(
+        last_changed["params"]["workspace"],
+        json!("4"),
+        "a stale workspace commit was last: {notes:?}"
+    );
+    assert_eq!(
+        last_changed["params"]["path"],
+        json!(w(4)),
+        "final committed path mismatch: {notes:?}"
     );
 }
