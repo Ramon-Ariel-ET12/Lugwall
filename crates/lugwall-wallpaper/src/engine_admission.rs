@@ -7,12 +7,170 @@ impl Engine {
                 continue;
             };
             let mut out = locks::lock(&handle);
+            let is_head = out.pending.keys().next().copied() == Some(result.sequence_id);
+            let current_prepared = out.pending_prepared_bytes;
+            let mut scheduled_release = 0usize;
+            let mut prepared_add = 0usize;
+            let mut matched = false;
             if let Some(pending) = out.pending.get_mut(&result.sequence_id) {
                 if pending.request.path == result.path && pending.prepared.is_none() {
-                    pending.prepared = Some(result.result);
+                    matched = true;
+                    if pending.prep_scheduled {
+                        scheduled_release = pending.prep_bytes;
+                        pending.prep_scheduled = false;
+                        pending.prep_bytes = 0;
+                    }
+                    match result.result {
+                        Ok(media) => {
+                            let bytes = prepared_bytes(&media);
+                            let fits = current_prepared.saturating_add(bytes)
+                                <= MAX_PENDING_PREPARED_BYTES_PER_OUTPUT;
+                            if fits || is_head || current_prepared == 0 {
+                                pending.prepared = Some(Ok(media));
+                                pending.prepared_bytes = bytes;
+                                pending.deferred_hint = 0;
+                                prepared_add = bytes;
+                            } else {
+                                // Hold the decoded size as a hint; the ordered
+                                // queue will retry when earlier prepared media
+                                // leaves the pending set.
+                                pending.prepared = None;
+                                pending.deferred_hint = bytes;
+                            }
+                        }
+                        Err(error) => {
+                            pending.prepared = Some(Err(error));
+                            pending.prepared_bytes = 0;
+                        }
+                    }
                 }
             }
+            if matched {
+                out.pending_prep_scheduled_bytes = out
+                    .pending_prep_scheduled_bytes
+                    .saturating_sub(scheduled_release);
+                out.pending_prepared_bytes = current_prepared.saturating_add(prepared_add);
+            }
         }
+    }
+
+    /// Submit preparation jobs in sequence order while the pending prepared
+    /// media budget has room. A queue-full error is returned for the first job
+    /// that could not be reserved; the caller may ignore it and retry later.
+    pub(crate) fn schedule_pending_preps(
+        &self,
+        handle: &Arc<Mutex<OutputRuntime>>,
+    ) -> Result<(), (u64, String)> {
+        let output_frame_bytes = {
+            let out = locks::lock(handle);
+            self.output_size(&out.output_id)
+                .and_then(|(w, h)| decode::checked_frame_bytes(w, h).ok())
+                .unwrap_or(16 * 1024 * 1024)
+        };
+        let mut out = locks::lock(handle);
+        let output_id = out.output_id.clone();
+        let prepared = out.pending_prepared_bytes;
+        let mut scheduled = out.pending_prep_scheduled_bytes;
+        let mut jobs: Vec<(u64, PrepJob)> = Vec::new();
+        for (&seq, pending) in out.pending.iter_mut() {
+            if pending.prepared.is_some() || pending.prep_scheduled {
+                continue;
+            }
+            let cost = pending.deferred_hint.max(output_frame_bytes).max(1);
+            let used = prepared.saturating_add(scheduled);
+            if used > 0 && used.saturating_add(cost) > MAX_PENDING_PREPARED_BYTES_PER_OUTPUT {
+                break;
+            }
+            pending.prep_scheduled = true;
+            pending.prep_bytes = cost;
+            scheduled = scheduled.saturating_add(cost);
+            jobs.push((
+                seq,
+                PrepJob {
+                    sequence_id: seq,
+                    output_id: output_id.clone(),
+                    path: pending.request.path.clone(),
+                    poster_dir: self.poster_dir.clone(),
+                },
+            ));
+        }
+        out.pending_prep_scheduled_bytes = scheduled;
+        for (seq, job) in jobs {
+            if let Err(err) = self.prep.submit(job) {
+                let reserved = if let Some(pending) = out.pending.get_mut(&seq) {
+                    if pending.prep_scheduled {
+                        pending.prep_scheduled = false;
+                        let bytes = pending.prep_bytes;
+                        pending.prep_bytes = 0;
+                        bytes
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                out.pending_prep_scheduled_bytes =
+                    out.pending_prep_scheduled_bytes.saturating_sub(reserved);
+                return Err((seq, err));
+            }
+        }
+        Ok(())
+    }
+
+    fn active_dimensions(&self, request: &PaintRequest, media: &PreparedMedia) -> (u32, u32) {
+        self.output_size(&request.output_id)
+            .or_else(|| {
+                media
+                    .image
+                    .as_ref()
+                    .map(|image| (image.width, image.height))
+            })
+            .unwrap_or((0, 0))
+    }
+
+    fn image_for_media(
+        &self,
+        request: &PaintRequest,
+        media: &PreparedMedia,
+    ) -> Result<Arc<Decoded>, String> {
+        if let Some(image) = &media.image {
+            return Ok(Arc::clone(image));
+        }
+        let job = PrepJob {
+            sequence_id: request.sequence_id,
+            output_id: request.output_id.clone(),
+            path: request.path.clone(),
+            poster_dir: self.poster_dir.clone(),
+        };
+        self.preparer
+            .prepare(&job)?
+            .image
+            .ok_or_else(|| "preparer returned no image".to_string())
+    }
+
+    fn request_reservation(&self, request: &PaintRequest, media: &PreparedMedia) -> usize {
+        let (w, h) = self.active_dimensions(request, media);
+        let instant =
+            request.effect.is_instant() || !self.backend.available() || request.duration_ms == 0;
+        active_frame_reservation(w, h, request.effect, instant)
+    }
+
+    /// True when the ordered head pending request fits the active frame byte
+    /// budget (or can always start when the output is idle).
+    pub(crate) fn pending_head_fits_budget(&self, out: &OutputRuntime) -> bool {
+        let Some(pending) = out.pending.values().next() else {
+            return false;
+        };
+        let media = match &pending.prepared {
+            None => return false,
+            Some(Err(_)) => return true,
+            Some(Ok(media)) => media,
+        };
+        if out.active.is_empty() {
+            return true;
+        }
+        let reserve = self.request_reservation(&pending.request, media);
+        out.active_reserved_bytes().saturating_add(reserve) <= MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT
     }
 
     /// Advance every active transition on every output and present one
@@ -36,6 +194,7 @@ impl Engine {
             list
         };
         for (name, handle) in handles {
+            let _ = self.schedule_pending_preps(&handle);
             self.admit_ready(&name, &handle, now, &mut report);
             self.reconcile_playback(&name, &handle);
             self.poll_playback(&name, &handle, now);
@@ -72,16 +231,16 @@ impl Engine {
         loop {
             let ready = {
                 let out = locks::lock(handle);
+                let Some(head) = out.pending.values().next() else {
+                    break;
+                };
                 if out.active.len() >= MAX_ACTIVE_TRANSITIONS_PER_OUTPUT {
                     break;
                 }
-                let Some((&seq, _)) = out.pending.iter().next() else {
+                if head.prepared.is_none() {
                     break;
-                };
-                let Some(pending) = out.pending.get(&seq) else {
-                    break;
-                };
-                if pending.prepared.is_none() {
+                }
+                if !self.pending_head_fits_budget(&out) {
                     break;
                 }
                 true
@@ -94,7 +253,7 @@ impl Engine {
                 let Some((&seq, _)) = out.pending.iter().next() else {
                     break;
                 };
-                let Some(pending) = out.pending.remove(&seq) else {
+                let Some(pending) = out.remove_pending(seq) else {
                     break;
                 };
                 let prepared = pending.prepared.expect("checked ready");
@@ -107,8 +266,14 @@ impl Engine {
                     continue;
                 }
             };
-            locks::write(&self.preloaded)
-                .insert(FrameKey::cache(&request.path), Arc::clone(&media.image));
+            let media_bytes = prepared_bytes(&media);
+            if media.image.is_some() {
+                locks::write(&self.preloaded).insert(
+                    FrameKey::cache(&request.path),
+                    media.clone(),
+                    media_bytes,
+                );
+            }
             let built = self.build_active(handle, &request, media.clone(), now);
             let active = match built {
                 Ok(mut active) => {
@@ -291,9 +456,7 @@ impl Engine {
                 )
             }
         };
-        let w_h = self
-            .output_size(&request.output_id)
-            .unwrap_or((media.image.width, media.image.height));
+        let w_h = self.active_dimensions(request, &media);
         let (w, h) = w_h;
         decode::checked_frame_bytes(w, h)?;
         let mut renderer = self.renderer();
@@ -301,7 +464,7 @@ impl Engine {
             &renderer,
             &request.output_id,
             &request.path,
-            &media.image,
+            media.image.as_ref(),
             w,
             h,
         ) {
@@ -309,10 +472,24 @@ impl Engine {
             Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
                 self.disable_gpu(&e.to_string());
                 renderer = self.renderer();
+                let image = self.image_for_media(request, &media)?;
                 let frame = renderer
-                    .cover_fit(&media.image, w, h)
+                    .cover_fit(&image, w, h)
                     .map_err(|e| e.to_string())?;
                 Arc::new(frame)
+            }
+            Err(_e) if media.image.is_none() => {
+                // The frame cache entry was evicted after the metadata-only
+                // cache hit. Decode once on the paint path instead of failing.
+                let image = self.image_for_media(request, &media)?;
+                let frame = renderer
+                    .cover_fit(&image, w, h)
+                    .map_err(|e| e.to_string())?;
+                let bytes = frame_bytes(&frame);
+                let key = FrameKey::new(&request.output_id, &request.path, w, h);
+                let frame = Arc::new(frame);
+                locks::lock(&self.frame_cache).insert(key, Arc::clone(&frame), bytes);
+                frame
             }
             Err(e) => return Err(e.to_string()),
         };
@@ -340,9 +517,10 @@ impl Engine {
                     Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
                         self.disable_gpu(&e.to_string());
                         renderer = self.renderer();
+                        let image = self.image_for_media(request, &media)?;
                         dest_frame = Arc::new(
                             renderer
-                                .cover_fit(&media.image, w, h)
+                                .cover_fit(&image, w, h)
                                 .map_err(|e| e.to_string())?,
                         );
                         source_frame = Arc::new(renderer.blank(w, h).map_err(|e| e.to_string())?);
@@ -353,9 +531,10 @@ impl Engine {
                 Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
                     self.disable_gpu(&e.to_string());
                     renderer = self.renderer();
+                    let image = self.image_for_media(request, &media)?;
                     dest_frame = Arc::new(
                         renderer
-                            .cover_fit(&media.image, w, h)
+                            .cover_fit(&image, w, h)
                             .map_err(|e| e.to_string())?,
                     );
                     source_frame = Arc::new(renderer.blank(w, h).map_err(|e| e.to_string())?);
@@ -419,6 +598,12 @@ impl Engine {
             max_frame_interval: None,
             last_reported_progress: 0.0,
             request_kind: request.kind,
+            reserved_bytes: active_frame_reservation(
+                w,
+                h,
+                if instant { Effect::Cut } else { request.effect },
+                instant,
+            ),
         })
     }
 }

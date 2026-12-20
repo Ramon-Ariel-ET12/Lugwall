@@ -6,7 +6,7 @@ cover-fit scaling, transition and blur shaders, texture copies/readback, and
 DMA-BUF export with DRM format modifiers.
 
 It has **no Wayland dependency**; presentation, buffer import and synchronization
-with the compositor live in `lugwall-wallpaper/src/live.rs`.
+with the compositor live in `lugwall-wallpaper/src/live/`.
 
 ## Build and shaders
 
@@ -41,9 +41,11 @@ Re-exported from `lib.rs`:
   `drm_format`, `width`, `height`; `texture()`/`into_texture()`.
 - `Transition` + shared `TransitionSpec { effect, direction, easing }`:
   uploads input frames and renders transition/blur frames into a target texture
-  via `Transition::new`, `prepare()` (one-time blur setup), `render_into(target,
-  progress)`. `GpuRenderer` rebuilds the backend transition when active media
-  frames change, keeping animation progress independent.
+  via `Transition::new`, `update_frames` (replace one changed live frame without
+  discarding blur preparation when only the destination changed), `prepare()`
+  (one-time blur setup), `render_into(target, progress)`. `GpuRenderer` updates
+  the backend transition in place when active media frames change, keeping
+  animation progress independent.
 - `Effect` (`Slide`, `Fade`, `Cut`, `Zoom`, `Blur`, `Wipe`, `Circle`, `Split`),
   `Direction` (`Forward`, `Backward`, `Flat`), `Easing` (`Linear`, `EaseIn`,
   `EaseOut`, `EaseInOut`) with `Easing::apply(t)`.
@@ -54,7 +56,12 @@ Re-exported from `lib.rs`:
 
 ## Implementation structure
 
-`vk.rs` contains all Vulkan code and `unsafe` blocks. High-level steps:
+All Vulkan code and `unsafe` blocks live under `src/vk/`: `mod.rs` (types,
+constants, `GpuInfo`), `inner.rs` (device state and memory reservation),
+`device.rs` (instance/device selection, render passes/pipelines, command
+submission), `resources.rs` (texture creation/upload/readback/DMA-BUF),
+`vk/scale.rs` (fullscreen draw, copy and cover-fit scaling), and `vk/transition.rs`
+(effect transitions and blur). High-level steps:
 
 1. Dynamically load Vulkan via `ash::Entry::load`; enumerate physical devices
    with required extensions/features; skip software rasterizers
@@ -73,7 +80,7 @@ Re-exported from `lib.rs`:
 
 ## Safety invariants
 
-All Vulkan `unsafe` is confined to `vk.rs`. The public API is safe RAII and
+All Vulkan `unsafe` is confined to `src/vk/`. The public API is safe RAII and
 enforces:
 
 - One device mutex serializes every device/queue operation; every submission
@@ -85,8 +92,11 @@ enforces:
 - Drop order is controlled so textures do not outlive device destruction; after a
   lost device (`VkError::DeviceLost` latched under the lock), child objects are
   left to the driver where destroying against a hung device would be invalid.
-- Memory/allocations are bounded; framebuffers/command objects are cleaned up on
-  error paths; explicit synchronization resources are rolled back on errors.
+- Memory/allocations are bounded by the device budget; texture and staging
+  reservations release the actual driver-allocation size (including alignment),
+  and lost-device drops release budget accounting. Framebuffers/command objects
+  are cleaned up on error paths; explicit synchronization resources are rolled
+  back on errors.
 - Exported DMA-BUF FDs are checked and marked `FD_CLOEXEC` before crossing into
   the Wayland backend.
 
@@ -97,8 +107,8 @@ enforces:
     `cover_fit_bgra` crop/filter choices (Lanczos3/Triangle as implemented in
     the shader);
   - transition jobs accept the current immutable old/new frames on every render,
-    preparing and rendering on GPU; animated media frames render into a work
-    target and copy into the DMA-BUF presentation buffer;
+    updating `Transition` in place and rendering on GPU; animated media frames
+    render into a work target and copy into the DMA-BUF presentation buffer;
   - `Frame::Gpu(Texture)` lets the live backend attach a DMA-BUF without CPU
     readback; `readback()` is the fallback for `wl_shm (gpu readback)`. Texture
     handles are reference-counted (`Arc<TextureInner>`), so active transition
@@ -114,5 +124,7 @@ enforces:
   environments; skips when no hardware GPU is present.
 - GPU correctness tests live in `crates/lugwall-wallpaper/tests/` (CPU/GPU
   scaling, effects, easing, endpoints, masks, fallback) and are hardware-gated.
+- `src/vk/tests.rs` also covers allocation budget release and in-place transition
+  frame updates without re-preparing blur.
 - Benchmarks: `crates/lugwall-wallpaper/examples/graphics_bench.rs` (requires
   `--features gpu`).

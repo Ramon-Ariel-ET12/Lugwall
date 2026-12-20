@@ -6,5 +6,8 @@ license.workspace = true
 
 [dependencies]
 lugwall-core = { path = "../lugwall-core" }
+
+[dev-dependencies]
+# The streaming cover-fit implementation is verified against the historical
+# `image` resampler as a test oracle.
 image = { workspace = true }
-libc = { workspace = true }

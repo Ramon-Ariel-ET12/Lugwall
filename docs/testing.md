@@ -22,7 +22,9 @@ cargo build --workspace --release --locked
 tests the degraded-capable binary. `cargo check -p lugwall --features live`
 verifies CPU-only live presentation without Vulkan. System build dependencies:
 `pkg-config` plus FFmpeg development libraries (`libavformat`, `libavcodec`,
-`libavutil`, `libswscale`).
+`libavutil`, `libswscale`). The daemon enables a single glibc malloc arena at
+startup so freed decode/transition buffers are reused instead of retained in
+per-worker arenas.
 
 ## Test isolation
 
@@ -43,16 +45,16 @@ verifies CPU-only live presentation without Vulkan. System build dependencies:
 | Crate | Where | What it covers |
 |---|---|---|
 | `lugwall-core` | `src/config.rs`, `src/paths.rs`, `src/media.rs`, `src/render.rs` module tests | Config defaults/validation/env overrides/provenance, path resolution/fallbacks, media hints, shared effect/easing names, direction and frame limits. |
-| `lugwall-cpu` | `src/lib.rs`, `src/transition.rs` module tests | Cover-fit scaling, all effect endpoints/midpoints, slide/wipe/split/circle/zoom/blur semantics, exact circle integer mask, blank/tiny frames. |
+| `lugwall-cpu` | `src/lib.rs`, `src/transition_tests.rs` module tests | Streaming cover-fit parity against the reference resampler, all effect endpoints/midpoints, slide/wipe/split/circle/zoom/blur semantics, exact circle integer mask, blank/tiny frames. |
 | `lugwall-colors` | Module tests in `rgb`, `extract`, `scheme`, `palette`, `cache`, `template/*` | Parsing/HSL/contrast/mix, source sampling and limits, variant ordering and readability, palette JSON round-trip, cache invalidation, template context/filters/strict errors/hooks/quoting/transaction rollback/roll-forward, catalog precedence/seed/restore. |
 | `lugwall-colors` | `tests/shipped_templates.rs` | Renders every file in `assets/templates/`, checks no unsubstituted keywords/color presence, validates `palette.json`, renders the full configured set through the catalog and tests seeding. |
-| `lugwall-wallpaper` | Module tests in `lib`, `engine_*`, `scene`, `prep`, `media`, `assign`, `decode`, `transition`, `pacing`, `player`, `watch`, `monitor`, `live`, `render`, `backend`; `src/tests.rs` | Assignment validation/atomicity, native decoder fixtures/probe/poster, decode caps/cover-fit, scheduler timing, watcher parsing/backoff, monitor JSON parsing, live slot/callback/sync bookkeeping. `src/tests.rs` holds the mandatory deterministic concurrency suite A–I (4→3→4, rapid 1..7 overlap, independent clocks, reverse preparation completion, repeated A/B/A/B/A integrity, occluded and exposed transition frame rendering with rendered/composited/occluded/presented counters, mixed image/GIF/video decoder ownership, presentation backpressure not stopping clocks, multi-monitor isolation, deterministic stress with scripted backpressure, and scripted live-media frame delivery with deferred decoder release) plus native GIF/video pipeline and rapid-switch tests using real fixtures, virtual `Instant` clock and recording backend. |
+| `lugwall-wallpaper` | Module tests in `lib`, `engine_*`, `scene`, `prep`, `media`, `assign`, `decode`, `transition`, `pacing`, `player`, `watch`, `monitor`, `live/*`, `render`, `backend`; `src/tests/{concurrency,lifecycle,media,memory}.rs` | Assignment validation/atomicity, native decoder fixtures/probe/poster, decode caps/cover-fit, scheduler timing, watcher parsing/backoff, monitor JSON parsing, live slot/callback/sync bookkeeping. `src/tests/concurrency.rs` holds the mandatory deterministic concurrency suite A–I (4→3→4, rapid 1..7 overlap, independent clocks, reverse preparation completion, repeated A/B/A/B/A integrity, occluded and exposed transition frame rendering with rendered/composited/occluded/presented counters, mixed image/GIF/video decoder ownership, presentation backpressure not stopping clocks, multi-monitor isolation, deterministic stress with scripted backpressure, and scripted live-media frame delivery with deferred decoder release). `lifecycle.rs`, `media.rs` and `memory.rs` add native GIF/video pipeline tests, cache/file-change behavior, byte-budget eviction, cache-hit preparation skipping, active-frame byte admission and deferred pending preparation budgets. |
 | `lugwall-wallpaper` | `tests/engine_graphics.rs` | Headless GPU paint path, multi-monitor CPU paints, CPU fallback after simulated GPU failures. |
 | `lugwall-wallpaper` | `tests/fallback_selection.rs` | CPU/GPU/auto backend selection rules and fallback reasons without requiring a display. |
 | `lugwall-wallpaper` | `tests/gpu_correctness.rs` (hardware-gated) | CPU reference vs GPU scaling (Lanczos3/Triangle/crop/odd sizes/1080p), all transition effects/directions, easing curves, alpha, exact endpoints and circle masks; tolerances at most one 8-bit level (MAE < 0.5 scaling, < 0.05 transitions), identical palettes because extraction is CPU. |
-| `lugwall-gpu` | `tests/smoke.rs` + `vk.rs` module tests | Vulkan loader/device selection, invalid inputs, modifier export/round-trip, cross-device/aliased textures, readback, resource lifecycle and device-loss error handling; skips without hardware. |
-| `lugwall` | Module tests in `cli`, `ipc`, `pipeline`, `daemon`, `state`, `app` | Clap parsing/exit codes, IPC framing/limits/event ordering/reaping/startup lock, pipeline drain/coalescing/supersession, state corruption/update, startup arg parsing, config glue. |
-| `lugwall` | `tests/integration.rs` | Real daemon and CLI flows in sandboxed temp roots: set/batch, events, variant override, reload, restart, workspace attribution, rapid overlapping workspace events with final theme sync, cache, template actions, shutdown. |
+| `lugwall-gpu` | `tests/smoke.rs` + `src/vk/tests.rs` module tests | Vulkan loader/device selection, invalid inputs, modifier export/round-trip, cross-device/aliased textures, readback, resource lifecycle, allocation-budget release, in-place transition frame updates and device-loss error handling; skips without hardware. |
+| `lugwall` | Module tests in `cli` (`cli/tests.rs`, `cli/commands.rs`), `ipc` (`ipc/tests.rs`), `pipeline` (`pipeline/{runtime,chains,config}.rs`), `daemon` (`daemon/{rpc,process,tests}.rs`), `state`, `app` | Clap parsing/exit codes, IPC framing/limits/event ordering/reaping/startup lock, pipeline drain/coalescing/supersession, state corruption/update, startup arg parsing, config glue. |
+| `lugwall` | `tests/integration.rs` + `tests/integration/{daemon,cli,workspace}.rs` | Real daemon and CLI flows in sandboxed temp roots: set/batch, events, variant override, reload, restart, workspace attribution, rapid overlapping workspace events with final theme sync, cache, template actions, shutdown. |
 
 ## CI checks
 
@@ -142,3 +144,12 @@ workspace assigned a real MP4 produced increasing `playback_frames_decoded` and
 `playback_frames_presented` with zero `playback_errors`, no `mpvpaper`/`ffmpeg`
 children, and stopped the decoder after switching away. The CPU-only
 `--features live` build and the all-features CPU/GPU tests both pass.
+
+Memory verification after the byte-budget and streaming-resampling changes used
+the same isolated-daemon suite on Hyprland (backend `gpu` and `cpu` on
+HDMI-A-1 1920×1080): fresh startup, 10 sequential still previews, five rapid
+workspace bursts, all effects, 4K/1440p previews, three MP4 and two GIF playback
+cycles, then a 15 s switching loop. Peak RSS dropped from 572 MiB to 164 MiB
+(GPU) and from 646 MiB to 215 MiB (CPU); steady RSS after the long loop was
+164 MiB (GPU) and 215 MiB (CPU), with `failed_transitions == 0` in both runs.
+Details are in [fixes/memory-bounded-rendering.md](fixes/memory-bounded-rendering.md).

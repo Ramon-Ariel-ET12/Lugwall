@@ -123,9 +123,9 @@ a plan; it is the current boundary.
   checks scaling (upscale Lanczos3, downscale Triangle, crop, odd sizes, plus a
   1080p case), every transition effect and direction, easing curves, alpha
   handling, exact endpoints and exact circle masks across sizes/progress;
-  `lugwall-gpu`'s tests cover DMA-BUF modifier round-trips, invalid inputs,
+  `lugwall-gpu`'s `src/vk/tests.rs` cover DMA-BUF modifier round-trips, invalid inputs,
   cross-device/aliased textures, concurrent readback, device-loss errors and
-  resource lifecycle; `live.rs` unit tests cover implicit/explicit slot
+  resource lifecycle; `live/` module tests cover implicit/explicit slot
   bookkeeping; `engine_graphics` covers GPU headless paints, multi-monitor CPU
   paints and CPU fallback after simulated GPU failures (cover-fit and
   transition). Tolerances are at most one 8-bit level difference on

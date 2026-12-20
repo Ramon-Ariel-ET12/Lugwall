@@ -58,7 +58,7 @@ coverage matter beyond a changelog line.
 
 ### Regression coverage
 
-`crates/lugwall-wallpaper/src/tests.rs` (deterministic A–I suite plus native fixtures):
+`crates/lugwall-wallpaper/src/tests/{concurrency,lifecycle,media,memory}.rs` (deterministic A–I suite plus native fixtures and memory regression coverage):
 
 - `test_a_workspace_4_to_3_to_4_completes_both_and_ends_on_4`
 - `test_b_rapid_traversal_runs_concurrently_in_event_order`

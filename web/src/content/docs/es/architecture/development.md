@@ -96,11 +96,16 @@ ni red. Lo más destacado:
   comparan el escalado y todos los efectos de transición entre CPU y GPU, y el
   comportamiento de respaldo; las pruebas condicionadas al hardware se omiten
   limpiamente cuando no hay una GPU física.
-- `crates/lugwall-gpu/tests/smoke.rs` cubre el envoltorio Vulkan (carga,
-  selección de dispositivo, ciclo de vida de recursos) en un entorno sin
-  cabecera.
-- `crates/lugwall/tests/integration.rs` ejercita la cadena del demonio, el orden
-  de IPC, la persistencia del estado y la CLI.
+- `crates/lugwall-gpu/tests/smoke.rs` y `crates/lugwall-gpu/src/vk/tests.rs`
+  cubren el envoltorio Vulkan (carga, selección de dispositivo, ciclo de vida de
+  recursos, contabilidad de asignaciones y actualización de transiciones en
+  sitio) en un entorno sin cabecera.
+- `crates/lugwall-wallpaper/src/tests/{concurrency,lifecycle,media,memory}.rs`
+  cubren transiciones concurrentes deterministas, reproducción nativa de medios,
+  ciclo de vida y regresiones de presupuestos de bytes.
+- `crates/lugwall/tests/integration.rs` y
+  `crates/lugwall/tests/integration/{daemon,cli,workspace}.rs` ejercitan la
+  cadena del demonio, el orden de IPC, la persistencia del estado y la CLI.
 
 La CI (`.github/workflows/ci.yml`) ejecuta formato, las dos configuraciones de
 clippy, las pruebas anteriores, la comprobación de MSRV 1.88,

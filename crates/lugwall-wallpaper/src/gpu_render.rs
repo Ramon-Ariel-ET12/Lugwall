@@ -22,10 +22,8 @@ impl GpuRenderer {
 }
 
 struct GpuJob {
-    gpu: vg::Gpu,
     old: vg::Texture,
     new: vg::Texture,
-    spec: vg::TransitionSpec,
     transition: vg::Transition,
 }
 
@@ -53,10 +51,18 @@ impl FrameTransition for GpuJob {
             ));
         };
         if !old_tex.same(&self.old) || !new_tex.same(&self.new) {
-            self.old = old_tex.clone();
-            self.new = new_tex.clone();
-            self.transition = vg::Transition::new(&self.gpu, &self.old, &self.new, self.spec)?;
-            self.transition.prepare()?;
+            let old_changed = !old_tex.same(&self.old);
+            let new_changed = !new_tex.same(&self.new);
+            self.transition.update_frames(
+                old_changed.then_some(old_tex),
+                new_changed.then_some(new_tex),
+            )?;
+            if old_changed {
+                self.old = old_tex.clone();
+            }
+            if new_changed {
+                self.new = new_tex.clone();
+            }
         }
         self.transition.render_into(target, progress)?;
         Ok(())
@@ -111,10 +117,8 @@ impl FrameRenderer for GpuRenderer {
         };
         let transition = vg::Transition::new(&self.gpu, old_tex, new_tex, spec)?;
         Ok(Box::new(GpuJob {
-            gpu: self.gpu.clone(),
             old: old_tex.clone(),
             new: new_tex.clone(),
-            spec,
             transition,
         }))
     }

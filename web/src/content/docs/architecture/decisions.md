@@ -104,7 +104,9 @@ when asynchronous preparation finishes out of order. Once admitted, every
 transition has immutable source/destination snapshots, its own elapsed clock and
 an explicit `Created → Running → Completed → Released` lifecycle. A new event
 never cancels, resets or overwrites an active transition; up to 16 transitions
-can run concurrently on one output, with up to 64 ordered pending requests.
+can run concurrently on one output, subject to the active-frame byte budget
+(128 MiB; five concurrent at 1080p, one at 4K), with up to 64 ordered pending
+requests and a 64 MiB prepared-media budget.
 
 **Why.** The reported failures came from coupling animation state to the newest
 workspace request: rapid switches cancelled each other, a blocked paint thread
@@ -116,10 +118,11 @@ another workspace's media.
 
 **Consequence.** Every started transition reaches a terminal state. Multiple
 animations advance every tick without waiting for one another; a full active set
-queues prepared requests in order and pending overflow is an explicit counted
-overload error, not an unbounded queue. Preparation uses a bounded worker pool;
-probing, first-frame decode and native poster generation never run on the paint
-thread. The daemon has a dedicated paint thread and a separate theme-sync thread
+or exhausted frame byte budget queues prepared requests in order and pending
+overflow is an explicit counted overload error, not an unbounded queue.
+Preparation uses a bounded worker pool; probing, first-frame decode and native
+poster generation never run on the paint thread, and pending preparation jobs are
+scheduled within the media byte budget. The daemon has a dedicated paint thread and a separate theme-sync thread
 so palette/template work cannot stall animation, and the watcher submits events
 directly to the engine. Post-switch cut re-asserts are deferred until the output
 has no active animation.
@@ -155,6 +158,36 @@ snapshot mechanisms; shared mutable targets are not allowed. Diagnostics
 (`status.runtime`) identify per-output and per-transition progress, lifecycle,
 rendered/composited/occluded/presented frame counts, terminal-frame state and
 frame intervals.
+
+## Memory is budgeted by bytes, not only counts
+
+**Decision.** Cover-fitted frames and decoded media use entry-and-byte-bounded
+caches (`PRELOADED_BYTES_CAP = 8 MiB`, `FRAME_CACHE_BYTES_CAP = 48 MiB`), active
+transitions reserve frames against `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 128 MiB`
+(destination snapshot, private targets and blur intermediates), and pending
+preparation holds at most `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 64 MiB` of
+decoded media. A cover-fitted cache hit reuses metadata without retaining source
+pixels or submitting a preparation job. The CPU resampler is a streaming row
+pass with one output allocation instead of a full-size float intermediate; the
+preparer decodes a still once through the native probe and discards the animation
+probe frame without allocating a second full frame. The daemon bounds the glibc
+arena pool at startup so freed decode/transition buffers are reused instead of
+retained per worker thread.
+
+**Why.** Count-only limits multiplied by 4K frames, redundant decode/probe
+passes, full-frame float intermediates and per-transition target sets produced
+hundreds of megabytes of resident memory during ordinary workspace switching.
+Large allocations that were freed were also retained in per-thread glibc arenas,
+making RSS plateau far above the live working set.
+
+**Consequence.** Memory scales with the output byte budgets instead of wallpaper
+resolution or event burst length. At 1080p up to five transitions animate
+simultaneously; at 4K the budgets admit one at a time while queued requests
+remain ordered and every started transition still completes. The GPU fallback
+path clears all reachable GPU frames and presentation state before switching to
+CPU, and `status.runtime` exposes the byte diagnostics. `live/` bounds retired
+and graveyard buffer pools, restores a slot on a failed SHM write, and keeps at
+most one frame callback outstanding per output.
 
 ## Frame callbacks belong to outputs, not transitions
 
@@ -252,8 +285,8 @@ negotiation and explicit-sync control. Direct Vulkan via `ash` needs no build-ti
 system library (it loads `libvulkan.so.1` dynamically and falls back to CPU when
 absent), exposes DRM format modifiers and explicit sync, and keeps a small
 dependency footprint. All `unsafe` Vulkan calls are confined to
-`lugwall-gpu/src/vk.rs`; the DRM syncobj ioctls for explicit presentation live in
-one small module in `live.rs`. Decoding and palette extraction stay on CPU: the
+`lugwall-gpu/src/vk/`; the DRM syncobj ioctls for explicit presentation live in
+`crates/lugwall-wallpaper/src/live/sync.rs`. Decoding and palette extraction stay on CPU: the
 palette works on a 160 px thumbnail where a transfer costs more than the compute,
 and decoding is the shared input stage.
 

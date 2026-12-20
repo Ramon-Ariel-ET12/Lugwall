@@ -32,15 +32,18 @@ admitted in event order even when asynchronous media preparation completes out
 of order. Started transitions have independent elapsed clocks, immutable
 source/destination snapshots and explicit
 `Created → Running → Completed → Released` lifecycles: several can run
-concurrently on one output (bounded at 16 active, 64 pending) and a new event
-never cancels, resets or overwrites an older animation. A deterministic
+concurrently on one output (bounded at 16 active and by a 128 MiB active-frame
+byte budget, 64 pending, 64 MiB prepared-media budget) and a new event never
+cancels, resets or overwrites an older animation. A deterministic
 per-output compositor orders full-screen opaque layers by sequence id, presents
 one coherent frame per available Wayland frame callback, and keeps the newest
 completed destination authoritative so a late older completion cannot overwrite
 it. Every due transition renders its own frames independently, including
 occluded layers; each still renders its terminal frame before release, and
 diagnostics distinguish rendered, composited and occluded frames. Preparation
-runs off the paint thread in a bounded worker pool. GIF/video wallpapers are
+runs off the paint thread in a bounded worker pool (two workers, budgeted pending
+preparation and byte-bounded frame/media caches; a cover-fit cache hit skips
+decoding). GIF/video wallpapers are
 decoded natively by bounded per-`(monitor, path)` decoder threads feeding
 timestamped immutable frames through small queues; sessions are kept alive while
 any active transition source/destination or the completed top layer references

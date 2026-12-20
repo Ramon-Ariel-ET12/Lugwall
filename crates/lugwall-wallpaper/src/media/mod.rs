@@ -170,6 +170,27 @@ impl NativeDecoder {
         }))
     }
 
+    /// Advance to the next frame without converting or retaining its pixels.
+    /// Used to detect animation without allocating a second full-frame buffer.
+    pub fn next_frame_discard(&mut self) -> Result<bool, String> {
+        let mut pts_us = 0i64;
+        let mut duration_us = 0i64;
+        let rc = unsafe {
+            lw_media_next_frame(
+                self.raw.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut pts_us,
+                &mut duration_us,
+            )
+        };
+        match rc {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(self.error()),
+        }
+    }
+
     pub fn rewind(&mut self) -> Result<(), String> {
         let rc = unsafe { lw_media_rewind(self.raw.as_ptr()) };
         if rc == 0 {
@@ -195,9 +216,9 @@ pub fn probe(path: &Path) -> Result<MediaProbe, String> {
     let Some(first) = decoder.next_frame()? else {
         return Err("media contains no decodable frame".into());
     };
-    // A second frame proves animation; discard it so callers can start from the
-    // beginning without hidden decoder state.
-    let second = decoder.next_frame()?.is_some();
+    // A second frame proves animation; discard it without a second allocation
+    // so callers can start from the beginning without hidden decoder state.
+    let second = decoder.next_frame_discard()?;
     let info = decoder.info();
     let mut probe = MediaProbe {
         info,
@@ -210,6 +231,17 @@ pub fn probe(path: &Path) -> Result<MediaProbe, String> {
         probe.info.duration_us = first.timing.duration_us.max(0);
     }
     Ok(probe)
+}
+
+/// Animation-only probe used by synchronous capability checks. It never
+/// allocates a converted Rust frame buffer; the first frame's pixels are not
+/// needed to answer whether a second frame exists.
+fn probe_animated_only(path: &Path) -> Result<bool, String> {
+    let mut decoder = NativeDecoder::open(path)?;
+    if !decoder.next_frame_discard()? {
+        return Err("media contains no decodable frame".into());
+    }
+    decoder.next_frame_discard()
 }
 
 /// Probe cached by path, size and mtime for repeated synchronous checks.
@@ -226,8 +258,8 @@ pub fn is_animated(path: &Path) -> bool {
             }
         }
     }
-    let animated = match probe(path) {
-        Ok(info) => info.animated,
+    let animated = match probe_animated_only(path) {
+        Ok(animated) => animated,
         Err(_) => lugwall_core::is_animated_media(path),
     };
     let mut cache = crate::locks::lock(&PROBE_CACHE);
@@ -393,6 +425,8 @@ mod tests {
         assert_eq!((still_probe.info.width, still_probe.info.height), (8, 6));
         let gif = fixture("two_frame.gif");
         let gif_probe = probe(&gif).unwrap();
+        assert!(probe_animated_only(&gif).unwrap());
+        assert!(!probe_animated_only(&still).unwrap());
         let poster = write_poster(&dir, &gif, &gif_probe.first).unwrap();
         assert!(poster.is_file());
         let decoded = image::open(&poster).unwrap().to_rgba8();

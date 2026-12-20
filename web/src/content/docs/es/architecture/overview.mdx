@@ -31,7 +31,8 @@ admiten en orden de evento aunque la preparación asíncrona de medios termine e
 otro orden. Las transiciones iniciadas tienen relojes independientes por tiempo
 transcurrido, instantáneas inmutables de origen/destino y ciclos explícitos
 `Created → Running → Completed → Released`: varias pueden correr a la vez en una
-salida (límite de 16 activas y 64 pendientes) y un evento nuevo nunca cancela,
+salida (límite de 16 activas y presupuesto de 128 MiB de fotogramas activos, 64
+pendientes y 64 MiB de medios preparados) y un evento nuevo nunca cancela,
 reinicia ni sobrescribe una animación anterior. Un compositor determinista por
 salida ordena capas opacas de pantalla completa por secuencia, presenta un único
 fotograma coherente por llamada de fotograma disponible y mantiene autoritativo
@@ -40,7 +41,9 @@ lo sobrescriba. Cada transición pendiente renderiza sus propios fotogramas de
 forma independiente, incluidas las capas ocluidas; todas generan su fotograma
 terminal antes de liberarse, y los diagnósticos distinguen fotogramas
 renderizados, compuestos y ocluidos. La preparación corre fuera del hilo de
-pintado en un grupo de trabajadores acotado. Los fondos GIF/vídeo se decodifican
+pintado en un grupo de trabajadores acotado (dos trabajadores, preparación
+pendiente presupuestada y cachés de fotogramas/medios acotadas por bytes; un
+acierto de cover-fit se salta la decodificación). Los fondos GIF/vídeo se decodifican
 nativamente en hilos decodificadores acotados por `(monitor, ruta)` que envían
 fotogramas inmutables con marca de tiempo por colas pequeñas; las sesiones siguen
 vivas mientras cualquier origen/destino de transición activa o la capa superior

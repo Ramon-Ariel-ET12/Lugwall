@@ -40,11 +40,14 @@ Version 0.2.3 is in the tree but not tagged yet.
   output and prevents older transitions from overwriting newer destinations.
 - Additive `status.runtime` diagnostics: per-output sequence counters,
   active/pending counts, presented workspace/wallpaper/sequence, frame-callback
-  readiness, playback paths/frame counters, active render-target count,
-  lifecycle counters and per-transition progress/identity/frame-interval data.
-- Bounded asynchronous media preparation (`PrepService`, four workers, queue cap
-  128) with identity-tagged results, off the paint thread; a transition's source
-  and destination media stay alive across cache eviction.
+  readiness, playback paths/frame counters, active render-target count and byte
+  diagnostics, lifecycle counters and per-transition
+  progress/identity/frame-interval data.
+- Bounded asynchronous media preparation (`PrepService`, two workers, queue cap
+  128) with identity-tagged results and byte-budgeted pending admission, off the
+  paint thread; a transition's source and destination media stay alive across
+  cache eviction. Frame/media caches are bounded by entries and bytes, and
+  cover-fit cache hits skip decoding.
 - Per-output Wayland frame-callback pacing with a 50 ms fallback and non-blocking
   SHM/DMA-BUF slot acquisition with explicit 2 ms retry scheduling; native media
   lifecycle is independent from transitions, with decoder sessions kept while an
@@ -197,6 +200,27 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Fixed
 
+- Long-lived daemon memory no longer grows into hundreds of megabytes during
+  ordinary switching, 4K previews or video/GIF playback. Cover-fit scaling is a
+  streaming row resampler with no full-size float intermediate or source copy;
+  native preparation decodes a still once and probes a second frame without a
+  full allocation; frame/media caches are bounded by bytes; active transition
+  frames and pending decoded media are admitted against per-output byte budgets
+  (128 MiB and 64 MiB); and the daemon bounds glibc malloc arenas so freed
+  full-frame buffers are reused. On the reference Hyprland/RADV suite the GPU
+  daemon dropped from 570/572 MiB RSS/peak to 164/164 MiB and the CPU daemon from
+  517/646 MiB to 215/215 MiB.
+- GPU fallback now clears every reachable GPU snapshot/live frame and drops
+  presentation state before switching to CPU, so a failed Vulkan device cannot
+  stay pinned; texture drops release budget accounting after device loss,
+  staging reservations account for the driver allocation size, and animated
+  transition frame updates reuse the backend transition/blur state when only
+  the destination changed.
+- The live Wayland backend refuses new pool creation beyond the 256 MiB
+  retired/graveyard retention budget, restores an SHM slot when a write fails,
+  destroys partially created SHM pools/buffers on error, and keeps at most one
+  frame callback outstanding per output (timeout pacing no longer arms new
+  callbacks).
 - Every started transition now renders its own animation frames independently,
   including transitions hidden below a newer opaque layer. Previously only the
   highest-sequence transition produced frames while older active transitions

@@ -191,20 +191,40 @@ tests. Treat them as review checklist items when changing the implementation.
 
 - Extraction limits: 64 MiB encoded input, 64,000,000 decoded pixels, 64 MiB
   video first-frame output, 15 s ffmpeg timeout; pixels with alpha < 128 are
-  ignored. Decoded image/preload/frame/poster caches are bounded (`Bounded`).
+  ignored. Decoded media and cover-fitted frame caches are bounded by both entry
+  count and bytes (`PRELOADED_BYTES_CAP = 8 MiB`, `FRAME_CACHE_BYTES_CAP =
+  48 MiB`); frame-cache hits skip preparation entirely.
+- Active transition frames are admitted against a per-output byte budget
+  (`MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 128 MiB`, including render targets and
+  blur intermediates) in addition to the 16-transition count cap. Prepared
+  pending requests are limited to `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 64
+  MiB`; later requests stay queued and are scheduled as earlier ones are
+  admitted/released. At 1080p this permits five simultaneous transitions; at
+  4K it permits one instead of 16 full-frame target sets.
 - Image decoding and palette extraction stay on CPU for both CPU and GPU
   renderers, so palettes are identical across backends. The palette samples a
   ≤160×160 thumbnail. Media preparation runs in a bounded worker pool (queue
-  cap 128, four workers) and never decodes synchronously on the paint thread.
+  cap 128, two workers), decodes each still once through the native probe
+  (reusing its first frame and discarding the animation probe frame without a
+  full Rust allocation), rejects oversized frames before decoding, and never
+  decodes synchronously on the paint thread.
 - GPU render failures fall back to CPU at runtime and record `fallback_reason`;
   DMA-BUF presentation failure falls back to `wl_shm` readback per output;
   failed explicit-sync setup retries implicit DMA-BUF.
 - GPU DMA-BUF slots are retired only after compositor release; explicit timeline
-  slots stay associated with the session they were committed on; exported FDs
-  are `FD_CLOEXEC` and checked. All Vulkan `unsafe` stays in
-  `crates/lugwall-gpu/src/vk.rs`; device operations serialize through one mutex
+  slots stay associated with the session they were committed on; retired and
+  graveyard pools are bounded (`MAX_RETIRED_POOL_BYTES = 256 MiB`) and new pool
+  creation is refused beyond the cap until releases arrive. A failed SHM write
+  restores slot availability; at most one frame callback per output is
+  outstanding (timeout pacing keeps committing without arming extra callbacks).
+  Exported FDs are `FD_CLOEXEC` and checked. All Vulkan `unsafe` stays under
+  `crates/lugwall-gpu/src/vk/`; device operations serialize through one mutex
   and wait for their fences, while the engine never holds per-output/transition
   state locks across renderer/backend calls.
+- Runtime fallback clears every reachable `Frame::Gpu` from outputs and caches
+  and drops GPU presentation state before switching to CPU, and `status.runtime`
+  exposes byte diagnostics for active frames, pending preparation, playback
+  queues, frame cache and media cache.
 - CPU and GPU frames must remain within documented tolerances: at most one
   8-bit level difference on scaling/transitions, exact endpoints and circle
   masks, identical palettes.

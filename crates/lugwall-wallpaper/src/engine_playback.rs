@@ -117,7 +117,7 @@ impl Engine {
                             }
                             rt.frames_decoded = rt.frames_decoded.saturating_add(1);
                             locks::lock(&self.counters).playback_frames_decoded += 1;
-                            while rt.pending.len() >= 4 {
+                            while rt.pending.len() >= 2 {
                                 rt.pending.pop_front();
                                 rt.frames_dropped = rt.frames_dropped.saturating_add(1);
                                 locks::lock(&self.counters).playback_frames_dropped += 1;
@@ -238,13 +238,17 @@ impl Engine {
                 consider(retry);
             }
             if !out.pending.is_empty() {
-                let head_ready = out
+                let head_admissible = out
                     .pending
                     .values()
                     .next()
-                    .map(|p| p.prepared.is_some())
+                    .map(|p| match p.prepared.as_ref() {
+                        Some(Ok(_)) => self.pending_head_fits_budget(&out),
+                        Some(Err(_)) => true,
+                        None => false,
+                    })
                     .unwrap_or(false);
-                if head_ready && out.active.len() < MAX_ACTIVE_TRANSITIONS_PER_OUTPUT {
+                if head_admissible && out.active.len() < MAX_ACTIVE_TRANSITIONS_PER_OUTPUT {
                     consider(now);
                 }
             }
@@ -358,15 +362,35 @@ impl Engine {
                                 + usize::from(t.recycle.is_some())
                         })
                         .sum(),
+                    active_frame_bytes: out.active_reserved_bytes(),
+                    pending_prepared_bytes: out.pending_prepared_bytes,
+                    pending_prep_reserved_bytes: out.pending_prep_scheduled_bytes,
+                    playback_pending_frames: out.playback.values().map(|rt| rt.pending.len()).sum(),
+                    playback_pending_bytes: out
+                        .playback
+                        .values()
+                        .flat_map(|rt| rt.pending.iter())
+                        .map(|frame| frame.image.rgba.len())
+                        .sum(),
                 },
             );
         }
+        let (frame_cache_entries, frame_cache_bytes) = {
+            let cache = locks::lock(&self.frame_cache);
+            (cache.len(), cache.bytes())
+        };
+        let (preloaded_cache_entries, preloaded_cache_bytes) = {
+            let cache = locks::read(&self.preloaded);
+            (cache.len(), cache.bytes())
+        };
         EngineDiagnostics {
             outputs,
             counters: locks::lock(&self.counters).clone(),
             prep_in_flight,
-            frame_cache_entries: locks::lock(&self.frame_cache).map.len(),
-            preloaded_cache_entries: locks::read(&self.preloaded).map.len(),
+            frame_cache_entries,
+            frame_cache_bytes,
+            preloaded_cache_entries,
+            preloaded_cache_bytes,
         }
     }
 

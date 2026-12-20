@@ -109,8 +109,10 @@ incluso si la preparación asíncrona termina en otro orden. Una vez admitida,
 cada transición tiene instantáneas inmutables de origen/destino, su propio reloj
 de tiempo transcurrido y un ciclo explícito `Created → Running → Completed →
 Released`. Un evento nuevo nunca cancela, reinicia ni sobrescribe una transición
-activa; hasta 16 transiciones pueden ejecutarse a la vez en una salida, con hasta
-64 peticiones pendientes ordenadas.
+activa; hasta 16 transiciones pueden ejecutarse a la vez en una salida, sujetas
+al presupuesto de bytes de fotogramas activos (128 MiB; cinco simultáneas a
+1080p, una a 4K), con hasta 64 peticiones pendientes ordenadas y un presupuesto
+de medios preparados de 64 MiB.
 
 **Por qué.** Los fallos reportados venían de acoplar el estado de animación a la
 petición de espacio más reciente: cambios rápidos se cancelaban entre sí, un hilo
@@ -121,11 +123,13 @@ animaciones se solapan. Los fallos de preparación conservan su identidad origin
 y nunca pintan medios de otro espacio.
 
 **Consecuencia.** Toda transición iniciada alcanza un estado terminal. Varias
-animaciones avanzan cada tick sin esperarse; un conjunto activo lleno encola
-peticiones preparadas en orden y el exceso de pendientes es un error explícito y
-contado de sobrecarga, no una cola sin límite. La preparación usa un grupo de
-trabajadores acotado; sondear, decodificar el primer fotograma y generar pósteres
-nativos nunca corre en el hilo de pintado. El demonio tiene un hilo de pintado
+animaciones avanzan cada tick sin esperarse; un conjunto activo lleno o un
+presupuesto de bytes agotado encola peticiones preparadas en orden y el exceso de
+pendientes es un error explícito y contado de sobrecarga, no una cola sin límite.
+La preparación usa un grupo de trabajadores acotado; sondear, decodificar el
+primer fotograma y generar pósteres nativos nunca corre en el hilo de pintado, y
+los trabajos de preparación pendientes se programan dentro del presupuesto de
+medios. El demonio tiene un hilo de pintado
 dedicado y otro de sincronización de tema, y el observador envía eventos directo
 al motor. Las reafirmaciones de corte se difieren hasta que la salida no tiene
 animaciones activas.
@@ -161,6 +165,41 @@ contrapresión hasta aceptarse o hasta que el límite de estancamiento de 5 s fa
 la transición; los intermedios pueden omitirse. Las instantáneas solo usan
 objetivos privados; los diagnósticos (`status.runtime`) exponen progreso, ciclo
 de vida, conteos e intervalos por salida y transición.
+
+## La memoria se presupuesta por bytes, no solo por conteos
+
+**Decisión.** Los fotogramas con cover-fit y los medios decodificados usan
+cachés acotadas por entradas y bytes (`PRELOADED_BYTES_CAP = 8 MiB`,
+`FRAME_CACHE_BYTES_CAP = 48 MiB`), las transiciones activas reservan fotogramas
+contra `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 128 MiB` (instantánea de destino,
+objetivos privados e intermedios de desenfoque), y la preparación pendiente
+retiene como máximo `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 64 MiB` de medios
+decodificados. Un acierto de la caché de fotogramas reutiliza solo metadatos,
+sin retener píxeles de origen ni enviar un trabajo de preparación. El
+remuestreador CPU es un pase por filas en streaming con una sola asignación de
+salida en lugar de un intermedio flotante de tamaño completo; el preparador
+decodifica una imagen fija una sola vez mediante el sondeo nativo y descarta el
+fotograma de sondeo de animación sin asignar un segundo fotograma completo. El
+demonio limita el grupo de arenas de glibc al arrancar para reutilizar los
+búferes liberados de decodificación/transición en lugar de retenerlos por hilo
+trabajador.
+
+**Por qué.** Los límites solo por conteo multiplicados por fotogramas 4K, las
+pasadas redundantes de decodificación/sondeo, los intermedios flotantes de
+tamaño completo y los conjuntos de objetivos por transición producían cientos de
+megabytes residentes durante cambios de espacio normales. Las asignaciones
+grandes liberadas también quedaban retenidas en arenas glibc por hilo, haciendo
+que el RSS se estabilizara muy por encima del conjunto de trabajo vivo.
+
+**Consecuencia.** La memoria escala con los presupuestos de bytes de salida y no
+con la resolución del fondo ni con la ráfaga de eventos. A 1080p hasta cinco
+transiciones animan a la vez; a 4K los presupuestos admiten una cada vez mientras
+las peticiones en cola siguen ordenadas y toda transición iniciada completa. La
+ruta de respaldo GPU limpia todos los fotogramas GPU accesibles y el estado de
+presentación antes de cambiar a CPU, y `status.runtime` expone los diagnósticos
+de bytes. `live/` acota los grupos de búferes retirados y de cementerio,
+restaura una ranura tras un fallo de escritura SHM y mantiene como máximo una
+llamada de fotograma pendiente por salida.
 
 ## Las llamadas de fotograma son de la salida, no de la transición
 
@@ -271,8 +310,8 @@ sincronización explícita. Vulkan directo con `ash` no necesita bibliotecas del
 sistema en compilación (carga `libvulkan.so.1` dinámicamente y vuelve a CPU si
 falta), expone modificadores de formato DRM y sincronización explícita, y
 mantiene pocas dependencias. Todo el `unsafe` de Vulkan está confinado en
-`lugwall-gpu/src/vk.rs`; los ioctls de syncobj DRM para presentación explícita
-viven en un pequeño módulo en `live.rs`. La decodificación y la extracción de
+`lugwall-gpu/src/vk/`; los ioctls de syncobj DRM para presentación explícita
+viven en `crates/lugwall-wallpaper/src/live/sync.rs`. La decodificación y la extracción de
 paleta se quedan en CPU: la paleta trabaja sobre una miniatura de 160 px donde una
 transferencia cuesta más que el cálculo, y la decodificación es la etapa de
 entrada compartida.

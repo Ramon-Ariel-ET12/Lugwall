@@ -205,7 +205,7 @@ impl Player for NativePlayer {
                 }
             }
         }
-        let (tx, rx) = mpsc::sync_channel::<PlaybackEvent>(2);
+        let (tx, rx) = mpsc::sync_channel::<PlaybackEvent>(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
         let worker_cancel = Arc::clone(&cancel);

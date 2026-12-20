@@ -239,4 +239,4 @@ event socket) including rapid overlapping workspace switches and final theme
 sync. Unit tests inside modules cover CLI parsing, IPC framing/event ordering,
 pipeline drain/coalescing, state, startup arguments and config. The wallpaper
 engine carries mandatory deterministic concurrency tests A–H in
-`crates/lugwall-wallpaper/src/tests.rs`. See [Testing](../testing.md).
+`crates/lugwall-wallpaper/src/tests/`. See [Testing](../testing.md).

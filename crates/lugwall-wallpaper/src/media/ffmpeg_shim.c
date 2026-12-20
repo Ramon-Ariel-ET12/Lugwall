@@ -133,6 +133,11 @@ LwMedia *lw_media_open(const char *path, char *err, size_t err_len) {
         return NULL;
     }
     media->codec->pkt_timebase = stream->time_base;
+    // One decoder thread per active wallpaper session: sessions already run
+    // on their own worker threads, and FFmpeg's default frame threading spawns
+    // extra worker threads and DPB frame pools that multiply decoder memory.
+    media->codec->thread_count = 1;
+    media->codec->thread_type = 0;
     ret = avcodec_open2(media->codec, decoder, NULL);
     if (ret < 0) {
         set_error(media, "cannot open decoder", ret);
@@ -209,20 +214,18 @@ int lw_media_rewind(LwMedia *media) {
     media->last_pts_us = 0;
     media->last_duration_us = 0;
     media->frame_count = 0;
-    if (media->sws) {
-        sws_freeContext(media->sws);
-        media->sws = NULL;
-    }
+    // Keep the cached sws context across loops: formats rarely change on the
+    // same input, and recreating it every GIF loop churns decoder memory.
     return 0;
 }
 
 int lw_media_next_frame(LwMedia *media, uint8_t *dst, size_t dst_len,
                         int64_t *pts_us, int64_t *duration_us) {
-    if (!media || !dst || !pts_us || !duration_us) {
+    if (!media || !pts_us || !duration_us) {
         return -2;
     }
     size_t expected = (size_t)media->width * (size_t)media->height * 4;
-    if (dst_len < expected) {
+    if (dst && dst_len < expected) {
         set_error(media, "output frame buffer is too small", 0);
         return -2;
     }
@@ -245,16 +248,18 @@ int lw_media_next_frame(LwMedia *media, uint8_t *dst, size_t dst_len,
                 av_frame_unref(media->frame);
                 return -2;
             }
-            uint8_t *dst_data[4] = {dst, NULL, NULL, NULL};
-            int dst_linesize[4] = {w * 4, 0, 0, 0};
-            int scaled = sws_scale(media->sws,
-                                   (const uint8_t *const *)media->frame->data,
-                                   media->frame->linesize, 0, h, dst_data,
-                                   dst_linesize);
-            if (scaled != h) {
-                set_error(media, "frame conversion failed", 0);
-                av_frame_unref(media->frame);
-                return -2;
+            if (dst) {
+                uint8_t *dst_data[4] = {dst, NULL, NULL, NULL};
+                int dst_linesize[4] = {w * 4, 0, 0, 0};
+                int scaled = sws_scale(media->sws,
+                                       (const uint8_t *const *)media->frame->data,
+                                       media->frame->linesize, 0, h, dst_data,
+                                       dst_linesize);
+                if (scaled != h) {
+                    set_error(media, "frame conversion failed", 0);
+                    av_frame_unref(media->frame);
+                    return -2;
+                }
             }
             int64_t raw_pts = media->frame->best_effort_timestamp;
             if (is_nopts(raw_pts)) {

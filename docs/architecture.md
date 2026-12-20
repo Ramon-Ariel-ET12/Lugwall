@@ -68,10 +68,10 @@ JSON-RPC connection (`ipc::Client`) with a 60 s reply timeout.
   compositor callback, and schedules deferred `Reassert` cuts once an output is
   idle. All Wayland surfaces, SHM/DMA-BUF slots and GPU renderer calls happen
   here; watcher/worker/IPC threads never paint.
-- **Preparation workers** (`prep.rs`): a bounded pool of four workers probes
+- **Preparation workers** (`prep.rs`): a bounded pool of two workers probes
   media natively, decodes stills/first frames and writes native JPEG posters off
   the paint thread. Every result carries the sequence/output/path identity of
-  its request.
+  its request; pending preparation work is admitted within byte budgets.
 - **Native media decoders** (`media/`, `player.rs`): one bounded worker thread
   per active `(monitor, path)` pair decodes GIF/video frames with FFmpeg/swscale,
   sends immutable timestamped BGRA frames through a `sync_channel(2)` and wakes

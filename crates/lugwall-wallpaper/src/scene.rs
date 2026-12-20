@@ -286,6 +286,11 @@ pub struct OutputDiagnostics {
     pub playback_errors: Vec<String>,
     pub active_peak: usize,
     pub active_render_targets: usize,
+    pub active_frame_bytes: usize,
+    pub pending_prepared_bytes: usize,
+    pub pending_prep_reserved_bytes: usize,
+    pub playback_pending_frames: usize,
+    pub playback_pending_bytes: usize,
 }
 
 /// Complete engine runtime diagnostics.
@@ -295,7 +300,9 @@ pub struct EngineDiagnostics {
     pub counters: EngineCounters,
     pub prep_in_flight: usize,
     pub frame_cache_entries: usize,
+    pub frame_cache_bytes: usize,
     pub preloaded_cache_entries: usize,
+    pub preloaded_cache_bytes: usize,
 }
 
 /// Immutable snapshot of a wallpaper's identity and pixels. Frames are
@@ -360,6 +367,9 @@ pub(crate) struct ActiveTransition {
     pub max_frame_interval: Option<std::time::Duration>,
     pub last_reported_progress: f64,
     pub request_kind: RequestKind,
+    /// Bytes reserved against the output's active-transition frame budget while
+    /// this transition is alive (destination plus render/blur targets).
+    pub reserved_bytes: usize,
 }
 
 impl ActiveTransition {

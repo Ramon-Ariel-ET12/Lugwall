@@ -12,12 +12,17 @@ happens on the single paint thread that calls `Engine::step_presentations`.
 
 | Module | Responsibility |
 |---|---|
-| `lib.rs` | `Engine` public API, per-output runtime state/caches, fallback and compatibility helpers. |
-| `engine_admission.rs` | Ordered request admission, preparation result ingestion, `step_presentations`, transition construction and failure reporting. |
+| `lib.rs` | `Engine` state and core API, per-output runtime types, bounded caches and shared helpers (`SurfaceBackend`, `EngineError`, `NullBackend`). |
+| `engine_admission.rs` | Ordered request admission, preparation result ingestion and byte budgets, pending prep scheduling, `step_presentations`, transition construction and failure reporting. |
 | `engine_composition.rs` | Per-transition frame rendering, composition/presentation selection, terminal/release handling, GPU fallback and stall bounds. |
 | `engine_playback.rs` | Native decoder session reconciliation, frame polling and update of active snapshots, playback deadlines, `next_deadline` and structured diagnostics. |
+| `engine_assets.rs` | Cache warming (`preload_all`), compatibility still lookup, cover-fit lookup/insertion, `seed_shown` and `shows`. |
+| `engine_controls.rs` | Output sizes, monitor retention, animation settings and assignment read helpers. |
+| `engine_fallback.rs` | CPU destination reload and complete GPU-to-CPU fallback state clearing. |
+| `engine_submit.rs` | Asynchronous request submission and cache-hit metadata reuse. |
+| `engine_compat.rs` | Synchronous compatibility helpers used by tests and local flows (`present`, `set_wallpaper`, batch helpers, `repaint_active`). |
 | `scene.rs` | Request/event/outcome types, transition lifecycle and immutable wallpaper snapshots, layered composition rule, structured events and JSON diagnostics. |
-| `prep.rs` | Bounded preparation worker pool (`PrepService`, `Preparer`, `NativePreparer`, `PreparedMedia`): native probe/first frame, still decode and native poster generation off the paint thread, tagged with request identity. |
+| `prep.rs` | Bounded preparation worker pool (`PrepService`, `Preparer`, `NativePreparer`, `PreparedMedia`) of two workers: native probe/first frame (still decode reuses the probe frame instead of decoding twice), native poster generation, tagged with request identity. |
 | `media/` | Native FFmpeg module: C shim (`ffmpeg_shim.c`/`.h`) for open/probe/next-frame/rewind, safe `NativeDecoder`, `probe`, cached `is_animated`, native JPEG poster cache, fixture tests. `build.rs` links libavformat/libavcodec/libavutil/libswscale through pkg-config and compiles the shim. |
 | `assign.rs` | Per-monitor assignment TOML persistence (`Assignments`), validation, atomic writes. |
 | `decode.rs` | Still-image validation/load via the `image` crate, size caps, `Decoded`, `cover_fit` adapter delegating to `lugwall-cpu`. |
@@ -26,7 +31,7 @@ happens on the single paint thread that calls `Engine::step_presentations`.
 | `render.rs` | Backend-neutral `FrameRenderer` trait (`cover_fit`, `blank`, `create_target`, `transition`, `clone_frame`, `frame_bytes`), `CpuRenderer`, `Frame`, `GraphicsInfo`, `RendererKind`. |
 | `gpu_render.rs` | `GpuRenderer` adapter implementing `FrameRenderer` over `lugwall-gpu`. |
 | `backend.rs` | Runtime selection: `select_graphics(preference)`, CPU/GPU/auto rules, `GraphicsRuntime`. |
-| `live.rs` | Live Wayland layer-shell backend: outputs/surfaces, per-output `wl_surface.frame` callbacks, non-blocking SHM/DMA-BUF slot acquisition, v4 DMA-BUF feedback and legacy modifiers, explicit DRM syncobj vs implicit sync, generation/graveyard lifetime management. |
+| `live/` | Live Wayland layer-shell backend split into `mod.rs` (connection/state/output types), `slots.rs` (SHM/DMA-BUF slots, callbacks, reap/retention budget), `present.rs` (surface flush/pump/roundtrip), `gpu.rs` (GPU slots/explicit sync selection), `sync.rs` (DRM syncobj ioctls and explicit timeline setup), and `protocol.rs` (Wayland dispatch). |
 | `player.rs` | `Player` service trait (`NativePlayer`, `NullPlayer`), per-(monitor,path) bounded decoder threads, timestamped frame queues, wake hooks, native poster helper and animated palette source selection. |
 | `watch.rs` | Hyprland event socket watcher and event parser (`Switch`), reconnect backoff, `settle()`. |
 | `monitor.rs` | `hyprctl monitors -j` discovery and JSON parsing (`Monitor`, including `focused`). |
@@ -69,10 +74,15 @@ Core types:
 - Requests are stored in a `BTreeMap` per output keyed by sequence id. A later
   prepared request never activates ahead of an earlier blocked/failed head.
 - Multiple transitions can be active on the same output simultaneously
-  (`MAX_ACTIVE_TRANSITIONS_PER_OUTPUT = 16`); a full active set queues prepared
+  (`MAX_ACTIVE_TRANSITIONS_PER_OUTPUT = 16`) subject to the per-output frame
+  byte budget `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 128 MiB` (destination frame,
+  render targets and blur intermediates; at 1080p five simultaneous transitions,
+  at 4K one). A full active set or exhausted byte budget queues prepared
   requests in order. `MAX_PENDING_REQUESTS_PER_OUTPUT = 64` rejects excess
   unstarted requests explicitly (`EngineError::Overloaded`, diagnostic
-  `overload_events`); preparation queue cap is 128 with 4 bounded workers.
+  `overload_events`); prepared-but-unadmitted media is limited to
+  `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 64 MiB` and further preparation jobs
+  are scheduled as budget frees. Preparation queue cap is 128 with 2 workers.
 - Every started transition owns immutable `WallpaperSnapshot`s for source and
   destination (path, workspace, animated flag, palette path, `Arc<Frame>`),
   its own start timestamp, duration, effect/direction/easing, progress,
@@ -144,13 +154,13 @@ full-screen opaque frames. The deterministic composition rule is:
 ### Native media preparation and playback
 
 - `PrepService` runs `media::probe` on worker threads: opens the real decoder,
-  decodes the first two frames to determine animation independent of extension,
-  and returns an immutable BGRA first frame. Stills prefer `decode::load` (image
-  crate) with the native frame as fallback; animated media gets a natively
-  encoded JPEG poster (image crate, atomic temp + rename, bounded cache) used for
-  palette sampling. Results carry request sequence/output/path identity;
-  activation ignores results whose request is gone and never mixes another
-  workspace's media into a failed request.
+  decodes the first frame and tests for a second frame without converting it to
+  BGRA, determining animation independent of extension. That first BGRA frame is
+  returned for both stills and animated media (no second image-crate decode).
+  Animated media gets a natively encoded JPEG poster (image crate, atomic temp +
+  rename, bounded cache) used for palette sampling. Results carry request
+  sequence/output/path identity; activation ignores results whose request is gone
+  and never mixes another workspace's media into a failed request.
 - Preparation failure emits `RequestFailed` with the captured identity; for
   workspace switches the previous display remains, for explicit sets the RPC
   reports an error and no assignment is persisted.
@@ -178,7 +188,12 @@ full-screen opaque frames. The deterministic composition rule is:
   This keeps outgoing video alive across its transition and prevents superseded
   requests that never started from creating a decoder. Active transitions retain
   immutable snapshot frames and `Arc` textures regardless of
-  `frame_cache`/`preloaded` eviction; `PRELOADED_CAP = 4`, `FRAME_CACHE_CAP = 3`.
+  `frame_cache`/`preloaded` eviction. Both caches are byte-budgeted:
+  `PRELOADED_CAP = 8` / `PRELOADED_BYTES_CAP = 8 MiB` and `FRAME_CACHE_CAP = 8`
+  / `FRAME_CACHE_BYTES_CAP = 48 MiB`. A cache hit on the cover-fitted frame
+  creates metadata-only `PreparedMedia` (no source pixels retained and no
+  preparation job submitted); preparation results are not copied into the
+  decoded-media cache on every admission.
 - Playback and palette work are independent: `palette_path` points at the poster
   for animated media, the still file otherwise. `status.player` reports
   `"native"` and `status.animated_supported` is true when the native decoder is
@@ -188,10 +203,11 @@ full-screen opaque frames. The deterministic composition rule is:
 
 `Engine` stores `GraphicsInfo`. On a GPU render/presentation error it logs the
 error, increments `gpu_fallbacks`, switches to `CpuRenderer`, detaches GPU
-backend state, clears cached renderer frames, presents the latest accepted
-destination on CPU, and records `fallback_reason`. DMA-BUF failure falls back
-that output to `wl_shm` readback; explicit-sync setup failure falls back to
-implicit DMA-BUF.
+backend state, clears cached renderer frames, replaces every reachable GPU
+snapshot/live frame on all outputs with CPU equivalents (or drops it), presents
+the latest accepted destination on CPU, and records `fallback_reason`. DMA-BUF
+failure falls back that output to `wl_shm` readback; explicit-sync setup failure
+falls back to implicit DMA-BUF.
 
 ## Assignments (`assign.rs`)
 
@@ -220,8 +236,8 @@ Format per monitor (`<dir>/<monitor>.toml`):
 - Output frame layout is ARGB8888 little-endian (`B,G,R,A` in memory), matching
   `wl_shm` `WL_SHM_FORMAT_ARGB8888`.
 - `cover_fit` delegates pixel work to `lugwall_cpu::cover_fit_bgra` (central
-  crop, Lanczos3 upscale, Triangle downscale, identity-copy shortcut,
-  `malloc_trim` after upscale).
+  crop, Lanczos3 upscale, Triangle downscale, identity-copy shortcut, streaming
+  two-pass resampler with only a row and weight-table scratch allocation).
 - Animated paths are probed through `media::probe`; static frames decoded by
   FFmpeg are accepted even when the image crate lacks that still format.
 
@@ -269,17 +285,29 @@ shared `TransitionSpec`.
 
 Software rasterizers (`llvmpipe`/`lavapipe`) are rejected as hardware devices.
 
-## Live Wayland backend (`live.rs`)
+## Live Wayland backend (`live/`)
+
+The backend is split across `live/mod.rs` (connection, outputs, slot types),
+`live/slots.rs` (callbacks, SHM/DMA-BUF slot acquire/release, reap and retention
+budget), `live/present.rs` (surface flush/pump/roundtrip), `live/gpu.rs`
+(GPU-slot setup and fallback), `live/sync.rs` (DRM syncobj ioctls/timelines) and
+`live/protocol.rs` (Wayland dispatch).
 
 - Creates one `zwlr_layer_surface_v1` per output on the calling thread, with
   single-pixel buffer scale, background layer and `exclusive_zone = -1`.
 - **Frame callbacks**: each output owns a callback sequence. Every commit asks
   for a `wl_surface.frame` callback before `commit`; `frame_ready` consumes the
-  matching `Done` or falls back after 50 ms. Stale callbacks from after a
-  reconfigure/heal are ignored by output id/sequence.
+  matching `Done` or falls back after 50 ms. At most one callback is outstanding
+  per output: after a timeout, fallback pacing continues committing without
+  arming additional callbacks until the old `Done` arrives or the surface resets.
+  Stale callbacks from after a reconfigure/heal are ignored by output
+  id/sequence.
 - **SHM path**: triple-buffered `wl_shm` slots; never reuses an unreleased
-  buffer; `acquire_slot` returns backpressure immediately when full; release
-  events mark slots free; retired surfaces/buffers are reaped after release.
+  buffer; a failed write restores the slot instead of wedging it; `acquire_slot`
+  returns backpressure immediately when full; release events mark slots free;
+  error paths destroy constructed buffers/pool; retired surfaces/buffers are
+  reaped after release and new pool creation is refused beyond the 256 MiB
+  retention budget (`MAX_RETIRED_POOL_BYTES`).
 - **DMA-BUF path**: negotiates formats/modifiers from `zwp_linux_dmabuf_v1`
   v4+ default feedback (preferred devices/tranches) or legacy v1–v3 events;
   triple-buffered exported slots; non-blocking `acquire_gpu_slot`; explicit
@@ -301,10 +329,13 @@ Software rasterizers (`llvmpipe`/`lavapipe`) are rejected as hardware devices.
   and flushes decoder state for looping; `lw_media_close` frees all resources.
   FFmpeg log output is suppressed (`AV_LOG_QUIET`); errors are returned through
   the shim buffer.
-- `media::probe(path)` decodes the first frame, attempts a second frame to decide
-  animation and returns `MediaProbe { info, first, animated }`. `is_animated`
-  caches `(size, mtime)` hashes (bounded 128 entries) and falls back to the
-  extension hint only for missing/unopenable files.
+- `media::probe(path)` decodes the first frame and checks for a second frame
+  without converting it (`lw_media_next_frame` accepts a null destination to
+  discard); it returns `MediaProbe { info, first, animated }` without allocating
+  a second Rust frame buffer. `NativePreparer` uses that first frame for stills
+  too, avoiding a second image-crate decode. `is_animated` caches `(size, mtime)`
+  hashes (bounded 128 entries) and falls back to the extension hint only for
+  missing/unopenable files.
 - `media::write_poster` encodes the BGRA first frame as JPEG through the image
   crate using an exclusive temp file and atomic rename; no external process is
   spawned. `player::ensure_poster` and the bounded poster cache are used by the
@@ -338,13 +369,14 @@ Software rasterizers (`llvmpipe`/`lavapipe`) are rejected as hardware devices.
 - counters: started/completed/failed/released transitions, prepared/failed
   requests, stale/unmapped/overload/dropped events, max concurrent transitions,
   max pending requests, presented frames, backpressure retries, GPU fallbacks;
-- cache counts (`frame_cache_entries`, `preloaded_cache_entries`) and
-  `prep_in_flight`;
+- cache counts/bytes (`frame_cache_entries`, `frame_cache_bytes`,
+  `preloaded_cache_entries`, `preloaded_cache_bytes`) and `prep_in_flight`;
 - per output: active and pending counts, last received/activated/completed
   sequence, requested/presented workspace and wallpaper, presented sequence,
   frame callback readiness, `incomplete`, playing path, active native
-  `playback_paths` with decoded/presented/dropped/error counters, active peak
-  and active render target count;
+  `playback_paths` with decoded/presented/dropped/error counters, active peak,
+  active render target count, `active_frame_bytes`, `pending_prepared_bytes`,
+  `pending_prep_reserved_bytes` and `playback_pending_bytes`;
 - per active transition: sequence, output, source/destination workspace,
   wallpaper paths, start time, duration, progress, lifecycle state, effect,
   easing, direction, rendered/composited/occluded/presented frame counts,
@@ -353,13 +385,10 @@ Software rasterizers (`llvmpipe`/`lavapipe`) are rejected as hardware devices.
 
 ## Tests
 
-- Unit tests in `src/tests.rs` cover mandatory deterministic scenarios A–I
-  (4→3→4, rapid 1..7 overlap, independent clocks, reverse preparation
-  completion, repeated A/B/A/B/A final integrity, mixed native media ownership,
-  multi-monitor isolation, deterministic stress with backpressure, and scripted
-  live-media frame delivery with deferred decoder release) plus real GIF/MP4
-  native playback, rapid-switch integrity, lifecycle, cache, persistence and
-  fallback behavior.
+- Unit tests under `src/tests/` (`concurrency.rs`, `lifecycle.rs`, `media.rs`,
+  `memory.rs`) cover mandatory deterministic scenarios A–I, real GIF/MP4 native
+  playback, rapid-switch integrity, lifecycle/cache/fallback behavior, and the
+  byte-budget/cache-hit/pending-preparation memory regressions.
 - Integration tests: `tests/engine_graphics.rs`,
   `tests/gpu_correctness.rs`, `tests/fallback_selection.rs`.
 - Examples: `graphics_bench`, `transition_bench`, `graphics_probe`,

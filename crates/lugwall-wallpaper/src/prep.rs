@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::decode::{self, Decoded};
+use crate::decode::Decoded;
 use crate::media;
 
 /// Input for one background preparation job.
@@ -27,8 +27,9 @@ pub struct PrepJob {
 #[derive(Debug, Clone)]
 pub struct PreparedMedia {
     /// Decoded still image, or the decoded poster/first frame of an animated
-    /// wallpaper. Immutable and shared with active transitions.
-    pub image: Arc<Decoded>,
+    /// wallpaper. `None` on a metadata-only cache hit where the cover-fitted
+    /// frame is already cached and no source pixels need to be retained.
+    pub image: Option<Arc<Decoded>>,
     /// Image the color engine should sample (still file or poster path).
     pub palette_path: PathBuf,
     /// True for GIF/video media decoded natively during playback.
@@ -56,23 +57,21 @@ pub struct NativePreparer;
 impl Preparer for NativePreparer {
     fn prepare(&self, job: &PrepJob) -> Result<PreparedMedia, String> {
         let path = Path::new(&job.path);
-        // Probe through the real decoder: the first two frames determine
-        // whether the media is animated, independent of its extension.
+        // One native probe decodes the first frame and checks for a second
+        // frame. The first frame is the actual prepared image for stills too;
+        // decoding the file a second time through the image crate only
+        // churned full-frame buffers and worker arenas.
         let probe = media::probe(path)?;
         if probe.animated {
             let poster = media::write_poster(&job.poster_dir, path, &probe.first)?;
             Ok(PreparedMedia {
-                image: probe.first,
+                image: Some(probe.first),
                 palette_path: poster,
                 animated: true,
             })
         } else {
-            // Keep the image crate path for static images where it succeeds
-            // (existing pixel-order and decode tests); fall back to the native
-            // FFmpeg frame for formats only the decoder supports.
-            let image = decode::load(&job.path).unwrap_or(probe.first);
             Ok(PreparedMedia {
-                image,
+                image: Some(probe.first),
                 palette_path: PathBuf::from(&job.path),
                 animated: false,
             })
@@ -91,7 +90,7 @@ type Wake = (Mutex<JobQueue>, Condvar);
 /// Bounded worker pool for media preparation.
 pub struct PrepService {
     queue: Arc<Wake>,
-    results: Mutex<Receiver<PrepResult>>,
+    results: Mutex<Option<Receiver<PrepResult>>>,
     workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -111,7 +110,7 @@ impl PrepService {
             }),
             Condvar::new(),
         ));
-        let (result_tx, result_rx) = mpsc::channel::<PrepResult>();
+        let (result_tx, result_rx) = mpsc::sync_channel::<PrepResult>(32);
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let queue = Arc::clone(&queue);
@@ -126,11 +125,11 @@ impl PrepService {
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     loop {
-                        if let Some(job) = guard.jobs.pop_front() {
-                            break Some(job);
-                        }
                         if guard.closed {
                             break None;
+                        }
+                        if let Some(job) = guard.jobs.pop_front() {
+                            break Some(job);
                         }
                         guard = match cvar.wait(guard) {
                             Ok(g) => g,
@@ -142,6 +141,11 @@ impl PrepService {
                     break;
                 };
                 let result = preparer.prepare(&job);
+                // Shutdown clears queued jobs and drops the receiver; drop a
+                // late result without publishing or blocking on a full channel.
+                if queue.0.lock().map(|g| g.closed).unwrap_or(true) {
+                    break;
+                }
                 let prepared = PrepResult {
                     sequence_id: job.sequence_id,
                     output_id: job.output_id,
@@ -159,7 +163,7 @@ impl PrepService {
         drop(result_tx);
         Self {
             queue,
-            results: Mutex::new(result_rx),
+            results: Mutex::new(Some(result_rx)),
             workers: Mutex::new(handles),
         }
     }
@@ -185,11 +189,11 @@ impl PrepService {
 
     /// Take one completed result if available.
     pub fn try_recv(&self) -> Option<PrepResult> {
-        let rx = match self.results.lock() {
+        let guard = match self.results.lock() {
             Ok(rx) => rx,
             Err(poisoned) => poisoned.into_inner(),
         };
-        rx.try_recv().ok()
+        guard.as_ref()?.try_recv().ok()
     }
 
     pub fn shutdown(&mut self) {
@@ -200,7 +204,13 @@ impl PrepService {
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard.closed = true;
+            guard.jobs.clear();
             cvar.notify_all();
+        }
+        // Drop the result receiver so a worker blocked on the bounded result
+        // channel wakes with an error instead of deadlocking join.
+        if let Ok(mut guard) = self.results.lock() {
+            let _ = guard.take();
         }
         let workers = {
             let mut guard = match self.workers.lock() {

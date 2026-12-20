@@ -11,9 +11,7 @@ fn main() {
             let cleaned: Vec<&str> = value
                 .split_whitespace()
                 .filter(|flag| {
-                    *flag != "-flto"
-                        && !flag.starts_with("-flto=")
-                        && *flag != "-ffat-lto-objects"
+                    *flag != "-flto" && !flag.starts_with("-flto=") && *flag != "-ffat-lto-objects"
                 })
                 .collect();
             std::env::set_var(key, cleaned.join(" "));

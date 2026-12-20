@@ -8,8 +8,10 @@ backends implement the same contract from `lugwall-core::render`.
 
 | Module | Responsibility |
 |---|---|
-| `lib.rs` | `cover_fit_bgra` (cover-fit crop/resize: Lanczos3 upsample, Triangle downscale, identity copy shortcut, `malloc_trim` on Linux) and public exports. |
+| `lib.rs` | Public exports and module wiring. |
+| `scale.rs` | `cover_fit_bgra` streaming separable cover-fit resampler: Lanczos3 upsample, Triangle downscale, identity copy shortcut; one output allocation plus row/tap-table scratch, no full-frame source copy or float image intermediate. |
 | `transition.rs` | `Transition`: `new`, `new_shared`, `update_shared`, `prepare`, `render`; all eight effects (`slide`, `fade`, `zoom`, `blur`, `wipe`, `circle`, `split`, `cut`), blur preparation, per-row `circle` interval copies, SWAR fade and bilinear zoom. |
+| `transition_tests.rs` | Transition effect and resampling reference tests. |
 
 ## Contract
 
@@ -31,7 +33,9 @@ backends implement the same contract from `lugwall-core::render`.
 
 ## Tests
 
-`transition.rs` unit tests cover effect names/endpoints, every effect at 0, 0.5
+`scale.rs` tests compare the streaming `cover_fit_bgra` output against the
+reference `image` resampler on up/downscale, crop and odd dimensions.
+`transition_tests.rs` covers effect names/endpoints, every effect at 0, 0.5
 and 1, slide/wipe/split/circle/zoom/blur behavior, exact circle mask parity,
 blank frames and tiny sizes. GPU parity lives in
 `crates/lugwall-wallpaper/tests/gpu_correctness.rs` and asserts at most one

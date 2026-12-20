@@ -16,8 +16,13 @@ pub mod assign;
 pub mod backend;
 pub mod decode;
 mod engine_admission;
+mod engine_assets;
+mod engine_compat;
 mod engine_composition;
+mod engine_controls;
+mod engine_fallback;
 mod engine_playback;
+mod engine_submit;
 #[cfg(feature = "gpu")]
 pub mod gpu_render;
 #[cfg(feature = "live")]
@@ -31,6 +36,8 @@ pub mod player;
 pub mod prep;
 pub mod render;
 mod scene;
+#[cfg(test)]
+mod tests;
 pub mod transition;
 pub mod watch;
 
@@ -57,21 +64,36 @@ use crate::render::{CpuRenderer, Frame, FrameRenderer, GraphicsInfo, RenderError
 use crate::scene::{ActiveTransition, WallpaperSnapshot};
 use crate::transition::{Direction, Easing, Effect};
 
-/// Decoded source images kept warm (four 1080p wallpapers ≈ 25 MB).
-const PRELOADED_CAP: usize = 4;
-/// Cover-fitted frames kept warm (one per monitor plus one in flight).
-const FRAME_CACHE_CAP: usize = 3;
-
+/// Prepared source media kept warm (bounded by both entry count and bytes).
+const PRELOADED_CAP: usize = 8;
+const PRELOADED_BYTES_CAP: usize = 8 * 1024 * 1024;
+/// Startup warming only decodes a handful of assignments so a large assignment
+/// file does not churn the whole set before the first paint.
+const PRELOAD_WARM_CAP: usize = 4;
+/// Cover-fitted frames kept warm (bounded by bytes so 4K frames cannot pin
+/// hundreds of MiB; enough entries for a typical multi-workspace set).
+const FRAME_CACHE_CAP: usize = 8;
+const FRAME_CACHE_BYTES_CAP: usize = 48 * 1024 * 1024;
 /// Maximum concurrently animating transitions on one output. Started
 /// transitions are never cancelled to make room; extra prepared requests wait
 /// in the ordered admission queue until an active slot is released.
 pub const MAX_ACTIVE_TRANSITIONS_PER_OUTPUT: usize = 16;
+/// Byte budget for frames reserved by active transitions on one output
+/// (destination frame, render targets and blur intermediates). The count cap
+/// above still applies; at 1080p this admits roughly five simultaneous
+/// transitions, at 4K one, instead of allowing 16 full-frame targets.
+pub const MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT: usize = 128 * 1024 * 1024;
+/// Maximum decoded bytes retained by prepared-but-unadmitted requests on one
+/// output. Requests beyond the budget stay in the ordered queue and are
+/// decoded when an earlier request is admitted/released.
+const MAX_PENDING_PREPARED_BYTES_PER_OUTPUT: usize = 64 * 1024 * 1024;
 /// Maximum prepared/preparing requests queued behind the active transitions of
 /// one output. Overflow is explicit backpressure (reported and counted), never
 /// silent replacement of a running transition.
 pub const MAX_PENDING_REQUESTS_PER_OUTPUT: usize = 64;
-/// Number of background media preparation workers.
-pub const PREP_WORKERS: usize = 4;
+/// Number of background media preparation workers. Two workers keep the
+/// async decode pipeline responsive while bounding per-thread decode arenas.
+pub const PREP_WORKERS: usize = 2;
 /// Bounded preparation job queue.
 pub const PREP_QUEUE_CAP: usize = 128;
 /// A visible transition that cannot present a frame for this long is failed
@@ -189,12 +211,16 @@ impl SurfaceBackend for NullBackend {
     }
 }
 
-/// Insertion-ordered cache with a hard entry cap.
+/// Insertion-ordered cache with a hard entry cap and an optional byte budget.
+/// The oldest entry is evicted until both limits hold; a single value larger
+/// than the byte cap is still admitted alone so a frame is never uncacheable.
 #[derive(Debug)]
 struct Bounded<V> {
     cap: usize,
-    map: HashMap<FrameKey, V>,
-    order: std::collections::VecDeque<FrameKey>,
+    byte_cap: usize,
+    bytes: usize,
+    map: HashMap<FrameKey, (V, usize)>,
+    order: VecDeque<FrameKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -238,47 +264,91 @@ impl FrameKey {
     }
 }
 
+fn prepared_bytes(media: &PreparedMedia) -> usize {
+    media.image.as_ref().map_or(0, |image| image.rgba.len())
+}
+
+fn frame_bytes(frame: &Frame) -> usize {
+    match frame {
+        Frame::Cpu(bytes) => bytes.len(),
+        #[cfg(feature = "gpu")]
+        Frame::Gpu(tex) => (tex.width() as usize)
+            .saturating_mul(tex.height() as usize)
+            .saturating_mul(4),
+    }
+}
+
 impl<V: Clone> Bounded<V> {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, byte_cap: usize) -> Self {
         Self {
             cap,
+            byte_cap,
+            bytes: 0,
             map: HashMap::with_capacity(cap),
-            order: std::collections::VecDeque::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
         }
     }
 
     fn get(&self, key: &FrameKey) -> Option<V> {
-        self.map.get(key).cloned()
+        self.map.get(key).map(|(value, _)| value.clone())
     }
 
-    fn insert(&mut self, key: FrameKey, value: V) {
-        if let Some(slot) = self.map.get_mut(&key) {
-            *slot = value;
-            return;
-        }
-        while self.map.len() >= self.cap {
+    fn contains(&self, key: &FrameKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn evict(&mut self) {
+        while self.map.len() > self.cap || (self.bytes > self.byte_cap && self.map.len() > 1) {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.map.remove(&oldest);
+            if let Some((_, weight)) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(weight);
+            }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
     }
 
-    #[cfg(test)]
+    fn insert(&mut self, key: FrameKey, value: V, weight: usize) {
+        if let Some((slot, old_weight)) = self.map.get_mut(&key) {
+            self.bytes = self.bytes.saturating_sub(*old_weight);
+            *slot = value;
+            *old_weight = weight;
+            self.bytes = self.bytes.saturating_add(weight);
+            self.evict();
+            return;
+        }
+        self.map.insert(key.clone(), (value, weight));
+        self.order.push_back(key);
+        self.bytes = self.bytes.saturating_add(weight);
+        self.evict();
+    }
+
     fn len(&self) -> usize {
         self.map.len()
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
     }
 
     fn map_clear(&mut self) {
         self.map.clear();
         self.order.clear();
+        self.bytes = 0;
     }
 
     fn retain(&mut self, keep: impl Fn(&FrameKey) -> bool) {
-        self.map.retain(|key, _| keep(key));
+        let mut removed = 0usize;
+        self.map.retain(|key, (_, weight)| {
+            if keep(key) {
+                true
+            } else {
+                removed = removed.saturating_add(*weight);
+                false
+            }
+        });
         self.order.retain(|key| keep(key));
+        self.bytes = self.bytes.saturating_sub(removed);
     }
 }
 
@@ -303,6 +373,15 @@ impl Default for TransitionSettings {
 struct PendingRequest {
     request: PaintRequest,
     prepared: Option<Result<PreparedMedia, String>>,
+    /// A preparation job has been submitted and its result is in flight.
+    prep_scheduled: bool,
+    /// Budget reserved for the in-flight job while it is queued/preparing.
+    prep_bytes: usize,
+    /// Actual decoded bytes retained once `prepared` holds an image.
+    prepared_bytes: usize,
+    /// Observed decoded size for a result that did not fit the pending budget;
+    /// prevents immediate re-submission until room exists.
+    deferred_hint: usize,
 }
 
 struct QueuedPlaybackFrame {
@@ -362,6 +441,8 @@ struct OutputRuntime {
     live_frames: HashMap<String, Arc<Frame>>,
     live_pending_present: bool,
     active_peak: usize,
+    pending_prepared_bytes: usize,
+    pending_prep_scheduled_bytes: usize,
 }
 
 impl OutputRuntime {
@@ -396,7 +477,37 @@ impl OutputRuntime {
             live_frames: HashMap::new(),
             live_pending_present: false,
             active_peak: 0,
+            pending_prepared_bytes: 0,
+            pending_prep_scheduled_bytes: 0,
         }
+    }
+
+    fn remove_pending(&mut self, sequence_id: u64) -> Option<PendingRequest> {
+        let pending = self.pending.remove(&sequence_id)?;
+        if pending.prep_scheduled {
+            self.pending_prep_scheduled_bytes = self
+                .pending_prep_scheduled_bytes
+                .saturating_sub(pending.prep_bytes);
+        }
+        self.pending_prepared_bytes = self
+            .pending_prepared_bytes
+            .saturating_sub(pending.prepared_bytes);
+        Some(pending)
+    }
+
+    fn clear_pending(&mut self) -> Vec<PendingRequest> {
+        let pending: Vec<PendingRequest> =
+            std::mem::take(&mut self.pending).into_values().collect();
+        self.pending_prepared_bytes = 0;
+        self.pending_prep_scheduled_bytes = 0;
+        pending
+    }
+
+    fn active_reserved_bytes(&self) -> usize {
+        self.active
+            .iter()
+            .map(|t| t.reserved_bytes)
+            .fold(0usize, usize::saturating_add)
     }
 }
 
@@ -409,9 +520,10 @@ type WakeHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 /// time, and all Wayland/backend interaction happens from that thread.
 pub struct Engine {
     assignments: Mutex<Assignments>,
-    preloaded: RwLock<Bounded<Arc<Decoded>>>,
+    preloaded: RwLock<Bounded<PreparedMedia>>,
     poster_dir: PathBuf,
     player: Arc<dyn Player>,
+    preparer: Arc<dyn Preparer>,
     backend: Arc<dyn SurfaceBackend>,
     renderer: RwLock<Arc<dyn FrameRenderer>>,
     graphics: RwLock<GraphicsInfo>,
@@ -526,21 +638,27 @@ impl Engine {
             }))
         };
         let player_hook = on_ready.clone();
-        let prep = PrepService::start(preparer, PREP_WORKERS, PREP_QUEUE_CAP, on_ready);
+        let prep = PrepService::start(
+            Arc::clone(&preparer),
+            PREP_WORKERS,
+            PREP_QUEUE_CAP,
+            on_ready,
+        );
         if let Some(hook) = player_hook {
             player.set_wake_hook(hook);
         }
         Ok(Self {
             assignments: Mutex::new(Assignments::load(dir)?),
-            preloaded: RwLock::new(Bounded::new(PRELOADED_CAP)),
+            preloaded: RwLock::new(Bounded::new(PRELOADED_CAP, PRELOADED_BYTES_CAP)),
             poster_dir,
             player,
+            preparer,
             backend,
             renderer: RwLock::new(renderer),
             graphics: RwLock::new(graphics),
             transition: Mutex::new(TransitionSettings::default()),
             sizes: Mutex::new(HashMap::new()),
-            frame_cache: Mutex::new(Bounded::new(FRAME_CACHE_CAP)),
+            frame_cache: Mutex::new(Bounded::new(FRAME_CACHE_CAP, FRAME_CACHE_BYTES_CAP)),
             outputs: Mutex::new(HashMap::new()),
             next_sequence: AtomicU64::new(1),
             stop_requested: AtomicBool::new(false),
@@ -734,9 +852,8 @@ impl Engine {
             let (monitor, pending, active) = {
                 let mut out = locks::lock(&handle);
                 let monitor = out.output_id.clone();
-                let pending: Vec<PendingRequest> = out.pending.values().cloned().collect();
+                let pending = out.clear_pending();
                 let active: Vec<ActiveTransition> = std::mem::take(&mut out.active);
-                out.pending.clear();
                 if !active.is_empty() || !pending.is_empty() {
                     out.incomplete = true;
                 }
@@ -811,903 +928,6 @@ impl Engine {
     pub fn graphics_info(&self) -> GraphicsInfo {
         locks::read(&self.graphics).clone()
     }
-
-    /// Swap the renderer to CPU after a GPU failure. Output frames from the
-    /// failed GPU are invalidated by the caller; caches are cleared here.
-    fn disable_gpu(&self, reason: &str) {
-        if self.renderer().kind() != RendererKind::Gpu {
-            return;
-        }
-        *locks::write(&self.renderer) = Arc::new(CpuRenderer);
-        self.backend.detach_gpu();
-        {
-            let mut info = locks::write(&self.graphics);
-            info.selected = "cpu";
-            info.presentation = if self.backend.available() && self.backend.name() == "wayland" {
-                "wl_shm".into()
-            } else {
-                "headless".into()
-            };
-            info.api = None;
-            info.dmabuf = false;
-            info.explicit_sync = false;
-            info.capabilities = crate::render::GraphicsCapabilities::default();
-            info.fallback_reason = Some(reason.to_string());
-        }
-        locks::lock(&self.frame_cache).map_clear();
-        locks::lock(&self.counters).gpu_fallbacks += 1;
-    }
-
-    pub fn refresh_sizes(&self) {
-        if let Ok(mons) = crate::monitor::discover() {
-            let mut sizes = locks::lock(&self.sizes);
-            for m in mons {
-                if m.width > 0 && m.height > 0 {
-                    sizes.insert(m.name, (m.width, m.height));
-                }
-            }
-        }
-    }
-
-    /// Set output sizes without querying hyprctl (tests and deterministic
-    /// harnesses).
-    pub fn set_output_size(&self, monitor: &str, width: u32, height: u32) {
-        locks::lock(&self.sizes).insert(monitor.to_string(), (width, height));
-    }
-
-    pub fn stop_monitor_player(&self, monitor: &str) {
-        if let Some(handle) = self.get_output_handle(monitor) {
-            let mut out = locks::lock(&handle);
-            out.playing_path = None;
-            out.playback.clear();
-            out.live_frames.clear();
-            out.live_pending_present = false;
-        }
-        self.player.stop(monitor);
-    }
-
-    pub fn stop_all_players(&self) {
-        let handles: Vec<Arc<Mutex<OutputRuntime>>> = {
-            let outputs = locks::lock(&self.outputs);
-            outputs.values().cloned().collect()
-        };
-        for handle in handles {
-            let monitor = {
-                let mut out = locks::lock(&handle);
-                let monitor = out.output_id.clone();
-                let had = out.playing_path.take().is_some() || !out.playback.is_empty();
-                out.playback.clear();
-                out.live_frames.clear();
-                out.live_pending_present = false;
-                (monitor, had)
-            };
-            if monitor.1 {
-                self.player.stop(&monitor.0);
-            }
-        }
-    }
-
-    /// Forget outputs that disappeared (hotplug). Active/pending transitions on
-    /// removed outputs are failed/released explicitly (exceptional lifecycle
-    /// case); remaining outputs are untouched.
-    pub fn retain_monitors(&self, present: &[String]) {
-        let keep = |monitor: &str| present.iter().any(|p| p == monitor);
-        let removed: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
-            let mut outputs = locks::lock(&self.outputs);
-            let names: Vec<String> = outputs.keys().filter(|name| !keep(name)).cloned().collect();
-            names
-                .into_iter()
-                .filter_map(|n| outputs.remove(&n).map(|h| (n, h)))
-                .collect()
-        };
-        for (name, handle) in removed {
-            let (pending, active, playing, output_id) = {
-                let mut out = locks::lock(&handle);
-                let pending: Vec<PendingRequest> = out.pending.values().cloned().collect();
-                let active: Vec<ActiveTransition> = std::mem::take(&mut out.active);
-                out.pending.clear();
-                out.incomplete = true;
-                out.live_frames.clear();
-                out.live_pending_present = false;
-                (
-                    pending,
-                    active,
-                    out.playing_path
-                        .take()
-                        .or_else(|| out.playback.keys().next().cloned()),
-                    out.output_id.clone(),
-                )
-            };
-            for p in pending {
-                locks::lock(&self.counters).failed_requests += 1;
-                self.record_result(RequestResult {
-                    sequence_id: p.request.sequence_id,
-                    output_id: name.clone(),
-                    workspace: p.request.workspace.clone(),
-                    workspace_id: p.request.workspace_id,
-                    path: p.request.path.clone(),
-                    state: RequestState::Failed,
-                    outcome: None,
-                    error: Some("output removed".to_string()),
-                    kind: p.request.kind,
-                });
-            }
-            for t in active {
-                locks::lock(&self.counters).failed_transitions += 1;
-                locks::lock(&self.counters).released_transitions += 1;
-                self.record_result(RequestResult {
-                    sequence_id: t.sequence_id,
-                    output_id: name.clone(),
-                    workspace: t.destination.workspace.clone(),
-                    workspace_id: t.destination.workspace_id,
-                    path: t.destination.path.clone(),
-                    state: RequestState::Failed,
-                    outcome: None,
-                    error: Some("output removed".to_string()),
-                    kind: t.request_kind,
-                });
-            }
-            if playing.is_some() {
-                self.player.stop(&output_id);
-            }
-            debug_log(&format!("retain_monitors: removed output {name}"));
-        }
-        locks::lock(&self.sizes).retain(|monitor, _| keep(monitor));
-        locks::lock(&self.frame_cache).retain(|key| keep(&key.monitor));
-    }
-
-    pub(crate) fn output_size(&self, monitor: &str) -> Option<(u32, u32)> {
-        locks::lock(&self.sizes).get(monitor).copied()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn assignments_dir(&self) -> PathBuf {
-        locks::lock(&self.assignments).dir().to_path_buf()
-    }
-
-    pub fn player_name(&self) -> Option<&'static str> {
-        self.player.available().then(|| self.player.name())
-    }
-
-    pub fn degraded(&self) -> bool {
-        !self.backend.available()
-    }
-
-    pub fn backend_name(&self) -> &'static str {
-        self.backend.name()
-    }
-
-    pub fn set_transition_ms(&self, ms: u64) {
-        locks::lock(&self.transition).duration_ms = ms.clamp(50, 2000);
-    }
-
-    pub fn transition_ms(&self) -> u64 {
-        locks::lock(&self.transition).duration_ms
-    }
-
-    pub fn set_easing(&self, easing: Easing) {
-        locks::lock(&self.transition).easing = easing;
-    }
-
-    pub fn easing(&self) -> Easing {
-        locks::lock(&self.transition).easing
-    }
-
-    pub fn set_effect(&self, effect: Effect) {
-        locks::lock(&self.transition).effect = effect;
-    }
-
-    pub fn effect(&self) -> Effect {
-        locks::lock(&self.transition).effect
-    }
-
-    pub fn get(&self, monitor: &str, workspace: &str) -> Option<String> {
-        locks::lock(&self.assignments)
-            .get(monitor, workspace)
-            .map(str::to_string)
-    }
-
-    pub fn workspaces_for(&self, monitor: &str) -> BTreeMap<String, String> {
-        locks::lock(&self.assignments).workspaces_for(monitor)
-    }
-
-    pub fn monitors(&self) -> Vec<String> {
-        locks::lock(&self.assignments).monitors()
-    }
-
-    pub fn palette_input(&self, path: &str) -> PathBuf {
-        match palette_source_for(path) {
-            PaletteSource::Still(p) => p,
-            PaletteSource::PosterNeeded(p) => player::poster_path(&self.poster_dir, &p),
-        }
-    }
-
-    /// Decode every assigned still wallpaper into memory. Returns decoded count.
-    pub fn preload_all(&self, threads: usize) -> usize {
-        let mut paths: Vec<String> = {
-            let a = locks::lock(&self.assignments);
-            let mut out = Vec::new();
-            for mon in a.monitors() {
-                for (_, path) in a.workspaces_for(&mon) {
-                    if !is_animated(&path) {
-                        out.push(path);
-                    }
-                }
-            }
-            out
-        };
-        let workers = if threads == 0 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-        } else {
-            threads
-        }
-        .max(1);
-        let mut seen = std::collections::HashSet::new();
-        paths.retain(|p| seen.insert(p.clone()));
-        paths.truncate(PRELOADED_CAP);
-        let workers = workers.min(paths.len().max(1));
-        let queue = Mutex::new(paths.into_iter());
-        let done = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| loop {
-                    let next = locks::lock(&queue).next();
-                    let Some(path) = next else { break };
-                    if let Ok(img) = load(&path) {
-                        locks::write(&self.preloaded).insert(FrameKey::cache(&path), img);
-                        done.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
-            }
-        });
-        done.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn preloaded_count(&self) -> usize {
-        locks::read(&self.preloaded).len()
-    }
-
-    fn still(&self, path: &str) -> Option<Arc<Decoded>> {
-        let key = FrameKey::cache(path);
-        if let Some(img) = locks::read(&self.preloaded).get(&key) {
-            return Some(img);
-        }
-        let img = load(path)
-            .ok()
-            .or_else(|| media::probe(Path::new(path)).ok().map(|probe| probe.first))?;
-        locks::write(&self.preloaded).insert(key, Arc::clone(&img));
-        Some(img)
-    }
-
-    /// Validate a wallpaper path without decoding all pixels.
-    pub fn validate_wallpaper(&self, path: &str) -> Result<(), EngineError> {
-        let file = std::fs::File::open(path).map_err(|source| {
-            EngineError::Decode(decode::DecodeError::Read {
-                path: path.to_string(),
-                source,
-            })
-        })?;
-        let meta = file.metadata().map_err(|source| {
-            EngineError::Decode(decode::DecodeError::Read {
-                path: path.to_string(),
-                source,
-            })
-        })?;
-        if !meta.is_file() {
-            return Err(EngineError::Decode(decode::DecodeError::Decode {
-                path: path.to_string(),
-                detail: "not a regular file".into(),
-            }));
-        }
-        match media::probe(Path::new(path)) {
-            Ok(probe) if probe.animated => {
-                if !self.player.available() {
-                    return Err(EngineError::Player(player::PlayerError::Missing));
-                }
-                Ok(())
-            }
-            // A static frame decoded by FFmpeg is valid even when the image
-            // crate lacks that still format.
-            Ok(_) => Ok(()),
-            Err(_) => {
-                if is_animated(path) {
-                    if !self.player.available() {
-                        return Err(EngineError::Player(player::PlayerError::Missing));
-                    }
-                    return Ok(());
-                }
-                decode::validate(path)?;
-                Ok(())
-            }
-        }
-    }
-
-    fn frame_for(
-        &self,
-        renderer: &Arc<dyn FrameRenderer>,
-        monitor: &str,
-        path: &str,
-        img: &Arc<Decoded>,
-        w: u32,
-        h: u32,
-    ) -> Result<Arc<Frame>, RenderError> {
-        let key = FrameKey::new(monitor, path, w, h);
-        if let Some(frame) = locks::lock(&self.frame_cache).get(&key) {
-            return Ok(frame);
-        }
-        let frame = Arc::new(renderer.cover_fit(img, w, h)?);
-        locks::lock(&self.frame_cache).insert(key, Arc::clone(&frame));
-        Ok(frame)
-    }
-
-    /// Frame for the color engine's fallback/test path without going through
-    /// the async request queue.
-    pub fn seed_shown(&self, monitor: &str, workspace: i32, path: &str) {
-        let handle = self.output_handle(monitor);
-        let mut out = locks::lock(&handle);
-        out.last_activated_workspace = Some(workspace.to_string());
-        out.last_activated_workspace_id = Some(workspace);
-        out.last_activated_path = Some(path.to_string());
-        out.requested_workspace = Some(workspace.to_string());
-        out.incomplete = false;
-        out.presented_path = Some(path.to_string());
-        out.presented_workspace = Some(workspace.to_string());
-        out.presented_workspace_id = Some(workspace);
-        out.presented_sequence = Some(0);
-        out.presented_animated = is_animated(path);
-        drop(out);
-        if !is_animated(path) {
-            if let Some(img) = self.still(path) {
-                let (w, h) = self.output_size(monitor).unwrap_or((img.width, img.height));
-                let renderer = self.renderer();
-                if let Ok(frame) = self.frame_for(&renderer, monitor, path, &img, w, h) {
-                    let mut out = locks::lock(&handle);
-                    out.presented_frame = Some(Arc::clone(&frame));
-                    out.presented_palette_path = PathBuf::from(path);
-                    let snapshot = WallpaperSnapshot {
-                        path: path.to_string(),
-                        workspace: Some(workspace.to_string()),
-                        workspace_id: Some(workspace),
-                        animated: false,
-                        palette_path: PathBuf::from(path),
-                        frame,
-                    };
-                    out.latest_destination = Some(snapshot.clone());
-                    if out.completed_top.is_none() {
-                        out.completed_top = Some(CompletedLayer {
-                            sequence_id: 0,
-                            snapshot,
-                            kind: RequestKind::Startup,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn frame_cache_len(&self) -> usize {
-        locks::lock(&self.frame_cache).len()
-    }
-
-    /// Check whether the latest target for `(monitor, workspace)` is already
-    /// pending, active or completed. Used by the watcher to suppress duplicate
-    /// composer event bursts without cancelling anything.
-    pub fn shows(&self, monitor: &str, workspace: i32) -> bool {
-        let ws = workspace.to_string();
-        let Some(path) = self.get(monitor, &ws) else {
-            return false;
-        };
-        let Some(handle) = self.get_output_handle(monitor) else {
-            return false;
-        };
-        let out = locks::lock(&handle);
-        if out.requested_workspace.as_deref() != Some(ws.as_str()) {
-            return false;
-        }
-        let latest_pending = out.pending.values().last().map(|p| &p.request);
-        if let Some(req) = latest_pending {
-            return req.workspace.as_deref() == Some(ws.as_str()) && req.path == path;
-        }
-        let latest_active = out.active.iter().max_by_key(|t| t.sequence_id);
-        if let Some(t) = latest_active {
-            return t.destination.workspace.as_deref() == Some(ws.as_str())
-                && t.destination.path == path;
-        }
-        out.presented_workspace.as_deref() == Some(ws.as_str())
-            && out.presented_path.as_deref() == Some(path.as_str())
-    }
-
-    pub fn submit_workspace_event(
-        &self,
-        event: WorkspaceEvent,
-        effect: Effect,
-        duration_ms: u64,
-        easing: Easing,
-    ) -> Result<Option<u64>, EngineError> {
-        // Resolve the assignment with the captured workspace identity. Never
-        // substitute a later global active-workspace query result.
-        let Some(path) = self.get(&event.output_id, &event.workspace) else {
-            locks::lock(&self.counters).unmapped_events += 1;
-            return Ok(None);
-        };
-        let request = PaintRequest {
-            sequence_id: event.sequence_id,
-            output_id: event.output_id,
-            workspace: Some(event.workspace),
-            workspace_id: Some(event.workspace_id),
-            path,
-            effect,
-            direction: None,
-            duration_ms,
-            easing,
-            kind: RequestKind::Workspace,
-            persist_assignment: false,
-            received_at: Some(event.received_at),
-        };
-        self.submit_request(request).map(Some)
-    }
-
-    /// Submit an explicit set/preview/startup/reassert request asynchronously.
-    #[allow(clippy::too_many_arguments)]
-    pub fn submit_set(
-        &self,
-        monitor: &str,
-        workspace: Option<&str>,
-        path: &str,
-        effect: Effect,
-        duration_ms: u64,
-        easing: Easing,
-        kind: RequestKind,
-        persist_assignment: bool,
-    ) -> Result<u64, EngineError> {
-        let workspace_id = workspace.and_then(|ws| ws.parse::<i32>().ok());
-        let request = PaintRequest {
-            sequence_id: 0,
-            output_id: monitor.to_string(),
-            workspace: workspace.map(str::to_string),
-            workspace_id,
-            path: path.to_string(),
-            effect,
-            direction: Some(Direction::Flat),
-            duration_ms,
-            easing,
-            kind,
-            persist_assignment,
-            received_at: None,
-        };
-        self.submit_request(request)
-    }
-
-    /// Queue one paint request. Media preparation starts immediately on a
-    /// bounded worker; admission happens in sequence order inside
-    /// [`Engine::step_presentations`].
-    pub fn submit_request(&self, mut request: PaintRequest) -> Result<u64, EngineError> {
-        if self.is_stopping() {
-            return Err(EngineError::Stopping);
-        }
-        if !assign::valid_monitor(&request.output_id) {
-            return Err(EngineError::Assign(assign::AssignError::InvalidMonitor(
-                request.output_id,
-            )));
-        }
-        if request.path.is_empty() {
-            return Err(EngineError::Decode(decode::DecodeError::Decode {
-                path: String::new(),
-                detail: "empty wallpaper path".into(),
-            }));
-        }
-        if is_animated(&request.path) && !self.player.available() {
-            return Err(EngineError::Player(player::PlayerError::Missing));
-        }
-        request.sequence_id = self.reserve_sequence(request.sequence_id);
-        if request.workspace_id.is_none() {
-            request.workspace_id = request
-                .workspace
-                .as_deref()
-                .and_then(|ws| ws.parse::<i32>().ok());
-        }
-        // Per-output ordered admission: in addition to the global monotonic
-        // sequence, reject regressions for this output.
-        let handle = self.output_handle(&request.output_id);
-        let sequence_id = request.sequence_id;
-        let output_id = request.output_id.clone();
-        let path = request.path.clone();
-        {
-            let mut out = locks::lock(&handle);
-            if sequence_id <= out.last_received_sequence {
-                drop(out);
-                locks::lock(&self.counters).stale_events += 1;
-                return Err(EngineError::StaleSequence {
-                    sequence: sequence_id,
-                    last: self
-                        .get_output_handle(&output_id)
-                        .map(|h| locks::lock(&h).last_received_sequence)
-                        .unwrap_or(0),
-                });
-            }
-            if out.pending.len() >= MAX_PENDING_REQUESTS_PER_OUTPUT {
-                drop(out);
-                locks::lock(&self.counters).overload_events += 1;
-                return Err(EngineError::Overloaded(format!(
-                    "pending request limit {MAX_PENDING_REQUESTS_PER_OUTPUT} reached on {output_id}"
-                )));
-            }
-            out.last_received_sequence = sequence_id;
-            if request.kind == RequestKind::Workspace || request.kind == RequestKind::Set {
-                out.requested_workspace = request.workspace.clone();
-            }
-            let pending_count = out.pending.len() + 1;
-            out.pending.insert(
-                sequence_id,
-                PendingRequest {
-                    request: request.clone(),
-                    prepared: None,
-                },
-            );
-            drop(out);
-            let mut counters = locks::lock(&self.counters);
-            counters.max_pending_requests = counters.max_pending_requests.max(pending_count);
-        }
-        let job = PrepJob {
-            sequence_id,
-            output_id: output_id.clone(),
-            path,
-            poster_dir: self.poster_dir.clone(),
-        };
-        if let Err(err) = self.prep.submit(job) {
-            let mut out = locks::lock(&handle);
-            out.pending.remove(&sequence_id);
-            drop(out);
-            locks::lock(&self.counters).overload_events += 1;
-            return Err(EngineError::Overloaded(err));
-        }
-        self.notify_wake();
-        Ok(sequence_id)
-    }
-
-    // -----------------------------------------------------------------------
-    // Compatibility synchronous helpers
-    // -----------------------------------------------------------------------
-
-    fn drive_until(
-        &self,
-        sequence_id: u64,
-        terminal: bool,
-        timeout: Duration,
-    ) -> Result<RequestResult, EngineError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let observed = self.wake_generation();
-            let now = Instant::now();
-            let _ = self.step_presentations(now);
-            if let Some(result) = self.request_result(sequence_id) {
-                match result.state {
-                    RequestState::Failed => {
-                        return Err(EngineError::Preparation(
-                            result.error.unwrap_or_else(|| "paint failed".into()),
-                        ))
-                    }
-                    RequestState::Completed => return Ok(result),
-                    RequestState::Prepared if !terminal => return Ok(result),
-                    RequestState::Prepared => {}
-                }
-            }
-            if self.is_stopping() {
-                return Err(EngineError::Stopping);
-            }
-            if Instant::now() >= deadline {
-                return Err(EngineError::Preparation(
-                    "timed out waiting for transition".into(),
-                ));
-            }
-            let wait = match self.next_deadline(now) {
-                Some(next) => next
-                    .saturating_duration_since(now)
-                    .max(Duration::from_millis(1))
-                    .min(Duration::from_millis(50)),
-                None => Duration::from_millis(50),
-            };
-            let _ = self.wait_for_wake(observed, Some(wait));
-        }
-    }
-
-    fn outcome_from_result(result: RequestResult) -> Result<SetOutcome, EngineError> {
-        if result.state == RequestState::Failed {
-            return Err(EngineError::Preparation(
-                result.error.unwrap_or_else(|| "paint failed".into()),
-            ));
-        }
-        result
-            .outcome
-            .ok_or_else(|| EngineError::Preparation("request prepared without an outcome".into()))
-    }
-
-    pub(crate) fn present_directed(
-        &self,
-        monitor: &str,
-        workspace: Option<&str>,
-        path: &str,
-        effect: Effect,
-        dir: Direction,
-    ) -> Result<SetOutcome, EngineError> {
-        let settings = *locks::lock(&self.transition);
-        let workspace_id = workspace.and_then(|ws| ws.parse::<i32>().ok());
-        let request = PaintRequest {
-            sequence_id: self.next_sequence_id(),
-            output_id: monitor.to_string(),
-            workspace: workspace.map(str::to_string),
-            workspace_id,
-            path: path.to_string(),
-            effect,
-            direction: Some(dir),
-            duration_ms: settings.duration_ms,
-            easing: settings.easing,
-            kind: RequestKind::Preview,
-            persist_assignment: false,
-            received_at: None,
-        };
-        let seq = self.submit_request(request)?;
-        let result = self.drive_until(seq, true, Duration::from_secs(30))?;
-        Self::outcome_from_result(result)
-    }
-
-    pub fn present(
-        &self,
-        monitor: &str,
-        workspace: Option<&str>,
-        path: &str,
-    ) -> Result<SetOutcome, EngineError> {
-        self.present_directed(monitor, workspace, path, self.effect(), Direction::Flat)
-    }
-
-    pub fn set_wallpaper(
-        &self,
-        monitor: &str,
-        workspace: &str,
-        path: &str,
-    ) -> Result<SetOutcome, EngineError> {
-        if !assign::valid_monitor(monitor) {
-            return Err(EngineError::Assign(assign::AssignError::InvalidMonitor(
-                monitor.to_string(),
-            )));
-        }
-        self.validate_wallpaper(path)?;
-        let settings = *locks::lock(&self.transition);
-        let request = PaintRequest {
-            sequence_id: self.next_sequence_id(),
-            output_id: monitor.to_string(),
-            workspace: Some(workspace.to_string()),
-            workspace_id: workspace.parse::<i32>().ok(),
-            path: path.to_string(),
-            effect: settings.effect,
-            direction: Some(Direction::Flat),
-            duration_ms: settings.duration_ms,
-            easing: settings.easing,
-            kind: RequestKind::Set,
-            persist_assignment: true,
-            received_at: None,
-        };
-        let seq = self.submit_request(request)?;
-        let result = self.drive_until(seq, true, Duration::from_secs(30))?;
-        Self::outcome_from_result(result)
-    }
-
-    fn validate_batch_entries(&self, entries: &[(String, String)]) -> Result<(), EngineError> {
-        let mut seen = std::collections::HashSet::with_capacity(entries.len());
-        for (workspace, path) in entries {
-            if workspace.is_empty() || workspace.chars().any(|c| c.is_control()) {
-                return Err(EngineError::Decode(decode::DecodeError::Decode {
-                    path: path.clone(),
-                    detail: format!("invalid workspace '{workspace}'"),
-                }));
-            }
-            if !seen.insert(workspace.as_str()) {
-                return Err(EngineError::Decode(decode::DecodeError::Decode {
-                    path: path.clone(),
-                    detail: format!("duplicate workspace '{workspace}'"),
-                }));
-            }
-            self.validate_wallpaper(path)?;
-        }
-        Ok(())
-    }
-
-    /// Restore a saved assignment map (batch rollback after asynchronous
-    /// preparation failure).
-    pub fn restore_assignments(
-        &self,
-        monitor: &str,
-        previous: BTreeMap<String, String>,
-    ) -> Result<(), EngineError> {
-        locks::lock(&self.assignments)
-            .replace_monitor(monitor, previous)
-            .map_err(EngineError::from)
-    }
-
-    /// Validate and persist a batch atomically, then submit (without waiting)
-    /// the paint request for the active workspace when it is part of the
-    /// batch. The caller waits for the preparation result on its own thread
-    /// while the paint thread keeps stepping animations.
-    pub fn set_wallpapers_batch_async(
-        &self,
-        monitor: &str,
-        entries: &[(String, String)],
-        active_workspace: Option<&str>,
-    ) -> Result<Option<u64>, EngineError> {
-        if !assign::valid_monitor(monitor) {
-            return Err(EngineError::Assign(assign::AssignError::InvalidMonitor(
-                monitor.to_string(),
-            )));
-        }
-        self.validate_batch_entries(entries)?;
-        let active =
-            active_workspace.and_then(|ws| entries.iter().find(|(workspace, _)| workspace == ws));
-        let previous_map = locks::lock(&self.assignments).workspaces_for(monitor);
-        if let Some((_, path)) = active {
-            if !is_animated(path) && self.still(path).is_none() {
-                return Err(EngineError::Decode(decode::DecodeError::Decode {
-                    path: path.clone(),
-                    detail: "unsupported or corrupt image".into(),
-                }));
-            }
-        }
-        locks::lock(&self.assignments).set_many(monitor, entries.iter().cloned())?;
-        let Some((workspace, path)) = active else {
-            return Ok(None);
-        };
-        let settings = *locks::lock(&self.transition);
-        let request = PaintRequest {
-            sequence_id: self.next_sequence_id(),
-            output_id: monitor.to_string(),
-            workspace: Some(workspace.clone()),
-            workspace_id: workspace.parse::<i32>().ok(),
-            path: path.clone(),
-            effect: settings.effect,
-            direction: Some(Direction::Flat),
-            duration_ms: settings.duration_ms,
-            easing: settings.easing,
-            kind: RequestKind::Preview,
-            persist_assignment: false,
-            received_at: None,
-        };
-        match self.submit_request(request) {
-            Ok(seq) => Ok(Some(seq)),
-            Err(e) => {
-                let _ = locks::lock(&self.assignments).replace_monitor(monitor, previous_map);
-                Err(e)
-            }
-        }
-    }
-
-    pub fn set_wallpapers_batch(
-        &self,
-        monitor: &str,
-        entries: &[(String, String)],
-        active_workspace: Option<&str>,
-    ) -> Result<Option<SetOutcome>, EngineError> {
-        let previous_active = active_workspace.and_then(|ws| self.get(monitor, ws));
-        let previous_map = locks::lock(&self.assignments).workspaces_for(monitor);
-        let Some(seq) = self.set_wallpapers_batch_async(monitor, entries, active_workspace)? else {
-            return Ok(None);
-        };
-        match self
-            .drive_until(seq, true, Duration::from_secs(30))
-            .and_then(Self::outcome_from_result)
-        {
-            Ok(outcome) => Ok(Some(outcome)),
-            Err(e) => {
-                let _ = self.restore_assignments(monitor, previous_map);
-                if let Some(workspace) = active_workspace {
-                    if let Some(previous) = previous_active {
-                        let _ = self.present_directed(
-                            monitor,
-                            Some(workspace),
-                            &previous,
-                            self.effect(),
-                            Direction::Flat,
-                        );
-                    }
-                }
-                Err(e)
-            }
-        }
-    }
-
-    fn latest_target(&self, monitor: &str, workspace: i32) -> Option<String> {
-        self.get(monitor, &workspace.to_string())
-    }
-
-    fn should_skip_repaint(&self, monitor: &str, workspace: i32, path: &str) -> bool {
-        let Some(handle) = self.get_output_handle(monitor) else {
-            return false;
-        };
-        let out = locks::lock(&handle);
-        if out.incomplete {
-            return false;
-        }
-        if out.requested_workspace.as_deref() == Some(workspace.to_string().as_str()) {
-            if let Some(pending) = out.pending.values().last() {
-                if pending.request.workspace.as_deref() == Some(workspace.to_string().as_str())
-                    && pending.request.path == path
-                {
-                    return true;
-                }
-            }
-            if let Some(active) = out.active.iter().max_by_key(|t| t.sequence_id) {
-                if active.destination.workspace.as_deref() == Some(workspace.to_string().as_str())
-                    && active.destination.path == path
-                {
-                    return true;
-                }
-            }
-        }
-        out.presented_workspace.as_deref() == Some(workspace.to_string().as_str())
-            && out.presented_path.as_deref() == Some(path)
-    }
-
-    pub fn apply_current(&self) {
-        let mons = crate::monitor::discover().unwrap_or_default();
-        let active: Vec<(String, i32)> = mons.into_iter().map(|m| (m.name, m.workspace)).collect();
-        self.apply_current_known(&active);
-    }
-
-    pub fn apply_current_known(&self, active: &[(String, i32)]) -> Vec<(String, i32)> {
-        self.repaint_active(active, None)
-    }
-
-    pub fn repaint_active(
-        &self,
-        active: &[(String, i32)],
-        effect: Option<Effect>,
-    ) -> Vec<(String, i32)> {
-        let settings = *locks::lock(&self.transition);
-        let eff = effect.unwrap_or(settings.effect);
-        let mut submitted = Vec::new();
-        let mut painted = Vec::new();
-        for (name, workspace) in active {
-            let Some(path) = self.latest_target(name, *workspace) else {
-                continue;
-            };
-            if effect.is_none() && self.should_skip_repaint(name, *workspace, &path) {
-                continue;
-            }
-            let request = PaintRequest {
-                sequence_id: self.next_sequence_id(),
-                output_id: name.clone(),
-                workspace: Some(workspace.to_string()),
-                workspace_id: Some(*workspace),
-                path,
-                effect: eff,
-                direction: None,
-                duration_ms: settings.duration_ms,
-                easing: settings.easing,
-                kind: if effect.is_some() {
-                    RequestKind::Reassert
-                } else {
-                    RequestKind::Workspace
-                },
-                persist_assignment: false,
-                received_at: None,
-            };
-            match self.submit_request(request) {
-                Ok(seq) => {
-                    submitted.push(seq);
-                    painted.push((name.clone(), *workspace));
-                }
-                Err(e) => debug_log(&format!("repaint submit failed for {name}: {e}")),
-            }
-        }
-        for seq in submitted {
-            if let Err(e) = self.drive_until(seq, true, Duration::from_secs(30)) {
-                debug_log(&format!("repaint sequence {seq} failed: {e}"));
-            }
-        }
-        painted
-    }
 }
 
 fn frame_matches_kind(frame: &Frame, kind: RendererKind) -> bool {
@@ -1726,9 +946,24 @@ fn is_gpu_render_error(error: &RenderError) -> bool {
     matches!(error, RenderError::Gpu(_) | RenderError::Backend(_))
 }
 
-#[cfg(test)]
-mod tests;
-
 fn direction_for(from: Option<i32>, to: i32) -> Direction {
     transition::direction_for(from, to)
+}
+
+/// Reserve the display frames a transition can hold while active: its own
+/// destination snapshot plus render target(s). A blur transition also keeps a
+/// full-size blurred old frame. Instant cuts share the cached destination.
+pub(crate) fn active_frame_reservation(
+    width: u32,
+    height: u32,
+    effect: Effect,
+    instant: bool,
+) -> usize {
+    let frame = decode::checked_frame_bytes(width, height).unwrap_or(0);
+    if instant {
+        frame
+    } else {
+        let targets = if effect == Effect::Blur { 4 } else { 3 };
+        frame.saturating_mul(targets)
+    }
 }

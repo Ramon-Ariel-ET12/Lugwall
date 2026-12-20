@@ -498,7 +498,6 @@ name = "lugwall-cpu"
 version = "0.2.3"
 dependencies = [
  "image",
- "libc",
  "lugwall-core",
 ]
 

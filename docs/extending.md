@@ -44,13 +44,13 @@ user-visible behavior or interface changes.
 3. If GPU acceleration is supported:
    - implement the shader branch in
      `crates/lugwall-gpu/shaders/effects.wgsl` and the descriptor/pipeline
-     dispatch in `vk.rs` (keep all `unsafe` there; shared `Effect` comes from
-     `lugwall-core`);
+     dispatch under `crates/lugwall-gpu/src/vk/` (keep all `unsafe` there;
+     shared `Effect` comes from `lugwall-core`);
    - implement the matching render path in
      `crates/lugwall-wallpaper/src/gpu_render.rs`;
    - keep CPU and GPU output within one 8-bit level; exact endpoints/masks.
 4. Extend tests:
-   - transition unit tests in `crates/lugwall-cpu/src/transition.rs`
+   - transition unit tests in `crates/lugwall-cpu/src/transition_tests.rs`
      (endpoints, monotonic masks, direction);
    - `crates/lugwall-wallpaper/tests/gpu_correctness.rs` for hardware;
    - scheduler timing tests if timing semantics change;
@@ -68,6 +68,7 @@ user-visible behavior or interface changes.
    `crates/lugwall-colors/src/template/mod.rs`; this document is also
    `palette.json` and must round-trip through `Palette::from_json` when it is
    part of the palette contract. Update `Palette::to_json`/`from_json` if needed.
+   Template module tests live in `crates/lugwall-colors/src/template/tests.rs`.
 2. Filters are registered in `install_filters` in the same module; render
    helpers live in `template/render.rs`. Both configured templates and
    `render_string` (`lugwall palette render`) and hooks receive the same
@@ -84,9 +85,9 @@ user-visible behavior or interface changes.
 
 1. Add a method name constant to `ipc::methods` (and/or event constant to
    `ipc::events`) in `crates/lugwall/src/ipc.rs`.
-2. Implement dispatch in `Daemon::handle` (`daemon.rs`). Validate params and
-   return `-32602` for bad request shapes/values; use `-32000` only for engine
-   failures with `data.stage` when relevant.
+2. Implement dispatch in `Daemon::handle` and the method in `daemon/rpc.rs`.
+   Validate params and return `-32602` for bad request shapes/values; use
+   `-32000` only for engine failures with `data.stage` when relevant.
 3. If the method mutates wallpaper/theme state, enqueue a job on `Pipeline`
    rather than calling `Engine`/publishing from the connection thread.
 4. Emit events with an `EventOperation` from `hub.begin_operation()`, call

@@ -92,10 +92,16 @@ Highlights:
   `engine_graphics.rs` compare CPU and GPU scaling, every transition effect and
   fallback behavior; hardware-gated tests skip cleanly when no hardware GPU is
   available.
-- `crates/lugwall-gpu/tests/smoke.rs` covers the Vulkan wrapper (loading,
-  device selection, resource lifecycle) in a headless environment.
-- `crates/lugwall/tests/integration.rs` exercises the daemon chain, IPC
-  ordering, state persistence and the CLI.
+- `crates/lugwall-gpu/tests/smoke.rs` and `crates/lugwall-gpu/src/vk/tests.rs`
+  cover the Vulkan wrapper (loading, device selection, resource lifecycle,
+  allocation accounting and in-place transition frame updates) in a headless
+  environment.
+- `crates/lugwall-wallpaper/src/tests/{concurrency,lifecycle,media,memory}.rs`
+  cover deterministic concurrent transitions, native media playback, lifecycle
+  and byte-budget regressions.
+- `crates/lugwall/tests/integration.rs` and
+  `crates/lugwall/tests/integration/{daemon,cli,workspace}.rs` exercise the
+  daemon chain, IPC ordering, state persistence and the CLI.
 
 CI (`.github/workflows/ci.yml`) runs formatting, both clippy configurations, the
 tests above, the 1.88 MSRV check, `spirv-val --target-env vulkan1.1` on the

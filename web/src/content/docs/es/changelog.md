@@ -49,11 +49,14 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 - Diagnóstico aditivo `status.runtime`: contadores de secuencia por salida,
   recuentos activos/pendientes, espacio/fondo/secuencia presentados, estado de
   la llamada de fotograma, rutas de reproducción/contadores de fotogramas,
-  objetivos de render activos, contadores de ciclo de vida y datos de
-  progreso/identidad/intervalos por transición.
-- Preparación asíncrona acotada (`PrepService`, cuatro trabajadores, cola de 128)
-  con resultados etiquetados con su identidad, fuera del hilo de pintado; los
-  medios de origen y destino de una transición sobreviven al desalojo de caché.
+  objetivos de render activos y diagnóstico de bytes, contadores de ciclo de
+  vida y datos de progreso/identidad/intervalos por transición.
+- Preparación asíncrona acotada (`PrepService`, dos trabajadores, cola de 128)
+  con resultados etiquetados con su identidad y admisión pendiente presupuestada
+  en bytes, fuera del hilo de pintado; los medios de origen y destino de una
+  transición sobreviven al desalojo de caché. Las cachés de fotogramas y medios
+  están acotadas por entradas y bytes, y un acierto de cover-fit se salta la
+  decodificación.
 - Ritmo por salida con llamadas de fotograma Wayland y respaldo de 50 ms, además
   de adquisición no bloqueante de ranuras SHM/DMA-BUF con reintento explícito de
   2 ms; el ciclo de medios nativos se separa de las transiciones, con sesiones
@@ -220,6 +223,29 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Corregido
 
+- La memoria del demonio de larga duración ya no crece hasta cientos de
+  megabytes durante cambios normales, vistas previas 4K o reproducción de
+  vídeo/GIF. El cover-fit es un remuestreador por filas en streaming sin
+  intermedio flotante ni copia completa de origen; la preparación nativa decodifica
+  una imagen fija una vez y sondea un segundo fotograma sin asignación completa;
+  las cachés de fotogramas/medios están acotadas por bytes; los fotogramas de
+  transiciones activas y medios decodificados pendientes se admiten contra
+  presupuestos por salida (128 MiB y 64 MiB); y el demonio acota las arenas de
+  glibc para reutilizar búferes liberados. En la suite de referencia
+  Hyprland/RADV el demonio GPU bajó de 570/572 MiB RSS/pico a 164/164 MiB y el
+  demonio CPU de 517/646 MiB a 215/215 MiB.
+- El respaldo GPU limpia ahora cada instantánea/fotograma GPU accesible y
+  descarta el estado de presentación antes de cambiar a CPU, así que un
+  dispositivo Vulkan fallido no puede quedar retenido; las caídas de textura
+  liberan la contabilidad del presupuesto tras pérdida de dispositivo, las
+  reservas de staging contabilizan el tamaño real asignado por el driver y la
+  actualización de fotogramas animados reutiliza el estado de transición/desenfoque
+  cuando solo cambia el destino.
+- El backend Wayland en vivo rechaza crear nuevos grupos más allá del presupuesto
+  de retención de 256 MiB para grupos retirados/cementerio, restaura una ranura
+  SHM si falla la escritura, destruye grupos/búferes SHM parciales en error y
+  mantiene como máximo una llamada de fotograma pendiente por salida (el ritmo de
+  respaldo ya no arma llamadas nuevas).
 - Cada transición iniciada renderiza ahora sus propios fotogramas de animación
   de forma independiente, incluidas las transiciones ocultas bajo una capa opaca
   más nueva. Antes solo la transición de mayor secuencia producía fotogramas,

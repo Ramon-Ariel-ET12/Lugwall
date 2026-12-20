@@ -134,10 +134,10 @@ plan; es la frontera actual.
   `gpu_correctness` comprueba escala (ampliación Lanczos3, reducción Triangle,
   recorte, tamaños impares y un caso 1080p), todos los efectos y direcciones,
   curvas de suavizado, manejo de alfa, extremos exactos y máscaras de círculo
-  exactas en varios tamaños/progresos; las pruebas de `lugwall-gpu` cubren ida y
+  exactas en varios tamaños/progresos; las pruebas de `lugwall-gpu` (`src/vk/tests.rs`) cubren ida y
   vuelta de modificadores DMA-BUF, entradas inválidas, texturas de otro
   dispositivo/alias, lectura concurrente, errores de pérdida de dispositivo y
-  ciclo de vida de recursos; las pruebas unitarias de `live.rs` cubren el conteo
+  ciclo de vida de recursos; las pruebas del módulo `live/` cubren el conteo
   de ranuras implícitas/explícitas; `engine_graphics` cubre pintado GPU sin
   cabecera, CPU multi-monitor y vuelta a CPU tras fallos GPU simulados (cover-fit
   y transición). Las tolerancias son como máximo un nivel de 8 bits de diferencia
