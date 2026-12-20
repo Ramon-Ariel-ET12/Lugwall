@@ -12,7 +12,7 @@ _gh="Ramon-Ariel-ET12"
 _repo="https://github.com/${_gh}/Lugwall"
 
 pkgname=lugwall-git
-pkgver=0.2.2.r29.gf8932e3
+pkgver=0.2.2.r31.gc41dc91
 pkgrel=1
 pkgdesc="Wallpaper painter, palette and template engine for wlroots compositors (git)"
 arch=('x86_64')

@@ -14,6 +14,7 @@ packaging/aur/*/*.pkg.tar.*
 packaging/aur/*/*.tar.*
 packaging/aur/*/pkg/
 packaging/aur/*/src/
+packaging/aur/*/Lugwall/
 # local `cargo vendor` output (release builds)
 /vendor
 /.cargo
