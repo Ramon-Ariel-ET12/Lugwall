@@ -1,89 +1,129 @@
-# Memory-bounded rendering and caches
+# Memory-bounded rendering, media and lifecycle
 
 ## Symptoms
 
 - Long-lived daemon RSS grew into the hundreds of megabytes after ordinary
-  workspace switching, 4K previews and video/GIF playback (measured on Hyprland
-  with RADV: 570 MiB steady / 572 MiB peak on GPU, 517 MiB steady / 646 MiB peak
-  on CPU in the reproduction suite).
-- Revisiting the same still wallpaper decoded it again and re-allocated its
-  frame even when the cover-fitted frame was cached.
-- A burst of workspace events could keep up to 64 prepared decoded images in
-  memory while waiting for an active transition slot.
+  workspace switching, 4K previews and video/GIF playback. On the reference
+  Hyprland/RADV suite the baseline was 570 MiB steady / 572 MiB peak for explicit
+  GPU and 517 MiB steady / 646 MiB peak for CPU.
+- Fresh static daemons still paid for FFmpeg shared libraries linked at startup
+  and for full-frame caches/poster decoding even when no animated media was
+  playing; explicit GPU/RADV added roughly 30 MiB of driver/LLVM pages before
+  any wallpaper was decoded.
+- Workspace bursts could keep decoded source images and per-transition targets
+  alive far beyond the visible frame, and playback queues held several 1080p
+  BGRA buffers per stream.
 
 ## Root causes
 
-1. `cover_fit_bgra` delegated to the image crate's generic resampler, which
-   copies the whole source and materialises a full-size `f32` intermediate
-   (about 132 MiB for 4K).
-2. `NativePreparer` ran the FFmpeg probe and then decoded the same still a second
-   time through the image crate; `probe` allocated a full second frame just to
-   detect animation.
-3. Frame/media caches were count-only, and the frame cache did not suppress
-   preparation on a cache hit; decoded media was also copied into a separate
-   cache on every admission.
-4. Concurrent transitions were limited only by a count (16 per output), not by
-   frame bytes; each active transition retained private targets and snapshots.
-   Pending bursts submitted preparation for every request without a byte budget.
-5. Freed full-frame buffers were retained in per-thread glibc malloc arenas.
-6. On the GPU path, budget failures switched permanently to CPU while stale
-   `Frame::Gpu` snapshots could still pin the failed device, and staging
-   accounting reserved the requested rather than the driver-aligned size. On the
-   live path, retired/graveyard pools had no aggregate cap, a failed SHM write
-   left a slot permanently busy, and a withheld frame callback accumulated
-   callbacks.
+1. **Persistent full-frame retention.** Entry/byte-bounded `frame_cache` and
+   `preloaded` caches were still full-resolution frames; completed snapshots
+   retained pixels; each active transition held source/destination plus private
+   target buffers. Count-only caps multiplied memory by 4K frames.
+2. **Unconditional media decode and eager libraries.** Still images invoked the
+   native FFmpeg probe; FFmpeg shared libraries and their large transitive
+   dependency graph were mapped at process start (or loaded for every probe);
+   `image` decoding of a still and poster decoding for animated media allocated
+   full RGB/RGBA buffers even while playback was running.
+3. **Playback queueing.** A bounded queue per decoder plus engine pending frames
+   and live/transition snapshots could hold many full BGRA frames concurrently;
+   frames were decoded ahead of their media timestamps.
+4. **Allocator retention.** Freed full-frame `Vec`s raised glibc's dynamic mmap
+   threshold and stayed in the heap/thread arenas; the process RSS plateaued
+   above the live application working set.
+5. **Default graphics policy.** `auto` initialized Vulkan/RADV on GPU systems,
+   mapping `libLLVM.so`/`libvulkan_radeon.so` (~30 MiB RSS) even for a static
+   wallpaper, which is incompatible with a <10 MiB static budget.
+6. **Transition/lifecycle gaps.** GPU budget failures could leave stale
+   `Frame::Gpu` snapshots pinning a failed device; staging accounting used the
+   requested size instead of the driver allocation; retired/graveyard Wayland
+   pools had no aggregate cap; a failed SHM write left a slot busy; withheld
+   frame callbacks could accumulate.
 
 ## Fixes
 
-- Streaming separable cover-fit resampler in `lugwall-cpu/src/scale.rs`: same
-  Lanczos3/Triangle arithmetic and crop geometry, but only the output buffer,
-  one row scratch and flat tap tables are allocated (`malloc_trim` workaround
-  removed).
-- `media::probe` checks for a second frame without converting or allocating it
-  (`lw_media_next_frame` accepts a null destination); `NativePreparer` uses the
-  probe's first frame for stills and animated media (one decode).
-- Byte- and count-bounded caches (`PRELOADED_CAP = 8`, `PRELOADED_BYTES_CAP =
-  8 MiB`; `FRAME_CACHE_CAP = 8`, `FRAME_CACHE_BYTES_CAP = 48 MiB`). A cover-fit
-  cache hit creates metadata-only `PreparedMedia` and skips preparation; prep
-  results are not duplicated into the media cache on admission.
-- Per-output active frame byte budget (`MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 128
-  MiB`, including destination snapshot, private targets and blur intermediates)
-  admission gating; prepared pending media capped at
-  `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 64 MiB` with deferred scheduling in
-  sequence order. Both limits queue work instead of dropping events, so every
-  started transition still completes and ordering is preserved.
-- The daemon sets `M_ARENA_MAX = 1` for glibc (`libc::mallopt`) so freed
-  decode/transition buffers are reused instead of retained in per-worker arenas.
-- GPU fallback clears every reachable `Frame::Gpu` from outputs and caches,
-  converts the current snapshots to CPU frames, and detaches GPU state; texture
-  drops release budget accounting even after device loss; `Transition` updates
-  changed live frames in place without re-preparing blur when only the new frame
-  changed; staging reservations account for the driver's actual allocation size.
-- Live backend: `MAX_RETIRED_POOL_BYTES = 256 MiB` refuses new pool creation when
-  unreleased retired/graveyard generations would exceed the cap; a failed SHM
-  write restores slot availability; `ensure_shm` error paths destroy constructed
-  buffers/pool; at most one frame callback is outstanding per output (fallback
-  pacing keeps committing without arming more).
+- **Streaming resampler.** `lugwall-cpu/src/scale.rs` performs separable
+  Lanczos3/Triangle cover-fit with one output allocation, one scratch row and
+  flat tap tables instead of the image crate's full-size float intermediate.
+- **No full-frame caches.** Removed `frame_cache`/`preloaded` and their
+  diagnostics; completed snapshots retain metadata only; instant cuts to
+  animated media complete without allocating an initial frame; transitions
+  decode a source poster lazily when leaving an animated layer and reuse one
+  full-resolution target per active transition after presentation. Budgets are
+  now `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 96 MiB` and
+  `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 24 MiB`; pending work remains
+  sequence-ordered and every started transition completes.
+- **Lazy FFmpeg + native MP4 demux.** The C shim opens only
+  `libavcodec`/`libavutil`/`libswscale` with `dlopen` on first media use and
+  `dlclose`s them when the last decoder closes. `media/mp4_demux.c` parses ISO
+  BMFF sample tables (`stts`/`ctts`/`stss`/`stsc`/`stsz`/`stco`/`st64`, `avcC`,
+  `hvcC`, `esds`) so MP4/MOV/M4V never load `libavformat`; other containers use
+  lazily loaded `libavformat` as fallback. `build.rs` requests FFmpeg headers
+  through `pkg-config` only; no FFmpeg library is linked into the executable.
+  Stills decode through the `image` crate without touching FFmpeg;
+  `media::first_frame` decodes one frame for animated media and reuses a cached
+  poster before decoding.
+- **Bounded playback pipeline.** `NativePlayer` paces each decoder to its media
+  timeline, sends through a rendezvous `sync_channel(0)` and waits for a
+  `frame_consumed` acknowledgment; at most one decoded BGRA frame is live outside
+  the decoder. The engine keeps one pending frame slot and clears the retained
+  live frame after each presented frame. Native decoders are suspended while a
+  transition covers their layer and as soon as a different wallpaper request is
+  accepted, releasing FFmpeg frame pools before the next image is prepared;
+  runtime entries remain registered until release and resume only if the layer
+  becomes top again. Palette extraction samples a ≤160 px PNG thumbnail written
+  next to the full poster so it never decodes a full poster while playback runs.
+- **Allocator and binary hygiene.** The daemon sets `M_ARENA_MAX = 1` and pins
+  `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` to 256 KiB so released full frames are
+  unmapped rather than retained; no `malloc_trim` leak mask is used. Release
+  builds use fat LTO, `opt-level = "s"` and `panic = "abort"`.
+- **Graphics/backend policy.** `auto` selects the memory-bounded CPU renderer and
+  `wl_shm`; explicit `graphics.backend = "gpu"` remains the hardware
+  Vulkan/DMA-BUF path. GPU fallback clears every reachable GPU frame and drops
+  presentation state; texture drops release budget accounting after device loss;
+  staging reservations account for the driver allocation size; transition
+  updates reuse blur state when only the destination changed.
+- **Wayland pools/pacing.** `MAX_RETIRED_POOL_BYTES = 256 MiB` caps
+  unreleased generations; failed SHM writes restore slot availability; SHM
+  error paths destroy partial pools/buffers; at most one frame callback is
+  outstanding per output with fallback pacing.
 
 ## Measured result
 
-Isolated daemon over Hyprland 0.57.2 / HDMI-A-1 / RADV, same scenario suite
-(startup, 10 sequential still previews, 5 rapid burst rounds, all effects,
-4K/1440p previews, 3 video + 2 GIF playback cycles, 15 s long switching loop):
+Isolated daemons on Hyprland 0.57.2 / HDMI-A-1 1920×1080 / RADV RENOIR, same
+scenario harness (fresh startup, 10 sequential still previews, five rapid
+workspace bursts, all effects, 4K/1440p previews, three MP4 and two GIF playback
+cycles, 15 s switching loop):
 
-| Backend | Before RSS / peak | After RSS / peak |
+| Scenario | Baseline | Final |
 |---|---|---|
-| GPU | 570 MiB / 572 MiB | 164 MiB / 164 MiB |
-| CPU | 517 MiB / 646 MiB | 215 MiB / 215 MiB |
+| Static fresh daemon (`auto`/CPU) | 68.6 MiB steady / 68.6 MiB peak (CPU-linked build) | **6.7–7.1 MiB steady** / ≈22 MiB initial-decode peak (target < 10 MiB) |
+| Continuous 1080p MP4, `auto`/CPU | 146–467 MiB RSS / 504–646 MiB peak | **62.7–63.5 MiB steady and peak** over a 15 s looping run (target < 70 MiB), 422/422 frames decoded/presented, 0 errors |
+| Media switch-away/stop, `auto`/CPU | 400+ MiB retained | Playback 63.2 MiB; peak **63.4 MiB** during media scenario; stops to ≈15–18 MiB and unloads FFmpeg decoder libraries |
+| Full suite, explicit GPU | 570 MiB steady / 572 MiB peak | ≈51 MiB idle, **121 MiB peak** during rapid transitions/media, 0 failed transitions |
+| Full suite, CPU (`auto`/`backend=cpu`) | 517 MiB steady / 646 MiB peak | ≈6.8 MiB idle, **130 MiB peak** during rapid transition stress, 0 failed transitions |
 
-System VRAM usage excludes other desktop clients and was not reduced; the
-change targets Lugwall's resident memory and GPU texture budget cleanup.
+The strict animated and media checks peak below 70 MiB on the default CPU path;
+explicit GPU mode remains opt-in and exceeds 70 MiB because the RADV/LLVM shared
+libraries alone are ~30 MiB. System VRAM usage excludes other desktop clients
+and was not reduced; Lugwall's GPU texture budget accounting and Wayland pool
+cleanup target its own resources.
 
 ## Regression coverage
 
-`crates/lugwall-wallpaper/src/tests/memory.rs` covers byte-budget cache eviction,
-cache-hit preparation skipping, active-frame byte admission with ordered pending
-requests, and deferred pending preparation budgets. `crates/lugwall-cpu/src/scale.rs`
-tests compare the streaming resampler with the reference image resampler;
-`src/vk/tests.rs` covers in-place transition frame updates and budget accounting.
-See [Testing](../testing.md).
+- `crates/lugwall-wallpaper/src/tests/memory.rs`: no full-frame cache retention
+  across repeated presents, active-frame byte admission with ordered pending
+  requests, deferred pending preparation budget.
+- `crates/lugwall-wallpaper/src/tests/lifecycle.rs`: frame/source release after
+  transitions, replaced-file redecoding, frame-ready gating and lifecycle
+  invariants.
+- `crates/lugwall-wallpaper/src/media/mod.rs` tests: native MP4 sample-table
+  decoding/rewind timelines, GIF/MP4 probes, single-frame `first_frame`, poster
+  and palette-thumbnail generation.
+- `crates/lugwall-wallpaper/src/tests/media.rs`: live GIF/video transitions,
+  decoder suspension/resumption ownership, rapid media switches.
+- `crates/lugwall-cpu/src/scale.rs`: streaming resampler parity against the
+  reference image resampler.
+- `crates/lugwall-gpu/src/vk/tests.rs`: in-place transition frame updates and
+  allocation-budget release.
+- `docs/testing.md` documents the isolated-daemon memory/load verification.

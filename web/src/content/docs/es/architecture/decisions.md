@@ -110,9 +110,9 @@ cada transición tiene instantáneas inmutables de origen/destino, su propio rel
 de tiempo transcurrido y un ciclo explícito `Created → Running → Completed →
 Released`. Un evento nuevo nunca cancela, reinicia ni sobrescribe una transición
 activa; hasta 16 transiciones pueden ejecutarse a la vez en una salida, sujetas
-al presupuesto de bytes de fotogramas activos (128 MiB; cinco simultáneas a
+al presupuesto de bytes de fotogramas activos (96 MiB; cuatro simultáneas a
 1080p, una a 4K), con hasta 64 peticiones pendientes ordenadas y un presupuesto
-de medios preparados de 64 MiB.
+de medios preparados de 24 MiB.
 
 **Por qué.** Los fallos reportados venían de acoplar el estado de animación a la
 petición de espacio más reciente: cambios rápidos se cancelaban entre sí, un hilo
@@ -166,40 +166,55 @@ la transición; los intermedios pueden omitirse. Las instantáneas solo usan
 objetivos privados; los diagnósticos (`status.runtime`) exponen progreso, ciclo
 de vida, conteos e intervalos por salida y transición.
 
-## La memoria se presupuesta por bytes, no solo por conteos
+## La memoria se acota por bytes y ciclo de vida
 
-**Decisión.** Los fotogramas con cover-fit y los medios decodificados usan
-cachés acotadas por entradas y bytes (`PRELOADED_BYTES_CAP = 8 MiB`,
-`FRAME_CACHE_BYTES_CAP = 48 MiB`), las transiciones activas reservan fotogramas
-contra `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 128 MiB` (instantánea de destino,
-objetivos privados e intermedios de desenfoque), y la preparación pendiente
-retiene como máximo `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 64 MiB` de medios
-decodificados. Un acierto de la caché de fotogramas reutiliza solo metadatos,
-sin retener píxeles de origen ni enviar un trabajo de preparación. El
+**Decisión.** Los fotogramas decodificados a resolución completa no se guardan
+entre peticiones: las cachés `preloaded`/`frame_cache` desaparecen, las
+instantáneas completadas conservan solo metadatos, las imágenes fijas se
+decodifican con el crate `image` sin cargar FFmpeg y los medios animados guardan
+una miniatura de paleta de ≤160 px en la cadena de paleta mientras el póster
+completo sigue siendo el respaldo de píxeles. Las transiciones activas reservan
+fotogramas contra `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 96 MiB` (fotograma de
+destino, objetivos privados e intermedios de desenfoque) y reutilizan un solo
+objetivo a resolución completa tras cada presentación; la preparación pendiente
+retiene como máximo `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 24 MiB`. El
 remuestreador CPU es un pase por filas en streaming con una sola asignación de
-salida en lugar de un intermedio flotante de tamaño completo; el preparador
-decodifica una imagen fija una sola vez mediante el sondeo nativo y descarta el
-fotograma de sondeo de animación sin asignar un segundo fotograma completo. El
-demonio limita el grupo de arenas de glibc al arrancar para reutilizar los
-búferes liberados de decodificación/transición en lugar de retenerlos por hilo
-trabajador.
+salida en lugar de un intermedio flotante de tamaño completo. FFmpeg nunca se
+enlaza en el ejecutable: el shim C lo abre con `dlopen` en la primera
+decodificación nativa, MP4/MOV/M4V usan el demuxer propio de tablas de muestras
+de Lugwall (`mp4_demux.c`), otros contenedores cargan `libavformat` de forma
+perezosa y las bibliotecas se descargan al cerrarse el último decodificador. La
+reproducción usa un canal de encuentro marcado por tiempo más un acuse de
+fotograma consumido, de modo que como máximo un fotograma BGRA decodificado está
+vivo fuera del decodificador; los decodificadores nativos se suspenden mientras
+una transición cubre su capa o mientras una capa animada saliente prepara su
+reemplazo, liberando sus reservas de fotogramas. El demonio limita glibc a una
+arena y fija `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` en 256 KiB para que los
+búferes completos liberados se desmapeen en lugar de quedar retenidos en arenas
+por hilo; el binario de release usa optimización por tamaño (`opt-level = "s"`,
+LTO completa, `panic = "abort"`).
 
-**Por qué.** Los límites solo por conteo multiplicados por fotogramas 4K, las
-pasadas redundantes de decodificación/sondeo, los intermedios flotantes de
-tamaño completo y los conjuntos de objetivos por transición producían cientos de
-megabytes residentes durante cambios de espacio normales. Las asignaciones
-grandes liberadas también quedaban retenidas en arenas glibc por hilo, haciendo
-que el RSS se estabilizara muy por encima del conjunto de trabajo vivo.
+**Por qué.** Los límites solo por conteo multiplicados por fotogramas 4K, el
+almacenamiento incondicional de fotogramas completos, las bibliotecas FFmpeg
+enlazadas al arrancar, las páginas del controlador Vulkan por defecto, la
+retención de colas de fotogramas, los umbrales dinámicos de mmap de glibc y los
+conjuntos de objetivos por transición producían cientos de megabytes residentes
+durante cambios normales, precargas y reproducción. Los demonios solo estáticos
+también pagaban FFmpeg y Vulkan aunque no hubiera fondos animados ni
+transiciones activas.
 
-**Consecuencia.** La memoria escala con los presupuestos de bytes de salida y no
-con la resolución del fondo ni con la ráfaga de eventos. A 1080p hasta cinco
-transiciones animan a la vez; a 4K los presupuestos admiten una cada vez mientras
-las peticiones en cola siguen ordenadas y toda transición iniciada completa. La
-ruta de respaldo GPU limpia todos los fotogramas GPU accesibles y el estado de
-presentación antes de cambiar a CPU, y `status.runtime` expone los diagnósticos
-de bytes. `live/` acota los grupos de búferes retirados y de cementerio,
-restaura una ranura tras un fallo de escritura SHM y mantiene como máximo una
-llamada de fotograma pendiente por salida.
+**Consecuencia.** Presupuestos medidos en Hyprland/RADV: un demonio nuevo en
+`auto`/CPU con fondo fijo se estabiliza en 6,7–7,1 MiB RSS (pico ≈22 MiB
+durante la decodificación inicial); la reproducción continua de MP4 se mantiene
+en 62,7–63,5 MiB RSS/pico durante bucles repetidos (objetivo <70 MiB), con las
+bibliotecas FFmpeg descargadas al pararse el último decodificador. A 1080p hasta
+cuatro transiciones animan a la vez; a 4K los presupuestos admiten una cada vez
+mientras las peticiones en cola siguen ordenadas y toda transición iniciada
+completa. La ruta de respaldo GPU limpia todos los fotogramas GPU accesibles y
+el estado de presentación antes de cambiar a CPU, y `status.runtime` expone los
+diagnósticos de bytes. `live/` acota los grupos de búferes retirados y de
+cementerio, restaura una ranura tras un fallo de escritura SHM y mantiene como
+máximo una llamada de fotograma pendiente por salida.
 
 ## Las llamadas de fotograma son de la salida, no de la transición
 
@@ -237,11 +252,15 @@ registran `fallback_reason`.
 
 **Decisión.** Los fondos GIF y vídeo se decodifican nativamente con las
 bibliotecas C de FFmpeg (`libavformat`/`libavcodec`/`libavutil`/`libswscale`),
-envueltas por un pequeño shim C en `crates/lugwall-wallpaper/src/media`. El motor
-de fondos posee el sondeo/primer fotograma, la generación nativa de póster JPEG,
-los hilos decodificadores, los fotogramas BGRA inmutables con marca de tiempo y
-el bucle. No se lanza `mpvpaper` ni otro proceso reproductor externo; el hilo de
-pintado solo planifica fotogramas.
+envueltas por un pequeño shim C en `crates/lugwall-wallpaper/src/media` y
+abiertas con `dlopen` solo cuando se necesitan medios nativos. MP4/MOV/M4V se
+indizan con un demuxer nativo ISO BMFF de tablas de muestras (`mp4_demux.c`) sin
+`libavformat`; otros contenedores usan `libavformat` cargado perezosamente como
+respaldo. El motor de fondos posee el sondeo/primer fotograma, la generación
+nativa de póster JPEG y miniatura de paleta, los hilos decodificadores, los
+fotogramas BGRA inmutables con marca de tiempo y el bucle. No se lanza
+`mpvpaper` ni otro proceso reproductor externo; el hilo de pintado solo planifica
+fotogramas.
 
 **Por qué.** Delegar la animación a un reproductor externo separaba el fondo de
 las transiciones de Lugwall: el vídeo saliente podía detenerse durante un cambio,
@@ -253,15 +272,18 @@ vivos mientras una transición los referencia y hace que los diagnósticos
 informen fotogramas decodificados/presentados/descartados y errores del
 decodificador.
 
-**Consecuencia.** Compilar requiere `pkg-config` y bibliotecas de desarrollo de
-FFmpeg; los paquetes dependen de `ffmpeg` en ejecución. El ABI de FFmpeg queda
-aislado tras `ffmpeg_shim.c` con manejadores opacos y salida BGRA empaquetada. Un
-`sync_channel(2)` acotado por sesión más la cola pendiente del motor ofrecen
-contrapresión; los fotogramas tardíos se descartan en lugar de retrasar relojes.
-`status.player` informa `native`; solo se reproducen fotogramas de vídeo (sin
-audio), las transiciones aplican el efecto configurado también a medios animados,
-y el muestreo directo de vídeo de `lugwall palette generate` conserva su ruta
-opcional con el ejecutable `ffmpeg`.
+**Consecuencia.** Compilar requiere `pkg-config` y cabeceras de desarrollo de
+FFmpeg; ninguna biblioteca FFmpeg se enlaza en el ejecutable y las bibliotecas se
+descargan al cerrarse el último decodificador. El ABI de FFmpeg queda aislado
+tras `ffmpeg_shim.c` con manejadores opacos y salida BGRA empaquetada. Cada
+sesión marca la decodificación al ritmo de su línea temporal, envía por un
+`sync_channel(0)` de encuentro, espera un acuse `frame_consumed` y puede
+suspenderse/reanudarse según las transiciones cubran o revelen la capa,
+manteniendo un solo fotograma BGRA vivo a la vez. Los fotogramas tardíos se
+descartan en lugar de retrasar relojes. `status.player` informa `native`; solo se
+reproducen fotogramas de vídeo (sin audio), las transiciones aplican el efecto
+configurado también a medios animados, y el muestreo directo de vídeo de
+`lugwall palette generate` conserva su ruta opcional con el ejecutable `ffmpeg`.
 
 ## Las transiciones renderizan; el motor planifica
 
@@ -300,16 +322,19 @@ empaquetadas activan `live,gpu`, mientras `live` sola presenta fotogramas CPU v�
 tiempo de ejecución) con renderizado headless y presentación `linux-dmabuf`; no
 usa `wgpu`, EGL ni una swapchain.
 
-**Por qué.** La ruta Wayland debe evitar viajes GPU → CPU → GPU, así que el
-renderizador no puede ser independiente de la presentación: `auto` solo elige la
-GPU cuando se puede negociar un modificador de formato DMA-BUF con el compositor;
-si no, la CPU es más rápida en conjunto. `wgpu` no podía exportar/importar memoria
-externa con el MSRV de Rust 1.88 del proyecto cuando se implementó esto, y una
-swapchain ocultaría la negociación de modificadores y el control de
-sincronización explícita. Vulkan directo con `ash` no necesita bibliotecas del
-sistema en compilación (carga `libvulkan.so.1` dinámicamente y vuelve a CPU si
-falta), expone modificadores de formato DRM y sincronización explícita, y
-mantiene pocas dependencias. Todo el `unsafe` de Vulkan está confinado en
+**Por qué.** Cargar un controlador Vulkan (RADV/LLVM) mapea unas 30 MiB de
+páginas de bibliotecas compartidas antes de decodificar ninguna imagen, lo que no
+puede cumplir el presupuesto de memoria estática; la presentación CPU `wl_shm`
+es el valor por defecto acotado en memoria. La ruta GPU Wayland sigue evitando
+viajes GPU → CPU → GPU cuando se pide explícitamente, así que el renderizador se
+acopla a la presentación solo para `gpu`: exige un modificador de formato DMA-BUF
+negociado. `wgpu` no podía exportar/importar memoria externa con el MSRV de Rust
+1.88 del proyecto cuando se implementó esto, y una swapchain ocultaría la
+negociación de modificadores y el control de sincronización explícita. Vulkan
+directo con `ash` no necesita bibliotecas del sistema en compilación (carga
+`libvulkan.so.1` dinámicamente y falla claramente si falta), expone
+modificadores de formato DRM y sincronización explícita, y mantiene pocas
+dependencias. Todo el `unsafe` de Vulkan está confinado en
 `lugwall-gpu/src/vk/`; los ioctls de syncobj DRM para presentación explícita
 viven en `crates/lugwall-wallpaper/src/live/sync.rs`. La decodificación y la extracción de
 paleta se quedan en CPU: la paleta trabaja sobre una miniatura de 160 px donde una
@@ -327,9 +352,9 @@ render GPU cambia el motor a CPU en ejecución, un fallo DMA-BUF vuelve a lectur
 (`daemon.reload` conserva el renderizador activo). El diagnóstico se añade en
 `status.graphics` sin cambiar los campos existentes. Los ejemplos de benchmark
 (`graphics_bench`, `palette_bench`, `transition_bench`) y las tolerancias
-documentadas respaldan las afirmaciones de rendimiento; la selección `auto` se
-basa en capacidades (disponibilidad de DMA-BUF), no en un heurístico de tamaño
-por carga, y el usuario puede forzar `cpu` o `gpu`.
+documentadas respaldan las afirmaciones de rendimiento; `auto` elige
+deliberadamente el renderizador CPU acotado en memoria, mientras `gpu` es una
+elección explícita; los usuarios pueden forzar `cpu` o `gpu`.
 
 ## La publicación está serializada
 

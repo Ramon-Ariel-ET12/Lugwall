@@ -10,7 +10,7 @@
 
 [wallpaper]
 # dir = "~/.config/lugwall/wallpapers"   # default: $XDG_CONFIG_HOME/lugwall/wallpapers
-preload_threads = 0       # 0 = one per CPU
+preload_threads = 0       # accepted for compatibility; pixel preloading disabled
 transition = "slide"      # slide | fade | zoom | blur | wipe | circle | split | none
                           # (none alias: cut)
 duration_ms = 200         # animation length, 50..2000 ms
@@ -18,10 +18,9 @@ easing = "ease-out"       # linear | ease-in | ease-out | ease-in-out
 
 [graphics]
 backend = "auto"          # auto | cpu | gpu
-                          # auto = GPU only when rendering and DMA-BUF presentation
-                          #        are both available; otherwise CPU with a reason
-                          # cpu  = never initializes Vulkan
-                          # gpu  = require a hardware GPU (clear error otherwise)
+                          # auto = memory-bounded CPU renderer + wl_shm presentation
+                          # cpu  = never initializes Vulkan (same renderer)
+                          # gpu  = explicit hardware Vulkan/DMA-BUF (≈30 MiB driver pages)
 
 [palette]
 scheme = ""               # "" = default; vibrant | expressive | neutral | monochrome

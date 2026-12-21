@@ -105,8 +105,8 @@ transition has immutable source/destination snapshots, its own elapsed clock and
 an explicit `Created → Running → Completed → Released` lifecycle. A new event
 never cancels, resets or overwrites an active transition; up to 16 transitions
 can run concurrently on one output, subject to the active-frame byte budget
-(128 MiB; five concurrent at 1080p, one at 4K), with up to 64 ordered pending
-requests and a 64 MiB prepared-media budget.
+(96 MiB; four concurrent at 1080p, one at 4K), with up to 64 ordered pending
+requests and a 24 MiB prepared-media budget.
 
 **Why.** The reported failures came from coupling animation state to the newest
 workspace request: rapid switches cancelled each other, a blocked paint thread
@@ -148,7 +148,7 @@ surface would race on buffers and let an older final frame win. Opaque top-wins
 composition is deterministic, requires no per-tick multi-pass blending for the
 current effect set, and preserves visual continuity through the captured source
 snapshot. Reference-counted frames and a private scratch target per transition
-keep GPU/CPU resources alive across cache eviction without aliasing.
+keep GPU/CPU resources alive for the transition lifecycle without aliasing.
 
 **Consequence.** Duration remains a timeline target, not a guarantee of physical
 presentation. Final frames are retried on backpressure until accepted or a 5 s
@@ -159,35 +159,48 @@ snapshot mechanisms; shared mutable targets are not allowed. Diagnostics
 rendered/composited/occluded/presented frame counts, terminal-frame state and
 frame intervals.
 
-## Memory is budgeted by bytes, not only counts
+## Memory is bounded by bytes and lifecycle
 
-**Decision.** Cover-fitted frames and decoded media use entry-and-byte-bounded
-caches (`PRELOADED_BYTES_CAP = 8 MiB`, `FRAME_CACHE_BYTES_CAP = 48 MiB`), active
-transitions reserve frames against `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 128 MiB`
-(destination snapshot, private targets and blur intermediates), and pending
-preparation holds at most `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 64 MiB` of
-decoded media. A cover-fitted cache hit reuses metadata without retaining source
-pixels or submitting a preparation job. The CPU resampler is a streaming row
-pass with one output allocation instead of a full-size float intermediate; the
-preparer decodes a still once through the native probe and discards the animation
-probe frame without allocating a second full frame. The daemon bounds the glibc
-arena pool at startup so freed decode/transition buffers are reused instead of
-retained per worker thread.
+**Decision.** Full-resolution decoded frames are never cached between requests:
+the `preloaded`/`frame_cache` caches are gone, completed snapshots retain
+metadata only, stills decode through the `image` crate without FFmpeg, and
+animated media keeps a small ≤160 px palette thumbnail in the palette chain while
+the full poster remains the pixel fallback. Active transitions reserve frames
+against `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 96 MiB` (destination frame, private
+targets and blur intermediates) and reuse one full-resolution target after each
+presentation; pending preparation holds at most
+`MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 24 MiB`. The CPU resampler is a
+streaming row pass with one output allocation instead of a full-size float
+intermediate. FFmpeg is never linked into the executable: the C shim `dlopen`s
+it on first native decode, MP4/MOV/M4V use Lugwall's own sample-table demuxer
+(`mp4_demux.c`), other containers load `libavformat` lazily, and libraries are
+unloaded when the last decoder closes. Playback uses a paced rendezvous channel
+plus a frame-consumed acknowledgement so at most one decoded BGRA frame is live
+outside the decoder; native decoders are suspended while a transition covers
+their layer or while an outgoing animated layer prepares its replacement,
+releasing their frame pools. The daemon bounds glibc to one arena and pins
+`M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` to 256 KiB so freed full-frame buffers are
+unmapped instead of retained by per-worker arenas; the release binary uses size
+optimisation (`opt-level = "s"`, fat LTO, `panic = "abort"`).
 
-**Why.** Count-only limits multiplied by 4K frames, redundant decode/probe
-passes, full-frame float intermediates and per-transition target sets produced
-hundreds of megabytes of resident memory during ordinary workspace switching.
-Large allocations that were freed were also retained in per-thread glibc arenas,
-making RSS plateau far above the live working set.
+**Why.** Count-only limits multiplied by 4K frames, unconditional full-frame
+caching, FFmpeg libraries linked at startup, default Vulkan driver pages,
+per-frame queue retention, dynamic glibc mmap thresholds and per-transition
+target sets produced hundreds of megabytes of resident memory during ordinary
+switching, previews and playback. Static-only daemons also paid for FFmpeg and
+Vulkan even when no animated wallpaper or transition was active.
 
-**Consequence.** Memory scales with the output byte budgets instead of wallpaper
-resolution or event burst length. At 1080p up to five transitions animate
-simultaneously; at 4K the budgets admit one at a time while queued requests
-remain ordered and every started transition still completes. The GPU fallback
-path clears all reachable GPU frames and presentation state before switching to
-CPU, and `status.runtime` exposes the byte diagnostics. `live/` bounds retired
-and graveyard buffer pools, restores a slot on a failed SHM write, and keeps at
-most one frame callback outstanding per output.
+**Consequence.** Measured budgets are met on Hyprland/RADV: a fresh auto/CPU
+static daemon settles at 6.7–7.1 MiB RSS (peak ≈22 MiB during the initial
+decode); continuous MP4 playback stays at 62.7–63.5 MiB RSS/peak over repeated
+loops (target < 70 MiB), with FFmpeg libraries unloaded after the last decoder
+stops. At 1080p up to four transitions animate simultaneously; at 4K the
+budgets admit one at a time while queued requests remain ordered and every
+started transition still completes. The GPU fallback path clears all reachable
+GPU frames and presentation state before switching to CPU, and
+`status.runtime` exposes the byte diagnostics. `live/` bounds retired and
+graveyard buffer pools, restores a slot on a failed SHM write, and keeps at most
+one frame callback outstanding per output.
 
 ## Frame callbacks belong to outputs, not transitions
 
@@ -221,10 +234,14 @@ GPU failures still fall back to CPU and record `fallback_reason`.
 
 **Decision.** GIF and video wallpapers are decoded natively through FFmpeg's
 `libavformat`/`libavcodec`/`libavutil`/`libswscale` C libraries, wrapped by a
-small C shim in `crates/lugwall-wallpaper/src/media`. The wallpaper engine owns
-media probe/first frame, native JPEG poster generation, decoder worker threads,
-timestamped immutable BGRA frames and looping. No `mpvpaper` or other external
-player process is spawned; the paint thread only schedules frames.
+small C shim in `crates/lugwall-wallpaper/src/media` and opened with `dlopen`
+only when native media is needed. MP4/MOV/M4V are indexed by a native ISO BMFF
+sample-table demuxer (`mp4_demux.c`) without `libavformat`; other containers use
+lazily loaded `libavformat` as a fallback. The wallpaper engine owns media
+probe/first frame, native JPEG poster and palette-thumbnail generation, paced
+decoder worker threads, timestamped immutable BGRA frames and looping. No
+`mpvpaper` or other external player process is spawned; the paint thread only
+schedules frames.
 
 **Why.** Delegating animation to a separate compositor-level player separated
 the wallpaper from Lugwall's transitions: the old video could stop during a
@@ -234,12 +251,15 @@ lets GIF/video frames enter the same concurrent transition compositor as stills,
 keeps media alive while a transition references it, and makes diagnostics
 report decoded/presented/dropped frames and decoder errors.
 
-**Consequence.** Builds require `pkg-config` and FFmpeg development libraries;
-packages depend on `ffmpeg` at runtime. The FFmpeg ABI is isolated behind
-`ffmpeg_shim.c` with opaque handles and packed BGRA output. A bounded
-`sync_channel(2)` per session plus an engine-side pending frame queue provide
-backpressure; frames that arrive late are dropped rather than delaying animation
-clocks. `status.player` reports `native`; only video frames are played (no audio),
+**Consequence.** Builds require `pkg-config` and FFmpeg development headers;
+no FFmpeg library is linked into the executable, and libraries are unloaded when
+the last decoder closes. The FFmpeg ABI is isolated behind `ffmpeg_shim.c` with
+opaque handles and packed BGRA output. Each session paces decoding to its media
+timeline, sends through a rendezvous `sync_channel(0)`, waits for a
+`frame_consumed` acknowledgement and can be suspended/resumed as transitions
+cover or reveal the layer, keeping one decoded BGRA frame live at a time. Frames
+that arrive late are dropped rather than delaying animation clocks.
+`status.player` reports `native`; only video frames are played (no audio),
 transitions use the configured effect for animated media too, and direct
 `lugwall palette generate` video sampling keeps its optional `ffmpeg` CLI path.
 
@@ -276,15 +296,17 @@ frames through `wl_shm`. The GPU path uses direct Vulkan via `ash` (dynamically
 loaded at runtime) with headless rendering and `linux-dmabuf` presentation; it
 does not use `wgpu`, EGL or a swapchain.
 
-**Why.** The wayland path must avoid GPU → CPU → GPU round trips, so the renderer
-cannot be independent from presentation: `auto` only selects the GPU when a
-DMA-BUF format modifier can be negotiated with the compositor, otherwise CPU is
-faster overall. `wgpu` could not export/import external memory at the project's
-Rust 1.88 MSRV when this was implemented, and a swapchain would hide modifier
-negotiation and explicit-sync control. Direct Vulkan via `ash` needs no build-time
-system library (it loads `libvulkan.so.1` dynamically and falls back to CPU when
-absent), exposes DRM format modifiers and explicit sync, and keeps a small
-dependency footprint. All `unsafe` Vulkan calls are confined to
+**Why.** Loading a Vulkan driver (RADV/LLVM) maps roughly 30 MiB of shared
+library pages before any image is decoded, which cannot satisfy the static
+memory budget; CPU `wl_shm` presentation is the memory-bounded default. The
+wayland GPU path still avoids GPU → CPU → GPU round trips when explicitly
+requested, so the renderer stays coupled to presentation only for `gpu`: it
+requires a negotiated DMA-BUF format modifier. `wgpu` could not export/import
+external memory at the project's Rust 1.88 MSRV when this was implemented, and a
+swapchain would hide modifier negotiation and explicit-sync control. Direct
+Vulkan via `ash` needs no build-time system library (it loads `libvulkan.so.1`
+dynamically and fails clearly when absent), exposes DRM format modifiers and
+explicit sync, and keeps a small dependency footprint. All `unsafe` Vulkan calls are confined to
 `lugwall-gpu/src/vk/`; the DRM syncobj ioctls for explicit presentation live in
 `crates/lugwall-wallpaper/src/live/sync.rs`. Decoding and palette extraction stay on CPU: the
 palette works on a 160 px thumbnail where a transfer costs more than the compute,
@@ -301,8 +323,8 @@ DMA-BUF failure falls back to `wl_shm` readback per output, and
 active renderer). Diagnostics are additive on `status.graphics`; existing status
 fields are unchanged. The benchmark examples (`graphics_bench`, `palette_bench`,
 `transition_bench`) and documented tolerances support the performance claims;
-`auto` selection is capability-based (DMA-BUF availability) rather than a
-per-workload size heuristic, and users can force `cpu` or `gpu`.
+`auto` deliberately selects the memory-bounded CPU renderer while `gpu` is an
+explicit opt-in, and users can force `cpu` or `gpu`.
 
 ## Publishing is serialised
 

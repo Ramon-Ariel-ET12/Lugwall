@@ -87,7 +87,7 @@ ningún campo existente:
 `selected` es `cpu` o `gpu`; `presentation` identifica la ruta del fotograma
 (`dmabuf (explicit sync)`, `dmabuf (implicit sync)`, `wl_shm`,
 `wl_shm (gpu readback)`, `headless` o `headless (gpu readback)`).
-`fallback_reason` explica un respaldo de `auto` o un cambio en ejecución a CPU.
+`fallback_reason` explica un respaldo de inicialización de `gpu` explícito, un error GPU en ejecución que volvió a CPU u otra condición de respaldo del backend.
 Con selección CPU los campos existen con `api`/`device` a `null` y las
 capacidades en `false`. `daemon.reload` no cambia el renderizador; reinicia el
 demonio para aplicar un `graphics.backend` modificado.
@@ -115,8 +115,6 @@ demonio para aplicar un `graphics.backend` modificado.
     "gpu_fallbacks": 0
   },
   "prep_in_flight": 0,
-  "frame_cache_entries": 3,
-  "preloaded_cache_entries": 4,
   "outputs": {
     "HDMI-A-1": {
       "output_id": "HDMI-A-1",

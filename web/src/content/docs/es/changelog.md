@@ -19,16 +19,19 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 - Decodificación nativa de fondos GIF/vídeo mediante las bibliotecas de FFmpeg
   (`libavformat`/`libavcodec`/`libavutil`/`libswscale`) tras el pequeño shim C en
   `crates/lugwall-wallpaper/src/media`: sondeo real del decodificador y primer
-  fotograma, pósteres JPEG codificados nativamente, hilos decodificadores
-  acotados por `(monitor, ruta)`, fotogramas BGRA inmutables con marca de tiempo,
-  bucle y colas acotadas. Las transiciones activas reciben fotogramas de medios
-  en vivo sin reiniciar sus relojes; los decodificadores siguen vivos mientras
-  los referencia un origen/destino de transición activa o la capa superior
-  completada y se detienen al liberarse. `status.player` es `"native"`; se
-  eliminan `mpvpaper` y los procesos reproductores externos. Nuevos campos de
-  `status.runtime` informan `playback_paths`, `playback_frames_decoded`,
-  `playback_frames_presented`, `playback_frames_dropped`, `playback_errors` y
-  contadores equivalentes.
+  fotograma, un demuxer nativo ISO BMFF de tablas de muestras para MP4/MOV/M4V
+  (sin `libavformat`), bibliotecas FFmpeg abiertas con `dlopen` y descargadas al
+  cerrarse el último decodificador, pósteres JPEG nativos y miniaturas de paleta
+  de ≤160 px, hilos decodificadores marcados por tiempo por `(monitor, ruta)` con
+  canal de encuentro y acuse de fotograma consumido, fotogramas BGRA con marca de
+  tiempo y bucle. Las transiciones activas reciben fotogramas de medios en vivo
+  sin reiniciar sus relojes; los decodificadores nativos liberan sus reservas de
+  FFmpeg mientras una transición cubre la capa y reanudan si vuelve a ser
+  superior, mientras las entradas de ejecución siguen registradas hasta liberarse.
+  `status.player` es `"native"`; se eliminan `mpvpaper` y los procesos
+  reproductores externos. Nuevos campos de `status.runtime` informan
+  `playback_paths`, `playback_frames_decoded`, `playback_frames_presented`,
+  `playback_frames_dropped`, `playback_errors` y contadores equivalentes.
 - Crate `lugwall-cpu`: ajuste cover-fit y todo el motor de píxeles CPU de
   transiciones (todos los efectos, preparación de desenfoque, intercambio de
   fotogramas en vivo, máscara circular exacta) extraído de `lugwall-wallpaper`.
@@ -51,12 +54,13 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   la llamada de fotograma, rutas de reproducción/contadores de fotogramas,
   objetivos de render activos y diagnóstico de bytes, contadores de ciclo de
   vida y datos de progreso/identidad/intervalos por transición.
-- Preparación asíncrona acotada (`PrepService`, dos trabajadores, cola de 128)
-  con resultados etiquetados con su identidad y admisión pendiente presupuestada
-  en bytes, fuera del hilo de pintado; los medios de origen y destino de una
-  transición sobreviven al desalojo de caché. Las cachés de fotogramas y medios
-  están acotadas por entradas y bytes, y un acierto de cover-fit se salta la
-  decodificación.
+- Preparación asíncrona acotada (`PrepService`, dos trabajadores, cola de 128,
+  canal de resultados acotado) con resultados etiquetados con su identidad y
+  admisión pendiente presupuestada en bytes (24 MiB) fuera del hilo de pintado.
+  Los fotogramas a resolución completa no se guardan entre peticiones: las
+  instantáneas completadas conservan solo metadatos, las transiciones activas
+  reservan fotogramas contra 96 MiB por salida y cada transición reutiliza un
+  objetivo a resolución completa tras presentar.
 - Ritmo por salida con llamadas de fotograma Wayland y respaldo de 50 ms, además
   de adquisición no bloqueante de ranuras SHM/DMA-BUF con reintento explícito de
   2 ms; el ciclo de medios nativos se separa de las transiciones, con sesiones
@@ -118,11 +122,13 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   nuevo objeto aditivo `graphics` informa backend solicitado/seleccionado, API,
   dispositivo, método de presentación, capacidades y motivo de respaldo. El
   estado legible añade una línea `graphics:`.
-- El respaldo CPU sigue siendo la implementación de referencia: `auto` usa GPU
-  solo cuando la presentación DMA-BUF está disponible, un fallo de render GPU en
-  ejecución cambia el motor de vuelta a CPU, y la decodificación de imágenes y la
-  extracción de paleta permanecen en código CPU compartido, así que las paletas
-  son idénticas en ambos backends.
+- `auto` elige el renderizador CPU acotado en memoria y la presentación
+  `wl_shm` porque cargar un controlador Vulkan (RADV/LLVM) mapea unas 30 MiB de
+  páginas de bibliotecas compartidas antes de decodificar ninguna imagen;
+  `graphics.backend = "gpu"` explícito sigue siendo la ruta Vulkan/DMA-BUF por
+  hardware. Un fallo de render GPU en ejecución cambia el motor de vuelta a CPU,
+  y la decodificación de imágenes y la extracción de paleta permanecen en código
+  CPU compartido, así que las paletas son idénticas en ambos backends.
 - Pruebas de equivalencia CPU/GPU (`gpu_correctness`, `engine_graphics`) que
   cubren escala, todos los efectos y direcciones, curvas de suavizado, manejo de
   alfa, ida y vuelta de modificadores DMA-BUF y respaldo tras pérdida simulada
@@ -225,15 +231,22 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 - La memoria del demonio de larga duración ya no crece hasta cientos de
   megabytes durante cambios normales, vistas previas 4K o reproducción de
-  vídeo/GIF. El cover-fit es un remuestreador por filas en streaming sin
-  intermedio flotante ni copia completa de origen; la preparación nativa decodifica
-  una imagen fija una vez y sondea un segundo fotograma sin asignación completa;
-  las cachés de fotogramas/medios están acotadas por bytes; los fotogramas de
-  transiciones activas y medios decodificados pendientes se admiten contra
-  presupuestos por salida (128 MiB y 64 MiB); y el demonio acota las arenas de
-  glibc para reutilizar búferes liberados. En la suite de referencia
-  Hyprland/RADV el demonio GPU bajó de 570/572 MiB RSS/pico a 164/164 MiB y el
-  demonio CPU de 517/646 MiB a 215/215 MiB.
+  vídeo/GIF. Se eliminaron las cachés de fotogramas a resolución completa, las
+  instantáneas completadas conservan solo metadatos, las transiciones activas
+  reservan fotogramas contra 96 MiB por salida y la preparación pendiente contra
+  24 MiB, y el cover-fit sigue siendo un remuestreador por filas en streaming.
+  FFmpeg se abre con `dlopen` solo al usar medios, MP4/MOV/M4V evitan
+  `libavformat`, la reproducción mantiene un solo fotograma BGRA vivo mediante un
+  canal de encuentro marcado por tiempo y descarga las bibliotecas FFmpeg al
+  cerrarse el último decodificador; los decodificadores se suspenden durante
+  transiciones y antes de preparar un reemplazo saliente. El demonio limita glibc
+  a una arena y fija los umbrales de mmap/trim para desmapear fotogramas
+  liberados; el binario release usa LTO completa, `opt-level = "s"` y
+  `panic = "abort"`. En Hyprland/RADV el demonio nuevo en `auto`/CPU con fondo
+  fijo mide 6,7–7,1 MiB RSS (pico ≈22 MiB), la reproducción continua de MP4 a
+  1080p 62,7–63,5 MiB RSS/pico en bucles repetidos, y la suite completa de
+  estrés/cambios/medios alcanza un pico de 121 MiB (GPU explícito) / 130 MiB
+  (CPU) con cero transiciones fallidas y sin tendencia a crecer.
 - El respaldo GPU limpia ahora cada instantánea/fotograma GPU accesible y
   descarta el estado de presentación antes de cambiar a CPU, así que un
   dispositivo Vulkan fallido no puede quedar retenido; las caídas de textura

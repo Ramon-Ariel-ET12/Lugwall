@@ -31,8 +31,8 @@ admiten en orden de evento aunque la preparación asíncrona de medios termine e
 otro orden. Las transiciones iniciadas tienen relojes independientes por tiempo
 transcurrido, instantáneas inmutables de origen/destino y ciclos explícitos
 `Created → Running → Completed → Released`: varias pueden correr a la vez en una
-salida (límite de 16 activas y presupuesto de 128 MiB de fotogramas activos, 64
-pendientes y 64 MiB de medios preparados) y un evento nuevo nunca cancela,
+salida (límite de 16 activas y presupuesto de 96 MiB de fotogramas activos, 64
+pendientes y 24 MiB de medios preparados) y un evento nuevo nunca cancela,
 reinicia ni sobrescribe una animación anterior. Un compositor determinista por
 salida ordena capas opacas de pantalla completa por secuencia, presenta un único
 fotograma coherente por llamada de fotograma disponible y mantiene autoritativo
@@ -41,15 +41,18 @@ lo sobrescriba. Cada transición pendiente renderiza sus propios fotogramas de
 forma independiente, incluidas las capas ocluidas; todas generan su fotograma
 terminal antes de liberarse, y los diagnósticos distinguen fotogramas
 renderizados, compuestos y ocluidos. La preparación corre fuera del hilo de
-pintado en un grupo de trabajadores acotado (dos trabajadores, preparación
-pendiente presupuestada y cachés de fotogramas/medios acotadas por bytes; un
-acierto de cover-fit se salta la decodificación). Los fondos GIF/vídeo se decodifican
-nativamente en hilos decodificadores acotados por `(monitor, ruta)` que envían
-fotogramas inmutables con marca de tiempo por colas pequeñas; las sesiones siguen
-vivas mientras cualquier origen/destino de transición activa o la capa superior
-completada referencia la ruta, así que el vídeo saliente sigue animándose durante
-su transición y se detiene al liberarse. Un fotograma decodificado tardío nunca
-bloquea los relojes de transición; el último fotograma válido permanece visible.
+pintado en un grupo de trabajadores acotado (dos trabajadores y preparación
+pendiente presupuestada por bytes; los fotogramas completos nunca se guardan
+entre peticiones). Las imágenes fijas se decodifican con el crate `image`; los
+fondos GIF/vídeo se decodifican nativamente con FFmpeg cargado perezosamente
+(demuxer nativo MP4/MOV/M4V; `libavformat` solo para otros contenedores) en hilos
+marcados por tiempo por `(monitor, ruta)` que mantienen un solo fotograma BGRA
+vivo mediante un canal de encuentro y un acuse de fotograma consumido. Los
+decodificadores se suspenden mientras una transición cubre la capa y las
+bibliotecas se descargan al cerrarse el último decodificador, así que el medio
+saliente conserva su registro de ejecución sin retener grandes reservas de
+fotogramas. Un fotograma decodificado tardío nunca bloquea los relojes de
+transición; el último fotograma válido permanece visible.
 
 El renderizado y la presentación están separados detrás de
 `render::FrameRenderer`. La implementación CPU (`CpuRenderer` sobre `lugwall-cpu`)
@@ -64,9 +67,10 @@ backend en vivo la presenta directamente mediante un DMA-BUF con triple búfer
 está disponible, sincronización implícita DMA-BUF en caso contrario) o, cuando
 no existe un formato/modificador común, mediante lectura de vuelta `wl_shm`.
 `backend::select_graphics` elige el runtime según `[graphics] backend`; `auto`
-solo escoge GPU cuando la presentación DMA-BUF está disponible, y un fallo de
-render GPU cambia el motor al renderizador CPU. La decodificación y la extracción
-de paleta se quedan en CPU en ambas rutas.
+elige deliberadamente el renderizador CPU ligero (`wl_shm`) para mantener los
+presupuestos de memoria estática y animada, `gpu` opta por Vulkan/DMA-BUF y un
+fallo de render GPU cambia el motor al renderizador CPU. La decodificación y la
+extracción de paleta se quedan en CPU en ambas rutas.
 
 **Motor de color.** Responde dos preguntas sin ningún conocimiento del escritorio:
 *qué colores implica esta imagen* y *qué archivos de texto deben escribirse para

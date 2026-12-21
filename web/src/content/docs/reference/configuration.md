@@ -30,7 +30,7 @@ that override is shown with `default` or `file:…` origin rather than `env`.
 ```toml
 [wallpaper]
 # dir = "~/.config/lugwall/wallpapers"   # assignment files, one per monitor
-preload_threads = 0                       # 0 = one per CPU
+preload_threads = 0                       # accepted for compatibility; pixel preloading disabled
 transition = "slide"                      # slide | fade | zoom | blur | wipe | circle | split | none
                                            # none accepts the alias cut
 duration_ms = 200                         # 50..2000 ms
@@ -103,10 +103,10 @@ synchronous backend submission add to completion latency. See
 
 `graphics.backend` selects wallpaper rendering and presentation:
 
-- `auto` (default) uses the GPU backend only when the binary was built with
-  the `gpu` feature, hardware rendering is available **and** DMA-BUF presentation
-  works without a CPU round trip. Otherwise it uses the CPU backend and records
-  why in `lugwall status --json` (`graphics.fallback_reason`).
+- `auto` (default) uses the memory-efficient CPU renderer and presents through
+  `wl_shm`. Loading a Vulkan driver costs roughly 30 MiB of shared library pages
+  before any image is decoded, which would break the static memory budget;
+  hardware Vulkan is an explicit opt-in.
 - `cpu` forces the CPU renderer and never initializes Vulkan.
 - `gpu` requires a build with the `gpu` feature and a hardware GPU;
   initialization failure is a startup error. When the compositor shares no

@@ -96,19 +96,24 @@ tests. Treat them as review checklist items when changing the implementation.
   allowed only when `Arc::try_unwrap` proves no transition/snapshot still holds
   it. GPU budget/limit errors fail explicitly and trigger CPU fallback; no
   texture is destroyed while referenced by an active transition.
-- `disable_gpu` clears renderer caches, detaches CPU/GPU backends and records
-  `fallback_reason`/`gpu_fallbacks`; GPU fallback presents the latest accepted
-  destination on CPU rather than an older layer.
+- `disable_gpu` drops every reachable GPU frame, detaches CPU/GPU backends and
+  records `fallback_reason`/`gpu_fallbacks`; GPU fallback presents the latest
+  accepted destination on CPU rather than an older layer.
 - Media lifecycle is separate from transition lifecycle: preparation/decoding
   runs in a bounded worker pool off the paint thread, active transitions retain
-  the immutable frames they need regardless of cache eviction, and native
-  decoder sessions are kept alive for every animated path still referenced by
-  an active transition source/destination or the completed top layer. A newer
-  event never stops the outgoing video decoder before its transition releases;
-  queued requests that never start never open a decoder. Decoder queues and the
-  engine's per-path pending queue are bounded; late frames are dropped with
-  counters instead of blocking clocks or unbounded memory growth. A decoder
-  error never stops transition progress or clears the last valid frame.
+  only the immutable frames they need while rendering, and completed snapshots
+  hold metadata rather than pixels. Animated paths stay registered in
+  `playback_paths` while an active transition source/destination or the
+  completed top layer references them; while any transition covers the layer
+  the native decoder is suspended and its FFmpeg frame pool released, and it
+  resumes only if that layer becomes top again. A newer event suspends an
+  outgoing animated decoder before preparing the replacement, never stops or
+  removes its ownership entry before the transition releases, and never opens a
+  decoder for a queued request that never starts. Playback uses a paced
+  rendezvous channel plus a frame-consumed acknowledgement; at most one decoded
+  BGRA frame is live outside the decoder and late frames are dropped with
+  counters instead of blocking clocks or growing memory. A decoder error never
+  stops transition progress or clears the last valid frame.
 - Shutdown/output removal are the only lifecycle cancellation exceptions: they
   move pending/active entries to `Failed`/`Released` explicit terminal states
   and stop their players.
@@ -191,23 +196,39 @@ tests. Treat them as review checklist items when changing the implementation.
 
 - Extraction limits: 64 MiB encoded input, 64,000,000 decoded pixels, 64 MiB
   video first-frame output, 15 s ffmpeg timeout; pixels with alpha < 128 are
-  ignored. Decoded media and cover-fitted frame caches are bounded by both entry
-  count and bytes (`PRELOADED_BYTES_CAP = 8 MiB`, `FRAME_CACHE_BYTES_CAP =
-  48 MiB`); frame-cache hits skip preparation entirely.
+  ignored. Full-resolution decoded frames are never cached between requests:
+  stills decode through the `image` crate, animated media keeps only its small
+  palette thumbnail in the palette chain, and completed wallpapers retain
+  metadata rather than pixels.
 - Active transition frames are admitted against a per-output byte budget
-  (`MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 128 MiB`, including render targets and
+  (`MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 96 MiB`, including render targets and
   blur intermediates) in addition to the 16-transition count cap. Prepared
-  pending requests are limited to `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 64
+  pending requests are limited to `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 24
   MiB`; later requests stay queued and are scheduled as earlier ones are
-  admitted/released. At 1080p this permits five simultaneous transitions; at
-  4K it permits one instead of 16 full-frame target sets.
+  admitted/released. At 1080p this permits four simultaneous transitions; at
+  4K it permits one instead of 16 full-frame target sets. Non-blur transitions
+  reuse one full-resolution target per active transition after presentation.
 - Image decoding and palette extraction stay on CPU for both CPU and GPU
-  renderers, so palettes are identical across backends. The palette samples a
-  ≤160×160 thumbnail. Media preparation runs in a bounded worker pool (queue
-  cap 128, two workers), decodes each still once through the native probe
-  (reusing its first frame and discarding the animation probe frame without a
-  full Rust allocation), rejects oversized frames before decoding, and never
-  decodes synchronously on the paint thread.
+  renderers, so palettes are identical across backends. Animated wallpapers
+  write a ≤160×160 PNG palette thumbnail next to the full poster so palette
+  extraction never decodes a full frame while playback runs. Media preparation
+  runs in a bounded worker pool (queue cap 128, two workers, bounded result
+  channel) and never decodes synchronously on the paint thread; stills are
+  decoded once through the `image` crate and animated media reuses a cached
+  poster before falling back to a single native first frame.
+- FFmpeg is loaded lazily with `dlopen` on first native decode and unloaded
+  when the last decoder closes; no FFmpeg library is linked into the daemon.
+  MP4/MOV/M4V are demuxed by `media/mp4_demux.c` (no `libavformat`); other
+  containers fall back to lazily loaded `libavformat`. Playback uses one paced
+  worker per path, a rendezvous channel, one decoded BGRA frame live at a time,
+  and explicit frame-consumed acknowledgements. Native decoders are suspended
+  while a transition covers their layer (including before preparing the next
+  wallpaper), releasing FFmpeg frame pools; transitions render from the frozen
+  poster/last frame and resume only if the layer becomes top again.
+- The daemon configures glibc with `M_ARENA_MAX = 1` and a fixed 256 KiB
+  `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` (`daemon/process.rs`) so released
+  full-frame buffers are unmapped instead of retained in thread arenas; this is
+  allocator configuration, not a leak mask.
 - GPU render failures fall back to CPU at runtime and record `fallback_reason`;
   DMA-BUF presentation failure falls back to `wl_shm` readback per output;
   failed explicit-sync setup retries implicit DMA-BUF.
@@ -221,10 +242,9 @@ tests. Treat them as review checklist items when changing the implementation.
   `crates/lugwall-gpu/src/vk/`; device operations serialize through one mutex
   and wait for their fences, while the engine never holds per-output/transition
   state locks across renderer/backend calls.
-- Runtime fallback clears every reachable `Frame::Gpu` from outputs and caches
-  and drops GPU presentation state before switching to CPU, and `status.runtime`
-  exposes byte diagnostics for active frames, pending preparation, playback
-  queues, frame cache and media cache.
+- Runtime fallback clears every reachable `Frame::Gpu` from outputs and drops
+  GPU presentation state before switching to CPU, and `status.runtime` exposes
+  byte diagnostics for active frames, pending preparation and playback queues.
 - CPU and GPU frames must remain within documented tolerances: at most one
   8-bit level difference on scaling/transitions, exact endpoints and circle
   masks, identical palettes.

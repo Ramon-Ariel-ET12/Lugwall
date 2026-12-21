@@ -43,9 +43,10 @@ Requisitos:
 
 - Rust **1.88+** (la MSRV se comprueba en la CI).
 - `pkg-config` y bibliotecas de desarrollo de FFmpeg (`libavformat`, `libavcodec`,
-  `libavutil`, `libswscale`); la decodificación nativa de GIF/vídeo las enlaza.
-  En Arch instala `ffmpeg`; en Debian/Ubuntu instala `libavformat-dev
-  libavcodec-dev libavutil-dev libswscale-dev`.
+  `libavutil`, `libswscale`) solo para cabeceras; el shim abre las bibliotecas
+  compartidas con `dlopen` en tiempo de ejecución. En Arch instala `ffmpeg`; en
+  Debian/Ubuntu instala `libavformat-dev libavcodec-dev libavutil-dev
+  libswscale-dev`.
 - No se necesitan bibliotecas de desarrollo de Wayland ni Vulkan del sistema en
   tiempo de compilación: `wayland-client` es Rust puro y `ash` carga
   `libvulkan.so.1` en tiempo de ejecución.

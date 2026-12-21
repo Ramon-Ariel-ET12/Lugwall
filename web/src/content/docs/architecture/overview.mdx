@@ -32,8 +32,8 @@ admitted in event order even when asynchronous media preparation completes out
 of order. Started transitions have independent elapsed clocks, immutable
 source/destination snapshots and explicit
 `Created → Running → Completed → Released` lifecycles: several can run
-concurrently on one output (bounded at 16 active and by a 128 MiB active-frame
-byte budget, 64 pending, 64 MiB prepared-media budget) and a new event never
+concurrently on one output (bounded at 16 active and by a 96 MiB active-frame
+byte budget, 64 pending, 24 MiB prepared-media budget) and a new event never
 cancels, resets or overwrites an older animation. A deterministic
 per-output compositor orders full-screen opaque layers by sequence id, presents
 one coherent frame per available Wayland frame callback, and keeps the newest
@@ -41,14 +41,15 @@ completed destination authoritative so a late older completion cannot overwrite
 it. Every due transition renders its own frames independently, including
 occluded layers; each still renders its terminal frame before release, and
 diagnostics distinguish rendered, composited and occluded frames. Preparation
-runs off the paint thread in a bounded worker pool (two workers, budgeted pending
-preparation and byte-bounded frame/media caches; a cover-fit cache hit skips
-decoding). GIF/video wallpapers are
-decoded natively by bounded per-`(monitor, path)` decoder threads feeding
-timestamped immutable frames through small queues; sessions are kept alive while
-any active transition source/destination or the completed top layer references
-the path, so outgoing video keeps animating during its transition and is stopped
-after release. Delayed decoder frames never block transition clocks; the last
+runs off the paint thread in a bounded worker pool (two workers and byte-bounded
+pending preparation; full frames are never cached between requests). Stills
+decode through the `image` crate; GIF/video wallpapers are decoded natively with
+lazily loaded FFmpeg (native MP4/MOV/M4V demuxer; `libavformat` only for other
+containers) by paced per-`(monitor, path)` threads that keep one BGRA frame live
+via a rendezvous channel and frame-consumed acknowledgement. Decoders are
+suspended while a transition covers the layer and unloaded when the last decoder
+closes, so outgoing media keeps its runtime registration without retaining large
+frame pools. Delayed decoder frames never block transition clocks; the last
 valid frame stays visible.
 
 Rendering and presentation are separate behind `render::FrameRenderer`. The CPU
@@ -61,9 +62,10 @@ transition without restarting its clock. The live backend presents it either dir
 DMA-BUF (`zwp_linux_dmabuf_v1`, explicit `linux-drm-syncobj-v1` when available,
 implicit DMA-BUF synchronization otherwise) or, when no shared format/modifier
 exists, through a `wl_shm` readback. `backend::select_graphics` chooses the
-runtime from `[graphics] backend`; `auto` only picks GPU when DMA-BUF
-presentation is available, and a GPU render failure switches the engine to the
-CPU renderer. Decoding and palette extraction stay CPU on both paths.
+runtime from `[graphics] backend`; `auto` deliberately selects the lightweight
+CPU renderer (`wl_shm`) to keep static/animated memory budgets, `gpu` opts into
+Vulkan/DMA-BUF, and a GPU render failure switches the engine to the CPU renderer.
+Decoding and palette extraction stay CPU on both paths.
 
 **Color engine.** It answers two questions with no desktop knowledge at all:
 *what colors does this image imply*, and *what text files should be written for

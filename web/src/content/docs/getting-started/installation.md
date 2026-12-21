@@ -28,12 +28,14 @@ Both provide and conflict with `lugwall`. Either one installs:
 
 :::note
 `ffmpeg` is a runtime dependency: GIF and video wallpapers are decoded natively
-through the FFmpeg libraries inside the daemon; no `mpvpaper` or external player
-process is used. Optional dependencies: `hyprland` (workspace-aware repaints) and
-the Vulkan loader plus a driver such as `vulkan-radeon`, `vulkan-intel` or
-`vulkan-nouveau` (hardware acceleration, listed under `optdepends`). A missing
-Vulkan driver falls back to CPU and is reported; an explicit
-`graphics.backend = "gpu"` selection fails at startup if Vulkan is unavailable.
+through FFmpeg libraries loaded lazily inside the daemon and unloaded when the
+last decoder closes; no `mpvpaper` or external player process is used. MP4/MOV/
+M4V files use Lugwall's own sample-table demuxer, so `libavformat` is only loaded
+for other containers. Optional dependencies: `hyprland` (workspace-aware
+repaints) and the Vulkan loader plus a driver such as `vulkan-radeon`,
+`vulkan-intel` or `vulkan-nouveau` for explicit `graphics.backend = "gpu"`
+hardware acceleration (`auto` stays on the lightweight CPU path). A missing
+Vulkan driver fails an explicit `gpu` selection at startup.
 :::
 
 :::caution
@@ -59,13 +61,14 @@ packages on every push.
 
 Requirements: Rust **1.88+**, `pkg-config` and the FFmpeg development libraries
 (`libavformat`, `libavcodec`, `libavutil`, `libswscale`); native GIF/video
-decoding links them. On Arch install `ffmpeg`; on Debian/Ubuntu install
-`libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`. No system Wayland
-or Vulkan library is linked at build time: `wayland-client` uses its pure-Rust
-backend and the GPU backend (`ash`) loads `libvulkan.so.1` dynamically at
-runtime, so runtime needs libc/libgcc plus `ffmpeg` (FFmpeg shared libraries),
-and optionally a Vulkan loader and driver for GPU acceleration; absent Vulkan
-falls back to CPU in `auto` mode.
+decoding uses them for headers only (libraries are opened with `dlopen` at
+runtime and unloaded when playback stops). On Arch install `ffmpeg`; on
+Debian/Ubuntu install `libavformat-dev libavcodec-dev libavutil-dev
+libswscale-dev`. No system Wayland or Vulkan library is linked at build time:
+`wayland-client` uses its pure-Rust backend and the GPU backend (`ash`) loads
+`libvulkan.so.1` dynamically at runtime, so runtime needs libc/libgcc plus
+`ffmpeg`, and optionally a Vulkan loader and driver for explicit `gpu`
+acceleration.
 
 ```bash
 cargo build --workspace                        # single executable, degraded-capable

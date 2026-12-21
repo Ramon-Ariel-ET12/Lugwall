@@ -106,23 +106,23 @@ transition.
 
 **`status` shows `selected: "cpu"` although GPU acceleration is expected**
 
-Read `graphics.fallback_reason` in `lugwall status --json`. Common values are:
-
-| Reason | Meaning and fix |
-|---|---|
-| `compositor lacks zwp_linux_dmabuf_v1` | `auto` needs DMA-BUF presentation; the compositor does not advertise it. Use `cpu`, or `gpu` to render on GPU and present through `wl_shm` readback. |
-| `GPU unavailable: …` | No usable hardware Vulkan device (missing loader/driver, or a software rasterizer such as `llvmpipe`/`lavapipe`, which is rejected). Install a hardware Vulkan driver. |
-| `no common DMA-BUF format modifier between GPU and compositor` | The GPU and compositor share no usable DRM format/modifier. Use `auto`/`cpu`, or `gpu` for `wl_shm (gpu readback)` presentation. |
-| `DMA-BUF setup failed: …` | Attaching or negotiating the GPU DMABUF path failed; the engine fell back to CPU. |
-| `built without the gpu feature` / `built without the live feature` | The binary was built without that feature; use the packaged build or compile with `--features live` (CPU presentation) or `--features live,gpu`. |
-| `no compositor: …` | No live Wayland connection; the backend is headless. |
+`auto` intentionally selects the CPU renderer to keep the static and animated
+memory budgets; loading a Vulkan driver would add roughly 30 MiB of shared pages
+before any image is decoded. Set `[graphics] backend = "gpu"` (or
+`LUGWALL_GRAPHICS_BACKEND=gpu`) and restart the daemon if you want hardware
+Vulkan/DMA-BUF rendering. Explicit `gpu` reports a clear startup error or
+`graphics.fallback_reason` instead of silently pretending to be accelerated;
+common reasons include a missing loader/driver, a software rasterizer, or a
+compositor without a common DMA-BUF modifier. `graphics.fallback_reason` also
+records a runtime GPU failure that switched back to CPU.
 
 **`graphics.backend = "gpu"` fails at startup**
 
 `gpu` requires a hardware Vulkan device; it reports a clear initialization error
 instead of falling back. Install `vulkan-icd-loader` and a driver (for example
-`vulkan-radeon`, `vulkan-intel`, `vulkan-nouveau` or `nvidia-utils`), or use
-`auto`/`cpu`. If startup succeeds, check `graphics.presentation`: `wl_shm (gpu
+`vulkan-radeon`, `vulkan-intel`, `vulkan-nouveau` or `nvidia-utils`), or use the
+default lightweight `auto`/`cpu`. If startup succeeds, check
+`graphics.presentation`: `wl_shm (gpu
 readback)` means the compositor had no common DMA-BUF modifier, so frames are
 read back to CPU for presentation.
 

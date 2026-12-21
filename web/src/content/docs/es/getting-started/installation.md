@@ -28,13 +28,16 @@ Ambos proporcionan y entran en conflicto con `lugwall`. Cualquiera de los dos in
 
 :::note
 `ffmpeg` es una dependencia de ejecución: los fondos GIF y de vídeo se decodifican
-nativamente con las bibliotecas de FFmpeg dentro del demonio; no se usa
-`mpvpaper` ni ningún proceso reproductor externo. Dependencias opcionales:
-`hyprland` (repintados al cambiar de espacio de trabajo) y el cargador Vulkan
-más un controlador como `vulkan-radeon`, `vulkan-intel` o `vulkan-nouveau`
-(aceleración por hardware, en `optdepends`). Si falta un controlador Vulkan se
-vuelve a CPU y se informa; una selección explícita `graphics.backend = "gpu"`
-falla al arrancar si Vulkan no está disponible.
+nativamente con bibliotecas de FFmpeg cargadas de forma perezosa dentro del
+demonio y descargadas al cerrarse el último decodificador; no se usa `mpvpaper`
+ni ningún proceso reproductor externo. Los archivos MP4/MOV/M4V usan el
+demuxer propio de tablas de muestras de Lugwall, así que `libavformat` solo se
+carga para otros contenedores. Dependencias opcionales: `hyprland` (repintados
+al cambiar de espacio de trabajo) y el cargador Vulkan más un controlador como
+`vulkan-radeon`, `vulkan-intel` o `vulkan-nouveau` para aceleración por hardware
+con `graphics.backend = "gpu"` explícito (`auto` se queda en la ruta CPU
+ligera). Si falta un controlador Vulkan, una selección explícita `gpu` falla al
+arrancar.
 :::
 
 :::caution
@@ -60,14 +63,15 @@ ejecuta `makepkg` para ambos paquetes en cada push.
 
 Requisitos: Rust **1.88+**, `pkg-config` y las bibliotecas de desarrollo de
 FFmpeg (`libavformat`, `libavcodec`, `libavutil`, `libswscale`); la decodificación
-nativa de GIF/vídeo las enlaza. En Arch instala `ffmpeg`; en Debian/Ubuntu
-instala `libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`. No se
-enlaza ninguna biblioteca de Wayland ni Vulkan del sistema en tiempo de
-compilación: `wayland-client` usa su backend puro en Rust y el backend GPU (`ash`)
-carga `libvulkan.so.1` dinámicamente en tiempo de ejecución, así que en ejecución
-se necesita libc/libgcc más `ffmpeg` (bibliotecas compartidas de FFmpeg) y,
-opcionalmente, un cargador y controlador Vulkan para aceleración GPU; sin Vulkan,
-`auto` vuelve a CPU.
+nativa de GIF/vídeo solo las usa para cabeceras (las bibliotecas se abren con
+`dlopen` en tiempo de ejecución y se descargan al parar la reproducción). En Arch
+instala `ffmpeg`; en Debian/Ubuntu instala `libavformat-dev libavcodec-dev
+libavutil-dev libswscale-dev`. No se enlaza ninguna biblioteca de Wayland ni
+Vulkan del sistema en tiempo de compilación: `wayland-client` usa su backend puro
+en Rust y el backend GPU (`ash`) carga `libvulkan.so.1` dinámicamente en tiempo
+de ejecución, así que en ejecución se necesita libc/libgcc más `ffmpeg` y,
+opcionalmente, un cargador y controlador Vulkan para aceleración GPU explícita;
+`auto` se queda en CPU.
 
 ```bash
 cargo build --workspace                        # único ejecutable, modo degradado

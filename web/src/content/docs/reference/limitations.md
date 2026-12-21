@@ -21,8 +21,11 @@ a plan; it is the current boundary.
 - **Animated wallpapers are decoded natively, video only.** GIF and video
   wallpapers are decoded by Lugwall through FFmpeg's libraries inside the daemon;
   no `mpvpaper` or other external player process is started, and the system
-  `ffmpeg` package supplies the shared libraries. Audio is not played; the video
-  track loops. A decoder failure keeps the last valid frame and increments
+  `ffmpeg` package supplies the shared libraries (loaded on first media use and
+  unloaded when the last decoder stops). MP4/MOV/M4V files are demuxed by
+  Lugwall's native sample-table parser; other containers load `libavformat` as a
+  fallback. Audio is not played; the video track loops. A decoder failure keeps
+  the last valid frame and increments
   `runtime.outputs.<monitor>.playback_errors` without stopping transition clocks.
 - **Direct video palette sampling still uses `ffmpeg`.** Daemon palette/theme
   chains sample the natively decoded poster, but `lugwall palette generate` on a
@@ -31,17 +34,20 @@ a plan; it is the current boundary.
 
 ## Hardware acceleration
 
-- **GPU rendering needs a Vulkan loader and hardware driver.** The packaged build
-  compiles the `gpu` feature in alongside `live`; `graphics.backend = "cpu"`
-  never initializes it, and a build with only `live` stays CPU-only. Software
-  rasterizers (`llvmpipe`/`lavapipe`) are rejected; a missing driver, device or
-  Vulkan loader makes `auto` fall back to CPU (with a reason) and `gpu` fail
-  startup with a clear error.
+- **GPU rendering is explicit and needs a Vulkan loader and hardware driver.**
+  The packaged build compiles the `gpu` feature in alongside `live`, but `auto`
+  and `cpu` use the lightweight CPU renderer (`wl_shm`). Loading a Vulkan driver
+  (RADV/LLVM) costs roughly 30 MiB of shared pages before any image is decoded,
+  which exceeds the static memory budget. Software rasterizers
+  (`llvmpipe`/`lavapipe`) are rejected; a missing driver, device or Vulkan loader
+  makes explicit `graphics.backend = "gpu"` fail startup with a clear error.
+  Explicit GPU mode also exceeds the <70 MiB animated budget because of the
+  driver's shared libraries; `auto` is the memory-bounded default.
 - **DMA-BUF presentation depends on compositor support.** The GPU path negotiates
   `zwp_linux_dmabuf_v1` v4+ default DMA-BUF feedback (preferred DRM device and
   tranche-ordered format/modifier pairs) or legacy v1–v3 events; a compositor
-  without the protocol or without a common modifier receives either a `wl_shm`
-  readback (explicit `gpu`, slower) or the CPU backend (`auto`). Explicit
+  without the protocol or without a common modifier receives a `wl_shm` readback
+  under explicit `gpu` (slower); `auto` stays on the CPU backend. Explicit
   synchronization requires `linux-drm-syncobj-v1`, DRM syncobj timeline support
   and a Vulkan GPU with `VK_EXT_physical_device_drm`; otherwise (or if explicit
   setup fails) implicit DMA-BUF synchronization with `wl_buffer.release` is used.

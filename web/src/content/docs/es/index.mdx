@@ -42,7 +42,7 @@ reciente al más antiguo.
         { label: 'Corregido', tone: 'fixed' },
       ],
       summary:
-        'Reproducción multimedia nativa con FFmpeg y transiciones ordenadas concurrentes, aceleración GPU con shaders Vulkan y presentación DMA-BUF, nuevo crate lugwall-cpu y contrato de render compartido, diagnóstico por salida y ajuste de backend gráfico.',
+        'Reproducción multimedia nativa con FFmpeg y transiciones ordenadas concurrentes, arquitectura de render acotada en memoria (FFmpeg perezoso, demux MP4 nativo, sin cachés de fotogramas completos, CPU por defecto en auto), aceleración Vulkan/DMA-BUF opcional, nuevo crate lugwall-cpu y contrato de render compartido, diagnóstico por salida y ajuste de backend gráfico.',
       href: 'changelog/',
     },
     {
@@ -142,9 +142,11 @@ lugwall status
 ```
 
 Los píxeles en vivo necesitan Hyprland (u otro compositor wlroots con layer-shell).
-Los fondos animados GIF/vídeo se decodifican nativamente con las bibliotecas de
-FFmpeg (sin proceso `mpvpaper`); la aceleración GPU necesita un cargador Vulkan y
-un controlador de hardware. Todo lo demás funciona sin ellos. Las fronteras conocidas están en
+Los fondos animados GIF/vídeo se decodifican nativamente con bibliotecas de
+FFmpeg cargadas perezosamente (sin proceso `mpvpaper`); `auto` usa el
+renderizador CPU acotado en memoria, mientras `graphics.backend = "gpu"`
+explícito necesita un cargador Vulkan y un controlador de hardware. Todo lo demás
+funciona sin ellos. Las fronteras conocidas están en
 [Limitaciones](./reference/limitations/).
 
 Siguiente: [instalar Lugwall](./getting-started/installation/) y después seguir el

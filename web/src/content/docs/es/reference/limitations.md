@@ -23,8 +23,11 @@ plan; es la frontera actual.
 - **Los fondos animados se decodifican nativamente, solo vídeo.** Los fondos GIF
   y de vídeo los decodifica Lugwall con las bibliotecas de FFmpeg dentro del
   demonio; no se lanza `mpvpaper` ni otro proceso reproductor externo, y el
-  paquete `ffmpeg` del sistema aporta las bibliotecas compartidas. El audio no se
-  reproduce; la pista de vídeo se repite en bucle. Un fallo del decodificador
+  paquete `ffmpeg` del sistema aporta las bibliotecas compartidas (cargadas al
+  primer uso multimedia y descargadas al pararse el último decodificador). Los
+  archivos MP4/MOV/M4V se demuxean con el analizador nativo de tablas de muestras
+  de Lugwall; otros contenedores cargan `libavformat` como respaldo. El audio no
+  se reproduce; la pista de vídeo se repite en bucle. Un fallo del decodificador
   mantiene el último fotograma válido e incrementa
   `runtime.outputs.<monitor>.playback_errors` sin detener los relojes de
   transición.
@@ -36,19 +39,23 @@ plan; es la frontera actual.
 
 ## Aceleración por hardware
 
-- **El renderizado GPU necesita un cargador de Vulkan y un controlador de
-  hardware.** La compilación empaquetada incluye la característica `gpu` junto con
-  `live`; `graphics.backend = "cpu"` nunca lo inicializa, y una compilación solo
-  con `live` se queda en CPU. Los rasterizadores por
-  software (`llvmpipe`/`lavapipe`) se rechazan; si faltan controlador,
-  dispositivo o cargador de Vulkan, `auto` vuelve a CPU (con un motivo) y `gpu`
-  falla el arranque con un error claro.
+- **El renderizado GPU es explícito y necesita un cargador de Vulkan y un
+  controlador de hardware.** La compilación empaquetada incluye la característica
+  `gpu` junto con `live`, pero `auto` y `cpu` usan el renderizador CPU ligero
+  (`wl_shm`). Cargar un controlador Vulkan (RADV/LLVM) cuesta unas 30 MiB de
+  páginas compartidas antes de decodificar ninguna imagen, lo que supera el
+  presupuesto de memoria estática. Los rasterizadores por software
+  (`llvmpipe`/`lavapipe`) se rechazan; si faltan controlador, dispositivo o
+  cargador de Vulkan, `graphics.backend = "gpu"` explícito falla el arranque con
+  un error claro. El modo GPU explícito también supera el presupuesto animado de
+  <70 MiB por las bibliotecas compartidas del controlador; `auto` es el valor por
+  defecto acotado en memoria.
 - **La presentación DMA-BUF depende del soporte del compositor.** La ruta GPU
   negocia la retroalimentación DMA-BUF v4+ por defecto de `zwp_linux_dmabuf_v1`
   (dispositivo DRM preferido y pares formato/modificador ordenados por tranches)
   o eventos heredados v1–v3; un compositor sin el protocolo o sin un modificador
-  común recibe una lectura de vuelta `wl_shm` (`gpu` explícito, más lento) o el
-  backend CPU (`auto`). La sincronización explícita requiere
+  común recibe una lectura de vuelta `wl_shm` con `gpu` explícito (más lento);
+  `auto` se queda en el backend CPU. La sincronización explícita requiere
   `linux-drm-syncobj-v1`, soporte de timeline syncobj DRM y una GPU Vulkan con
   `VK_EXT_physical_device_drm`; en caso contrario (o si falla la configuración
   explícita) se usa la sincronización DMA-BUF implícita con `wl_buffer.release`.

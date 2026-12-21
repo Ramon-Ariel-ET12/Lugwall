@@ -40,7 +40,7 @@ daemon; it writes `palette.json` then renders templates unless `--no-templates`.
 
 `Pipeline::new(config, state_path, hub, variant_override)` selects the graphics
 runtime via `backend::select_graphics`, opens `Arc<Engine>`, refreshes monitor
-sizes, applies transition/easing settings, preloads still images, creates the
+sizes, applies transition/easing settings (no full-frame preloading), creates the
 poster dir, and starts three threads: the application worker, the paint thread
 (`paint_loop`) and the workspace theme-sync thread (`theme_loop`).
 
@@ -56,9 +56,10 @@ Application worker loop:
   receives `"superseded by a newer wallpaper request"`), keeps newest queued
   preview per monitor (`"preview superseded by a newer request"`);
 - runs operations in arrival order;
-- before a startup batch with no `Set`, calls `prime_palette()` so readiness
-  covers palette generation, then submits startup cut transitions and waits for
-  their preparation/completion bounded by the startup timeout;
+- submits startup cut transitions first and waits for their preparation so an
+  animated poster/palette thumbnail exists, then calls `prime_palette()` before
+  completing startup so readiness covers palette generation; both waits are
+  bounded by the startup timeout;
 - on `Job::Stop`/stopping, breaks; final sweep calls `stop_all_players()`.
 
 Workspace events bypass this queue: `Pipeline::request_switch` captures a

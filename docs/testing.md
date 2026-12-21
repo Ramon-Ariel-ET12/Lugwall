@@ -22,9 +22,10 @@ cargo build --workspace --release --locked
 tests the degraded-capable binary. `cargo check -p lugwall --features live`
 verifies CPU-only live presentation without Vulkan. System build dependencies:
 `pkg-config` plus FFmpeg development libraries (`libavformat`, `libavcodec`,
-`libavutil`, `libswscale`). The daemon enables a single glibc malloc arena at
-startup so freed decode/transition buffers are reused instead of retained in
-per-worker arenas.
+`libavutil`, `libswscale`) for headers only: the daemon opens FFmpeg with
+`dlopen` and does not link it. The daemon bounds glibc to one arena and pins
+`M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` to 256 KiB at startup so released
+full-frame buffers are unmapped instead of retained in per-worker arenas.
 
 ## Test isolation
 
@@ -48,7 +49,7 @@ per-worker arenas.
 | `lugwall-cpu` | `src/lib.rs`, `src/transition_tests.rs` module tests | Streaming cover-fit parity against the reference resampler, all effect endpoints/midpoints, slide/wipe/split/circle/zoom/blur semantics, exact circle integer mask, blank/tiny frames. |
 | `lugwall-colors` | Module tests in `rgb`, `extract`, `scheme`, `palette`, `cache`, `template/*` | Parsing/HSL/contrast/mix, source sampling and limits, variant ordering and readability, palette JSON round-trip, cache invalidation, template context/filters/strict errors/hooks/quoting/transaction rollback/roll-forward, catalog precedence/seed/restore. |
 | `lugwall-colors` | `tests/shipped_templates.rs` | Renders every file in `assets/templates/`, checks no unsubstituted keywords/color presence, validates `palette.json`, renders the full configured set through the catalog and tests seeding. |
-| `lugwall-wallpaper` | Module tests in `lib`, `engine_*`, `scene`, `prep`, `media`, `assign`, `decode`, `transition`, `pacing`, `player`, `watch`, `monitor`, `live/*`, `render`, `backend`; `src/tests/{concurrency,lifecycle,media,memory}.rs` | Assignment validation/atomicity, native decoder fixtures/probe/poster, decode caps/cover-fit, scheduler timing, watcher parsing/backoff, monitor JSON parsing, live slot/callback/sync bookkeeping. `src/tests/concurrency.rs` holds the mandatory deterministic concurrency suite A–I (4→3→4, rapid 1..7 overlap, independent clocks, reverse preparation completion, repeated A/B/A/B/A integrity, occluded and exposed transition frame rendering with rendered/composited/occluded/presented counters, mixed image/GIF/video decoder ownership, presentation backpressure not stopping clocks, multi-monitor isolation, deterministic stress with scripted backpressure, and scripted live-media frame delivery with deferred decoder release). `lifecycle.rs`, `media.rs` and `memory.rs` add native GIF/video pipeline tests, cache/file-change behavior, byte-budget eviction, cache-hit preparation skipping, active-frame byte admission and deferred pending preparation budgets. |
+| `lugwall-wallpaper` | Module tests in `lib`, `engine_*`, `scene`, `prep`, `media`, `assign`, `decode`, `transition`, `pacing`, `player`, `watch`, `monitor`, `live/*`, `render`, `backend`; `src/tests/{concurrency,lifecycle,media,memory}.rs` | Assignment validation/atomicity, native decoder fixtures/probe/poster, decode caps/cover-fit, scheduler timing, watcher parsing/backoff, monitor JSON parsing, live slot/callback/sync bookkeeping. `src/tests/concurrency.rs` holds the mandatory deterministic concurrency suite A–I (4→3→4, rapid 1..7 overlap, independent clocks, reverse preparation completion, repeated A/B/A/B/A integrity, occluded and exposed transition frame rendering with rendered/composited/occluded/presented counters, mixed image/GIF/video decoder ownership, presentation backpressure not stopping clocks, multi-monitor isolation, deterministic stress with scripted backpressure, and scripted live-media frame delivery with deferred decoder release). `lifecycle.rs`, `media.rs` and `memory.rs` add native GIF/video pipeline tests, release/no-cache behavior, replaced-file redecoding, active-frame byte admission and deferred pending preparation budgets; media tests cover the native MP4 sample table parser, rewind timelines, palette thumbnails and single-frame first-frame decoding. |
 | `lugwall-wallpaper` | `tests/engine_graphics.rs` | Headless GPU paint path, multi-monitor CPU paints, CPU fallback after simulated GPU failures. |
 | `lugwall-wallpaper` | `tests/fallback_selection.rs` | CPU/GPU/auto backend selection rules and fallback reasons without requiring a display. |
 | `lugwall-wallpaper` | `tests/gpu_correctness.rs` (hardware-gated) | CPU reference vs GPU scaling (Lanczos3/Triangle/crop/odd sizes/1080p), all transition effects/directions, easing curves, alpha, exact endpoints and circle masks; tolerances at most one 8-bit level (MAE < 0.5 scaling, < 0.05 transitions), identical palettes because extraction is CPU. |
@@ -134,24 +135,39 @@ Template output updates must follow the final committed workspace.
 (including rendered and presented frame counts and max frame interval), not
 per-frame logging.
 
-Latest verification on Hyprland 0.57.2 / HDMI-A-1 / RADV with runtime
-`circle` + `linear` 200 ms transitions: a `4 → 3 → 4` burst ran 3 concurrent
-transitions (6 started = completed = released, 0 failed, 20 occluded / 19
-composited frames) and settled on the final workspace; a 50 ms `1 → … → 7`
-burst ran up to 4 concurrent transitions (15 started = completed = released, 0
-failed, 69 occluded / 56 composited frames) and settled on workspace 7. A
-workspace assigned a real MP4 produced increasing `playback_frames_decoded` and
-`playback_frames_presented` (49/44 during the check) with zero
+Latest verification on Hyprland 0.57.2 / HDMI-A-1 with runtime `circle` +
+`linear` 200 ms transitions on the default `auto`/CPU path (`selected: cpu`,
+`presentation: wl_shm`): a `4 → 3 → 4` burst ran 3 concurrent transitions
+(counters cumulative: 8 started = completed = released, 0 failed, 3 occluded / 9
+composited frames) and settled on workspace 4; a 50 ms `1 → … → 7` burst ran up
+to 4 concurrent transitions (17 started = completed = released, 0 failed, 11
+occluded / 20 composited frames) and settled on workspace 7. A workspace
+assigned a real MP4 produced increasing `playback_frames_decoded` and
+`playback_frames_presented` (40/40 during the check) with zero
 `playback_errors`, two `grim` screenshots 0.15 s apart differed, no
 `mpvpaper`/`ffmpeg` children existed, and the decoder stopped after switching
-away. The CPU-only `--features live` build, release `live,gpu` build and
-all-features CPU/GPU tests all pass.
+away (daemon 63.9 MiB while playing, 16.0 MiB after stop, 9 threads). The
+CPU-only `--features live` build, release `live,gpu` build and all-features
+CPU/GPU tests all pass.
 
-Memory verification after the byte-budget and streaming-resampling changes used
-the same isolated-daemon suite on Hyprland (backend `gpu` and `cpu` on
-HDMI-A-1 1920×1080): fresh startup, 10 sequential still previews, five rapid
+Final memory verification used the isolated-daemon suite on Hyprland 0.57.2 /
+HDMI-A-1 1920×1080: fresh startup, 10 sequential still previews, five rapid
 workspace bursts, all effects, 4K/1440p previews, three MP4 and two GIF playback
-cycles, then a 15 s switching loop. Peak RSS dropped from 572 MiB to 164 MiB
-(GPU) and from 646 MiB to 215 MiB (CPU); steady RSS after the long loop was
-164 MiB (GPU) and 215 MiB (CPU), with `failed_transitions == 0` in both runs.
-Details are in [fixes/memory-bounded-rendering.md](fixes/memory-bounded-rendering.md).
+cycles, then a 15 s switching loop. The strict static and animated checks sample
+an isolated fresh daemon after startup/settle:
+
+- **Static, auto/CPU:** 6.7–7.1 MiB steady RSS across runs (target < 10 MiB), peak ≈22 MiB
+  during the initial 1080p decode.
+- **Animated MP4, auto/CPU:** 62.7–63.5 MiB steady RSS and peak 63.5 MiB over a
+  15 s playback run that loops twice (target < 70 MiB); 422 frames decoded, 422
+  presented, 0 errors, zero `mpvpaper`/`ffmpeg` children, `threads ≈ 9`.
+- **CPU playback then stop:** FFmpeg libraries unload when the last decoder
+  closes; the daemon drops from ≈63 MiB to ≈15–18 MiB (some shared driver/glibc
+  pages remain mapped); fresh static startup is 6.7–7.1 MiB.
+- **Full suite:** peak RSS dropped from 572 MiB (GPU) / 646 MiB (CPU) to
+  121 MiB (explicit GPU) / 130 MiB (CPU) during rapid-transition stress, with
+  stress-settled CPU at ≈47 MiB while the final queue drains and no failed
+  transitions. GPU explicit mode remains opt-in; `auto` selects CPU.
+
+Details and root causes are in
+[fixes/memory-bounded-rendering.md](fixes/memory-bounded-rendering.md).

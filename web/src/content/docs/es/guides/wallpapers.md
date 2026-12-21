@@ -134,13 +134,11 @@ backend = "auto"   # auto | cpu | gpu
 incluye el backend GPU; una compilación solo CPU sigue renderizando todos los
 efectos.
 
-- `auto` selecciona la GPU solo cuando están disponibles a la vez el renderizado
-  por hardware y la presentación DMA-BUF (sin vuelta por CPU). Si no se encuentra una GPU
-  física, falta Vulkan, el dispositivo es un rasterizador por software o el
-  compositor no anuncia ningún formato/modificador DMA-BUF común, se ejecuta el
-  backend CPU y el motivo se informa en `lugwall status --json` dentro de
-  `graphics.fallback_reason`.
-- `cpu` nunca carga Vulkan y escribe fotogramas por `wl_shm` como antes.
+- `auto` usa el renderizador CPU de bajo consumo y escribe fotogramas por
+  `wl_shm`. Cargar un controlador Vulkan cuesta unas 30 MiB de páginas de
+  bibliotecas compartidas antes de decodificar ninguna imagen, así que Vulkan es
+  una elección explícita.
+- `cpu` se comporta como `auto` en el renderizador y nunca carga Vulkan.
 - `gpu` exige una GPU física. Si falla la inicialización, el demonio informa un
   error claro al arrancar en lugar de fingir aceleración. Si al compositor le
   falta un formato DMA-BUF compartido, la GPU renderiza igualmente y cada

@@ -30,7 +30,7 @@ ese override se muestra con origen `default` o `file:…` en lugar de `env`.
 ```toml
 [wallpaper]
 # dir = "~/.config/lugwall/wallpapers"   # archivos de asignación, uno por monitor
-preload_threads = 0                       # 0 = uno por CPU
+preload_threads = 0                       # aceptado por compatibilidad; precarga de píxeles desactivada
 transition = "slide"                      # slide | fade | zoom | blur | wipe | circle | split | none
                                            # none acepta el alias cut
 duration_ms = 200                         # 50..2000 ms
@@ -104,11 +104,10 @@ tiempos.
 
 `graphics.backend` elige el renderizado y la presentación del fondo:
 
-- `auto` (por defecto) usa el backend GPU solo cuando el binario se compiló con
-  la característica `gpu`, el renderizado por hardware está disponible **y** la
-  presentación DMA-BUF funciona sin vuelta por CPU. En caso contrario usa el
-  backend CPU y registra el motivo en `lugwall status --json`
-  (`graphics.fallback_reason`).
+- `auto` (por defecto) usa el renderizador CPU de bajo consumo y presenta por
+  `wl_shm`. Cargar un controlador Vulkan cuesta unas 30 MiB de páginas de
+  bibliotecas compartidas antes de decodificar ninguna imagen, lo que rompería el
+  presupuesto de memoria estática; Vulkan por hardware es una elección explícita.
 - `cpu` fuerza el renderizador CPU y nunca inicializa Vulkan.
 - `gpu` exige una compilación con la característica `gpu` y una GPU por
   hardware; un fallo de inicialización es un error de arranque. Si el compositor

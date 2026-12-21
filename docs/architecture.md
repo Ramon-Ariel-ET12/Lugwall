@@ -68,16 +68,21 @@ JSON-RPC connection (`ipc::Client`) with a 60 s reply timeout.
   compositor callback, and schedules deferred `Reassert` cuts once an output is
   idle. All Wayland surfaces, SHM/DMA-BUF slots and GPU renderer calls happen
   here; watcher/worker/IPC threads never paint.
-- **Preparation workers** (`prep.rs`): a bounded pool of two workers probes
-  media natively, decodes stills/first frames and writes native JPEG posters off
-  the paint thread. Every result carries the sequence/output/path identity of
-  its request; pending preparation work is admitted within byte budgets.
-- **Native media decoders** (`media/`, `player.rs`): one bounded worker thread
-  per active `(monitor, path)` pair decodes GIF/video frames with FFmpeg/swscale,
-  sends immutable timestamped BGRA frames through a `sync_channel(2)` and wakes
-  the paint thread. Sessions are reference-driven by active transition sources,
-  destinations and the completed top layer; stopping retires handles off the
-  paint thread. No `mpvpaper` or other external player process is spawned.
+- **Preparation workers** (`prep.rs`): a bounded pool of two workers decodes
+  stills through the `image` crate, decodes a single native first frame for
+  animated media when no cached poster exists, writes the full JPEG poster plus
+  a ≤160 px palette thumbnail, and reports into a bounded result channel. Every
+  result carries the sequence/output/path identity of its request; pending
+  preparation work is admitted within byte budgets.
+- **Native media decoders** (`media/`, `player.rs`): one paced worker thread
+  per active `(monitor, path)` pair decodes GIF/video frames with lazily loaded
+  FFmpeg/swscale. MP4/MOV/M4V use the native ISO BMFF demuxer; other containers
+  load `libavformat` only on fallback. Frames are sent through a rendezvous
+  channel and acknowledged when presented, so at most one decoded BGRA frame is
+  live outside the decoder; FFmpeg libraries are unloaded when the last decoder
+  closes. Decoders are suspended while a transition covers the layer and while
+  an outgoing animated layer prepares its replacement, then resumed if the
+  layer becomes top again. No `mpvpaper` or external player process exists.
 - **Workspace watcher thread** (`watch::watch`): reads the Hyprland event socket
   and sends `Switch` values to the pipeline; reconnects with bounded backoff.
   The watcher callback captures the event's monotonic sequence and timestamp
@@ -129,7 +134,7 @@ palette/theme updates.
 | Assignments (`[workspaces]` TOML per monitor) | `lugwall-wallpaper::assign::Assignments` | `$XDG_CONFIG_HOME/lugwall/wallpapers/<monitor>.toml` |
 | Exported palette document | `lugwall-colors::Palette::export` / template publish | `$XDG_CACHE_HOME/lugwall/palette.json` |
 | Palette cache entries | `lugwall-colors::PaletteCache` | `$XDG_CACHE_HOME/lugwall/palette/<digest>.json` |
-| Video/GIF poster frames | `lugwall-wallpaper::media::write_poster` / `player::ensure_poster` | `$XDG_CACHE_HOME/lugwall/posters/` |
+| Video/GIF poster frames and palette thumbnails | `lugwall-wallpaper::media::{write_poster, write_palette_thumb}` / `player::ensure_poster` | `$XDG_CACHE_HOME/lugwall/posters/` |
 | Durable applied state | `lugwall::state::AppliedState` | `$XDG_CACHE_HOME/lugwall/state.json` |
 | User template copies | `lugwall_colors::template::Catalog` | configurable, default `$XDG_CONFIG_HOME/lugwall/templates/` |
 | System default templates | package install | `$XDG_DATA_DIRS`/lugwall/templates (default `/usr/share/lugwall/templates/`) |
@@ -152,7 +157,9 @@ them, so there is no second copy to drift. Corrupt state is moved to
   reports `degraded: true`. Assignments, palettes, `palette.json` and templates
   still work; presentation is skipped.
 - `[graphics] backend = "auto" | "cpu" | "gpu"` selects the renderer at daemon
-  startup. `reload` updates configuration but never swaps the live renderer.
+  startup. `auto` chooses the memory-efficient CPU renderer; explicit `gpu`
+  opts into Vulkan/DMA-BUF (loading a driver costs ~30 MiB of shared pages).
+  `reload` updates configuration but never swaps the live renderer.
 
 ## Startup and shutdown
 
@@ -163,9 +170,10 @@ Startup (`daemon::serve`):
 3. Load configuration and state; seed system templates once when the user
    template directory does not exist.
 4. Create the engine/pipeline, install signal handlers, start the watcher.
-5. Bind the socket (`0600`), run the startup chain (palette priming + forced
-   first paint, waited up to 10 s), publish `{daemon, ready}` and report
-   readiness to the parent launcher (`READY_TIMEOUT = 15 s`).
+5. Bind the socket (`0600`), run the startup chain (forced first paint first so
+   animated poster/thumbnail files exist, then palette priming; waited up to
+   10 s), publish `{daemon, ready}` and report readiness to the parent launcher
+   (`READY_TIMEOUT = 15 s`).
 
 Shutdown (`Daemon::perform_shutdown` + `Pipeline::stop_players`):
 

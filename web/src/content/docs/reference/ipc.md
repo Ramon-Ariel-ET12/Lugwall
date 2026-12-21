@@ -85,7 +85,7 @@ existing field:
 `selected` is `cpu` or `gpu`; `presentation` identifies the frame path
 (`dmabuf (explicit sync)`, `dmabuf (implicit sync)`, `wl_shm`,
 `wl_shm (gpu readback)`, `headless` or `headless (gpu readback)`).
-`fallback_reason` explains an `auto` fallback or a runtime switch back to CPU.
+`fallback_reason` explains an explicit `gpu` initialization fallback, a runtime GPU error that switched back to CPU, or another backend fallback condition.
 The fields for a CPU selection are present with `api`/`device` as `null` and
 the capabilities `false`. `daemon.reload` does not switch the renderer; restart
 the daemon to apply a changed `graphics.backend`.
@@ -113,8 +113,6 @@ the daemon to apply a changed `graphics.backend`.
     "gpu_fallbacks": 0
   },
   "prep_in_flight": 0,
-  "frame_cache_entries": 3,
-  "preloaded_cache_entries": 4,
   "outputs": {
     "HDMI-A-1": {
       "output_id": "HDMI-A-1",

@@ -126,12 +126,10 @@ backend = "auto"   # auto | cpu | gpu
 `LUGWALL_GRAPHICS_BACKEND` overrides the key. The packaged build includes the
 GPU backend; a CPU-only build still renders every effect.
 
-- `auto` selects the GPU only when hardware rendering and DMA-BUF presentation
-  (without a CPU round trip) are both available. If no hardware GPU is found, Vulkan is
-  missing, the device is a software rasterizer, or the compositor advertises no
-  common DMA-BUF format/modifier, the CPU backend runs and the reason is
-  reported in `lugwall status --json` under `graphics.fallback_reason`.
-- `cpu` never loads Vulkan and writes frames through `wl_shm` as before.
+- `auto` uses the memory-efficient CPU renderer and writes frames through
+  `wl_shm`. Loading a Vulkan driver costs roughly 30 MiB of shared library pages
+  before any image is decoded, so Vulkan is an explicit opt-in.
+- `cpu` behaves like `auto` on the renderer side and never loads Vulkan.
 - `gpu` requires a hardware GPU. If initialization fails the daemon reports a
   clear error at startup instead of pretending to be accelerated. If the
   compositor lacks a shared DMA-BUF format, the GPU still renders and each
@@ -231,7 +229,7 @@ Allocation and unsupported-modifier failures never abort a paint.
   `VK_EXT_physical_device_drm`.
 - `graphics.backend = "gpu"` fails at startup when no hardware GPU is usable;
   use `auto` or `cpu` to keep running on CPU.
-- If `status` shows `selected: "cpu"` unexpectedly, read `fallback_reason`:
+- If `status` shows `selected: "cpu"` and you requested `gpu`, read `fallback_reason`:
   common causes are a missing Vulkan driver, a software-only device, a
   compositor without `linux-dmabuf`, or no common DRM format modifier.
 - Force the CPU path at any time with `LUGWALL_GRAPHICS_BACKEND=cpu`.

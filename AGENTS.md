@@ -8,7 +8,9 @@ this file before changing any of them.
 
 - `crates/lugwall-core` — configuration, XDG paths, media classification.
 - `crates/lugwall-wallpaper` — assignments, decoding, transitions, playback,
-  workspace watcher, layer-shell backend.
+  workspace watcher, layer-shell backend. Media lives under `src/media/`
+  (`ffmpeg_shim.c` lazy `dlopen`, `mp4_demux.c` native ISO BMFF); engine split
+  across `engine_*.rs`, live backend under `src/live/`, tests under `src/tests/`.
 - `crates/lugwall-gpu` — optional Vulkan renderer (`ash`, loaded at runtime).
 - `crates/lugwall-colors` — extraction, palettes, palette JSON, cache, template
   engine and catalog.

@@ -110,25 +110,25 @@ fotograma sin repetir la transición.
 
 **`status` muestra `selected: "cpu"` aunque se espera aceleración GPU**
 
-Lee `graphics.fallback_reason` en `lugwall status --json`. Los valores habituales
-son:
-
-| Motivo | Significado y solución |
-|---|---|
-| `compositor lacks zwp_linux_dmabuf_v1` | `auto` necesita presentación DMA-BUF; el compositor no la anuncia. Usa `cpu`, o `gpu` para renderizar en GPU y presentar mediante lectura `wl_shm`. |
-| `GPU unavailable: …` | No hay un dispositivo Vulkan de hardware utilizable (falta cargador/controlador, o es un rasterizador por software como `llvmpipe`/`lavapipe`, que se rechaza). Instala un controlador Vulkan de hardware. |
-| `no common DMA-BUF format modifier between GPU and compositor` | La GPU y el compositor no comparten ningún formato/modificador DRM utilizable. Usa `auto`/`cpu`, o `gpu` para presentación `wl_shm (gpu readback)`. |
-| `DMA-BUF setup failed: …` | Falló la conexión o negociación de la ruta DMA-BUF de la GPU; el motor volvió a CPU. |
-| `built without the gpu feature` / `built without the live feature` | El binario se compiló sin esa característica; usa el paquete o compila con `--features live` (presentación CPU) o `--features live,gpu`. |
-| `no compositor: …` | Sin conexión Wayland en vivo; el backend es headless. |
+`auto` elige intencionadamente el renderizador CPU para mantener los presupuestos
+de memoria estática y animada; cargar un controlador Vulkan añadiría unas 30 MiB
+de páginas compartidas antes de decodificar ninguna imagen. Ajusta
+`[graphics] backend = "gpu"` (o `LUGWALL_GRAPHICS_BACKEND=gpu`) y reinicia el
+demonio si quieres renderizado Vulkan/DMA-BUF por hardware. `gpu` explícito
+informa un error claro de arranque o `graphics.fallback_reason` en lugar de
+fingir aceleración; los motivos habituales incluyen cargador/controlador ausente,
+rasterizador por software o compositor sin modificador DMA-BUF común.
+`graphics.fallback_reason` también registra un fallo GPU en ejecución que volvió
+a CPU.
 
 **`graphics.backend = "gpu"` falla al arrancar**
 
 `gpu` exige un dispositivo Vulkan de hardware; informa un error claro de
 inicialización en lugar de volver atrás. Instala `vulkan-icd-loader` y un
 controlador (por ejemplo `vulkan-radeon`, `vulkan-intel`, `vulkan-nouveau` o
-`nvidia-utils`), o usa `auto`/`cpu`. Si el arranque tiene éxito, revisa
-`graphics.presentation`: `wl_shm (gpu readback)` significa que el compositor no
+`nvidia-utils`), o usa `auto`/`cpu` ligeros por defecto. Si el arranque tiene
+éxito, revisa `graphics.presentation`: `wl_shm (gpu readback)` significa que el
+compositor no
 tenía un modificador DMA-BUF común, así que los fotogramas se leen de vuelta a la
 CPU para presentarlos.
 

@@ -77,15 +77,17 @@ paru -S lugwall-git     # builds the latest master with cargo
 ```
 
 The package builds the single `lugwall` executable with the live layer-shell
-and GPU backends (`--features live,gpu`) and installs the default templates to
+and GPU features (`--features live,gpu`) and installs the default templates to
 `/usr/share/lugwall/templates/`. `ffmpeg` is a runtime dependency because native
-GIF/video decoding links the FFmpeg libraries. Optional dependencies
-(`hyprland`, a Vulkan loader and a driver such as
-`vulkan-radeon`/`vulkan-intel`/`vulkan-nouveau`) enable workspace-following and
-hardware acceleration; when Vulkan is missing, `auto` falls back to CPU. An
-explicit `graphics.backend = "gpu"` selection fails at startup if Vulkan is
-unavailable. Building from source needs Rust 1.88+, `pkg-config` and the FFmpeg
-development libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`).
+GIF/video decoding opens the FFmpeg libraries lazily with `dlopen` and unloads
+them when playback stops; MP4/MOV/M4V use Lugwall's own sample-table demuxer.
+Optional dependencies (`hyprland`, and a Vulkan loader plus a driver such as
+`vulkan-radeon`/`vulkan-intel`/`vulkan-nouveau`) enable workspace following and
+explicit `graphics.backend = "gpu"` hardware acceleration. `auto` deliberately
+selects the memory-bounded CPU renderer; explicit `gpu` fails at startup if
+Vulkan is unavailable. Building from source needs Rust 1.88+, `pkg-config` and
+the FFmpeg development headers (`libavformat`, `libavcodec`, `libavutil`,
+`libswscale`) for compilation; no FFmpeg library is linked into the binary.
 
 See [Installation](https://ramon-ariel-et12.github.io/Lugwall/getting-started/installation/) for building from source and the
 systemd user unit.
@@ -191,12 +193,12 @@ cargo fmt --all --check
 ```
 
 Requirements: Rust 1.88+, `pkg-config` and the FFmpeg development libraries
-(`libavformat`, `libavcodec`, `libavutil`, `libswscale`) for native GIF/video
-decoding. No system Wayland or Vulkan library is linked at build time:
-`wayland-client` is pure Rust and `ash` loads `libvulkan.so.1` dynamically at
-runtime (a missing loader or GPU makes the GPU backend fall back to CPU in `auto`
-mode). Runtime needs the FFmpeg shared libraries (`ffmpeg` package) for animated
-wallpapers.
+(`libavformat`, `libavcodec`, `libavutil`, `libswscale`) for headers only; the
+shim opens the shared libraries with `dlopen` at runtime. No system Wayland or
+Vulkan library is linked at build time: `wayland-client` is pure Rust and `ash`
+loads `libvulkan.so.1` dynamically at runtime for explicit `gpu`
+(`auto` selects the CPU renderer). Runtime needs the FFmpeg shared libraries
+(`ffmpeg` package) for animated wallpapers.
 
 ### Build the documentation
 

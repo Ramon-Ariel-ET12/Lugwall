@@ -111,11 +111,14 @@ enforces:
     render into a work target and copy into the DMA-BUF presentation buffer;
   - `Frame::Gpu(Texture)` lets the live backend attach a DMA-BUF without CPU
     readback; `readback()` is the fallback for `wl_shm (gpu readback)`. Texture
-    handles are reference-counted (`Arc<TextureInner>`), so active transition
-    snapshots and presentation buffers retain their textures across cache
-    eviction; dropping the last handle frees the GPU resource.
-- `backend::select_graphics` calls `Gpu::new_with_preferred_devices` with DRM
-  devices read from compositor DMA-BUF feedback and filters modifier lists by
+    handles are reference-counted (`Arc<TextureInner>`); active transitions and
+    presentation buffers own their textures while alive and dropping the last
+    handle frees the GPU resource and its budget reservation.
+- `backend::select_graphics` uses the GPU only for an explicit
+  `graphics.backend = "gpu"`; `auto` selects the CPU renderer because loading the
+  Vulkan driver (RADV/LLVM) costs roughly 30 MiB of shared pages before an image
+  is decoded. Explicit GPU selection calls `Gpu::new_with_preferred_devices` with
+  DRM devices read from compositor DMA-BUF feedback and filters modifier lists by
   `GpuInfo::drm_devices`.
 
 ## Tests

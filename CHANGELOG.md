@@ -13,13 +13,16 @@ Version 0.2.3 is in the tree but not tagged yet.
 - Native GIF/video wallpaper decoding through FFmpeg's libraries
   (`libavformat`/`libavcodec`/`libavutil`/`libswscale`) behind the small C shim
   in `crates/lugwall-wallpaper/src/media`: real decoder probing and first frame,
-  natively encoded JPEG posters, bounded per-`(monitor, path)` decoder threads,
-  timestamped immutable BGRA frames, looping and bounded queues. Active
+  a native ISO BMFF sample-table demuxer for MP4/MOV/M4V (no `libavformat`),
+  lazily `dlopen`ed FFmpeg libraries unloaded when the last decoder closes,
+  natively encoded JPEG posters plus ≤160 px palette thumbnails, paced
+  per-`(monitor, path)` decoder threads with a rendezvous channel and
+  frame-consumed acknowledgement, timestamped BGRA frames and looping. Active
   transitions receive live media frames without restarting their clocks;
-  decoders stay alive while referenced by an active transition
-  source/destination or the completed top layer and stop after release.
-  `status.player` is `"native"`; `mpvpaper` and external player processes are
-  removed. New `status.runtime` fields report `playback_paths`,
+  native decoders release their FFmpeg pools while a transition covers the layer
+  and resume if it becomes top again, while runtime entries remain registered
+  through release. `status.player` is `"native"`; `mpvpaper` and external player
+  processes are removed. New `status.runtime` fields report `playback_paths`,
   `playback_frames_decoded`, `playback_frames_presented`,
   `playback_frames_dropped`, `playback_errors` and matching counters.
 - `lugwall-cpu` crate: cover-fit scaling and the complete CPU transition pixel
@@ -44,10 +47,11 @@ Version 0.2.3 is in the tree but not tagged yet.
   diagnostics, lifecycle counters and per-transition
   progress/identity/frame-interval data.
 - Bounded asynchronous media preparation (`PrepService`, two workers, queue cap
-  128) with identity-tagged results and byte-budgeted pending admission, off the
-  paint thread; a transition's source and destination media stay alive across
-  cache eviction. Frame/media caches are bounded by entries and bytes, and
-  cover-fit cache hits skip decoding.
+  128, bounded result channel) with identity-tagged results and byte-budgeted
+  pending admission (24 MiB) off the paint thread. Full-resolution frames are not
+  cached between requests: completed snapshots retain metadata only, active
+  transitions reserve frames against 96 MiB per output, and each transition
+  reuses one full-resolution render target after presentation.
 - Per-output Wayland frame-callback pacing with a 50 ms fallback and non-blocking
   SHM/DMA-BUF slot acquisition with explicit 2 ms retry scheduling; native media
   lifecycle is independent from transitions, with decoder sessions kept while an
@@ -107,10 +111,12 @@ Version 0.2.3 is in the tree but not tagged yet.
   additive `graphics` object reports requested/selected backend, API, device,
   presentation method, capabilities and fallback reason. The human-readable
   status adds a `graphics:` line.
-- CPU fallback remains the reference implementation: `auto` uses GPU only when
-  DMA-BUF presentation is available, a runtime GPU render failure switches the
-  engine back to CPU, and image decoding plus palette extraction stay on shared
-  CPU code so palettes are identical on both backends.
+- `auto` selects the memory-bounded CPU renderer and `wl_shm` presentation
+  because loading a Vulkan driver (RADV/LLVM) maps roughly 30 MiB of shared
+  library pages before any image is decoded; explicit `graphics.backend = "gpu"`
+  remains the hardware Vulkan/DMA-BUF path. A runtime GPU render failure switches
+  the engine back to CPU, and image decoding plus palette extraction stay on
+  shared CPU code so palettes are identical on both backends.
 - CPU/GPU equivalence tests (`gpu_correctness`, `engine_graphics`) covering
   scaling, all effects and directions, easing curves, alpha handling, DMA-BUF
   modifier round-trips and simulated device-loss fallback, plus release
@@ -201,15 +207,21 @@ Version 0.2.3 is in the tree but not tagged yet.
 ### Fixed
 
 - Long-lived daemon memory no longer grows into hundreds of megabytes during
-  ordinary switching, 4K previews or video/GIF playback. Cover-fit scaling is a
-  streaming row resampler with no full-size float intermediate or source copy;
-  native preparation decodes a still once and probes a second frame without a
-  full allocation; frame/media caches are bounded by bytes; active transition
-  frames and pending decoded media are admitted against per-output byte budgets
-  (128 MiB and 64 MiB); and the daemon bounds glibc malloc arenas so freed
-  full-frame buffers are reused. On the reference Hyprland/RADV suite the GPU
-  daemon dropped from 570/572 MiB RSS/peak to 164/164 MiB and the CPU daemon from
-  517/646 MiB to 215/215 MiB.
+  ordinary switching, 4K previews or video/GIF playback. Full-resolution frame
+  caches were removed, completed snapshots keep metadata only, active transitions
+  reserve frames against 96 MiB per output and pending preparation against 24
+  MiB, and cover-fit scaling remains a streaming row resampler. FFmpeg is opened
+  with `dlopen` only on media use, MP4/MOV/M4V avoid `libavformat`, playback
+  keeps one parsed BGRA frame live via a paced rendezvous channel and unloads
+  FFmpeg libraries after the last decoder closes; decoders are suspended during
+  transitions and before preparing an outgoing replacement. The daemon bounds
+  glibc to one arena and pins the mmap/trim thresholds so released frames are
+  unmapped; the release binary uses fat LTO, `opt-level = "s"` and
+  `panic = "abort"`. On Hyprland/RADV the fresh auto/CPU static daemon measures
+  6.7–7.1 MiB RSS (peak ≈22 MiB), continuous 1080p MP4 playback 62.7–63.5 MiB
+  RSS/peak over looping runs, and the full switching/media stress suite peaks at
+  121 MiB (explicit GPU) / 130 MiB (CPU) with zero failed transitions and no
+  growth trend.
 - GPU fallback now clears every reachable GPU snapshot/live frame and drops
   presentation state before switching to CPU, so a failed Vulkan device cannot
   stay pinned; texture drops release budget accounting after device loss,

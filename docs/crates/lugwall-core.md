@@ -19,8 +19,10 @@ other workspace crate and has no engine, Wayland or template logic.
 `Config` contains:
 
 - `wallpaper: WallpaperSection` — `dir: Option<PathBuf>`, `preload_threads`
-  (default 0 = one per CPU), `transition` (default `slide`), `duration_ms`
-  (default 200, clamped to 50..=2000 on load), `easing` (default `ease-out`).
+  (accepted for backwards compatibility; full-frame preloading is disabled so
+  static daemons retain no decoded images), `transition` (default `slide`),
+  `duration_ms` (default 200, clamped to 50..=2000 on load), `easing` (default
+  `ease-out`).
 - `graphics: GraphicsSection` — `backend: GraphicsKind` (`auto` default, `cpu`,
   `gpu`).
 - `palette: PaletteSection` — `scheme` (empty = default), `contrast` (validated
