@@ -92,6 +92,25 @@ the FFmpeg development headers (`libavformat`, `libavcodec`, `libavutil`,
 See [Installation](https://ramon-ariel-et12.github.io/Lugwall/getting-started/installation/) for building from source and the
 systemd user unit.
 
+### Production setup and audit
+
+Use the production setup script to build the selected package, validate the exact
+candidate release binary with the performance audit, then install it and start
+the installed daemon:
+
+```bash
+scripts/setup.sh bin   # published binary package (lugwall-bin)
+scripts/setup.sh git   # upstream master release build (lugwall-git)
+```
+
+The script requires an existing `~/.config/lugwall/config.toml`, never creates
+or overwrites configuration, refuses to install or restart a failing candidate,
+and leaves the validated daemon running only after the audit passes. The audit
+(`python3 scripts/audit/main.py`) runs `./target/release/lugwall` against the
+real configuration and wallpapers; its latest result is the section below.
+See `scripts/audit/README.md` and `AGENTS.md` for the detailed scenarios,
+metrics and deployment contract.
+
 ## Quick start
 
 ```bash
@@ -119,8 +138,8 @@ lugwall template render                     # re-render from palette.json, no im
 ```toml
 [wallpaper]
 transition = "slide"   # slide | fade | zoom | blur | wipe | circle | split | none
-duration_ms = 200
-easing = "ease-out"    # linear | ease-in | ease-out | ease-in-out
+duration_ms = 600
+easing = "ease-in-out" # linear | ease-in | ease-out | ease-in-out
 
 [palette]
 scheme = ""            # "" | vibrant | expressive | neutral | monochrome
@@ -232,6 +251,63 @@ generation, JSON, templates, configuration reads) runs in your process.
 
 IPC: JSON-RPC 2.0 over `$XDG_RUNTIME_DIR/lugwall/lugwall.sock` — see
 [IPC](https://ramon-ariel-et12.github.io/Lugwall/reference/ipc/).
+
+<!-- performance-audit:start -->
+## Production performance audit
+
+**Latest result: PASS** — audit date 2026-12-21 04:26:23 -03; commit `6f9d65070d9b` (dirty tree) (`lugwall 0.2.3`); production binary `/home/ramon-bin/Projects/Lugwall/target/release/lugwall` (lugwall 0.2.3).
+
+Environment: CachyOS, kernel `7.3.9-1-cachyos`, CPU AMD Ryzen 5 5600G with Radeon Graphics, GPU Advanced Micro Devices, Inc. [AMD/ATI] Cezanne [Radeon Vega Series / Radeon Vega Mobile Series] [1002:1638] (rev c9); compositor Hyprland 0.57.2 built from branch v0.57.2 at commit 11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947 clean (VERSION: bump to 0.57.2).; renderer/backend cpu / wl_shm (requested auto); monitors 1 (HDMI-A-1 1920x1080).
+
+Configuration: `/home/ramon-bin/.config/lugwall/config.toml`; static sample(s) 9, animated sample(s) 1; thresholds: static < 10 MiB RSS (10,240 KiB), dynamic < 70 MiB RSS (71,680 KiB).
+
+| Scenario | Status | Key measurements |
+|---|---|---|
+| A. Static | passed | steady peak 7.11 MiB, startup peak 19.67 MiB, idle CPU avg 0.00% |
+| B. Dynamic | passed | playback peak 64.40 MiB, playback CPU avg 20.06%, GPU peak 7.00%, decoder frames +359 |
+| C. Mixed | passed | rapid peak 57.19 MiB, rapid CPU peak 159.72%, rapid GPU peak 13.00% |
+| D. Idle | passed | static idle peak 8.30 MiB, CPU avg 0.00%, GPU avg 0.00% |
+
+### Static wallpaper
+- **Startup / initial loading (transient)**: RSS avg 14.61 MiB, peak 19.67 MiB, min 6.88 MiB, growth 13100 KiB; PSS avg 11.29 MiB, peak 16.26 MiB; USS peak 15.56 MiB; CPU avg 85.10%, peak 110.36%; GPU util avg 0.00%, peak 0.00%; threads max 9; samples 3 over 0.10s
+- **Steady-state static idle**: RSS avg 7.10 MiB, peak 7.11 MiB, min 7.09 MiB, growth 20 KiB; PSS avg 4.59 MiB, peak 4.60 MiB; USS peak 4.57 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 0.07%, peak 2.00%; threads max 12; samples 298 over 14.94s
+- **After static switches**: RSS avg 6.86 MiB, peak 6.86 MiB, min 6.86 MiB, growth 0 KiB; PSS avg 4.35 MiB, peak 4.35 MiB; USS peak 4.32 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 4.77%, peak 10.00%; threads max 12; samples 60 over 2.97s
+
+### Dynamic wallpaper
+- **Initial loading (transient)**: RSS avg 65.73 MiB, peak 88.26 MiB, min 29.55 MiB, growth 60120 KiB; PSS avg 54.96 MiB, peak 80.04 MiB; USS peak 77.77 MiB; CPU avg 59.89%, peak 119.74%; GPU util avg 3.62%, peak 5.00%; threads max 13; samples 8 over 0.35s
+- **Continuous playback (active, not idle)**: RSS avg 63.43 MiB, peak 64.40 MiB, min 54.93 MiB, growth 9704 KiB; PSS avg 48.83 MiB, peak 49.79 MiB; USS peak 47.52 MiB; CPU avg 20.06%, peak 59.89%; GPU util avg 5.09%, peak 7.00%; threads max 13; samples 299 over 14.96s
+- **Playback growth**: first-half avg 63.30 MiB -> second-half avg 63.57 MiB (273.9 KiB); decoded/presented delta 359/359.
+- **After returning to static**: RSS avg 8.14 MiB, peak 8.14 MiB, min 8.14 MiB, growth 0 KiB; PSS avg 5.33 MiB, peak 5.33 MiB; USS peak 5.29 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 2.03%, peak 7.00%; threads max 13; samples 60 over 2.96s
+
+### Mixed workload
+- **Rapid mixed switching**: RSS avg 24.34 MiB, peak 57.19 MiB, min 8.29 MiB, growth 50072 KiB; PSS avg 21.55 MiB, peak 54.38 MiB; USS peak 54.33 MiB; CPU avg 55.60%, peak 159.72%; GPU util avg 10.61%, peak 13.00%; threads max 13; samples 28 over 1.35s
+- **After rapid switching (static cleanup)**: RSS avg 8.30 MiB, peak 8.30 MiB, min 8.30 MiB, growth 0 KiB; PSS avg 5.49 MiB, peak 5.49 MiB; USS peak 5.44 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 2.29%, peak 7.00%; threads max 13; samples 49 over 2.41s
+
+### Idle behavior
+- **Final static idle**: RSS avg 8.30 MiB, peak 8.30 MiB, min 8.30 MiB, growth 0 KiB; PSS avg 5.49 MiB, peak 5.49 MiB; USS peak 5.44 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 0.00%, peak 0.00%; threads max 13; samples 199 over 9.95s
+- Dynamic steady-state is continuous decoding/rendering (reported above as active playback, not idle).
+
+### Thresholds
+- Static steady-state peak RSS: 7.11 MiB — PASS (< 10 MiB).
+- Dynamic playback steady-state peak RSS: 64.40 MiB — PASS (< 70 MiB).
+- Transient startup/transition peaks are reported separately above and are not hidden; averages are never used for the threshold decision.
+
+### Skips, unavailable metrics and caveats
+- **Skipped scenarios**: none.
+- **Skipped sub-scenario**: dynamic: dynamic->dynamic switch skipped: only one existing animated wallpaper is configured for this monitor.
+- **Skipped sub-scenario**: mixed: dynamic->dynamic switch skipped: only one animated wallpaper is configured for this monitor.
+- **Skipped sub-scenario**: mixed: Multi-monitor scenario skipped: only one monitor is active in this session.
+- static: Static startup peak is a transient initial-loading peak; steady-state and post-switch idle windows are the acceptance basis (both reported).
+- dynamic: Continuous dynamic playback is an active decoding/rendering state, not idle; it is reported separately from static idle.
+- dynamic: The daemon is left on the dynamic wallpaper after this scenario; the mixed scenario switches back before idle measurement.
+- idle: Dynamic playback steady-state was measured in scenario B as active playback; this idle window is static (no decoder/render work).
+- RSS is the threshold metric from /proc/<pid>/status; PSS/USS from smaps_rollup are reported separately. Wayland compositor-shared buffers are not daemon RSS.
+- Static startup/initial-loading and transition peaks are reported separately from steady-state windows and are not silently excluded.
+- Dynamic continuous playback is an active decoding/rendering state, not idle; the idle scenario is measured on a static wallpaper after decoder release.
+- GPU utilization/VRAM telemetry is host/system-wide when sampled from sysfs or vendor tools and may include other desktop clients; absent telemetry is reported unavailable, never zero.
+- The audit runs the production binary against the real configuration and wallpapers, uses temporary in-memory data only, restores the original workspace, and does not create permanent report files.
+- Audit duration 60.96s; final daemon state: running (PID 60166, binary /home/ramon-bin/Projects/Lugwall/target/release/lugwall).
+<!-- performance-audit:end -->
 
 ## Inspiration and acknowledgments
 

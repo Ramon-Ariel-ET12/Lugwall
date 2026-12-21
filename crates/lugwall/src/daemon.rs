@@ -84,6 +84,8 @@ pub struct Daemon {
     shutdown_started: AtomicBool,
     /// The shutdown side effects (players, final event, accept wake-up) ran.
     shutdown_done: AtomicBool,
+    /// Serializes runtime animation changes with their config persistence.
+    animation_lock: Mutex<()>,
 }
 
 impl Daemon {
@@ -114,6 +116,7 @@ impl Daemon {
             shutdown_cv: Condvar::new(),
             shutdown_started: AtomicBool::new(false),
             shutdown_done: AtomicBool::new(false),
+            animation_lock: Mutex::new(()),
         }))
     }
 

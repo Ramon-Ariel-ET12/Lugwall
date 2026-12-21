@@ -33,8 +33,8 @@ ese override se muestra con origen `default` o `file:…` en lugar de `env`.
 preload_threads = 0                       # aceptado por compatibilidad; precarga de píxeles desactivada
 transition = "slide"                      # slide | fade | zoom | blur | wipe | circle | split | none
                                            # none acepta el alias cut
-duration_ms = 200                         # 50..2000 ms
-easing = "ease-out"                       # linear | ease-in | ease-out | ease-in-out
+duration_ms = 600                         # 50..2000 ms
+easing = "ease-in-out"                    # linear | ease-in | ease-out | ease-in-out
 
 [graphics]
 backend = "auto"                          # auto | cpu | gpu
@@ -75,6 +75,7 @@ Un `lugwall theme set dark|light` explícito (servido por el demonio) sobrescrib
 | `LUGWALL_CONFIG` | Ruta del archivo de configuración. |
 | `LUGWALL_TRANSITION` | `slide` \| `fade` \| `zoom` \| `blur` \| `wipe` \| `circle` \| `split` \| `none` (alias `cut`). |
 | `LUGWALL_EASING` | `linear` \| `ease-in` \| `ease-out` \| `ease-in-out`. |
+| `LUGWALL_DURATION_MS` | Duración visible de la animación en milisegundos, entero `50`..`2000`. |
 | `LUGWALL_GRAPHICS_BACKEND` | `auto` \| `cpu` \| `gpu`. |
 | `LUGWALL_VARIANT_MODE` | `auto` \| `dark` \| `light`. |
 | `LUGWALL_WALLPAPER_DIR` | Directorio de fondos. |
@@ -94,13 +95,18 @@ animación después de que el espacio cambió, así que la paleta debe regenerar
 `lugwall palette generate`, que escribe el JSON y las plantillas sin pintar.
 
 `easing` se aplica al progreso normalizado antes de que cualquier efecto renderice
-un fotograma. `ease-out` (por defecto) es la curva cúbica de salida que usaban las
-versiones anteriores; `ease-in-out` es simétrica y `linear` desactiva la curva.
+un fotograma. Por defecto es la curva cúbica simétrica `ease-in-out`; `ease-out`
+conserva la curva de salida de versiones anteriores, `ease-in` acelera y `linear`
+desactiva la curva. Los valores explícitos de `easing`/`duration_ms` ya presentes
+en `config.toml` se conservan.
 
 `duration_ms` controla solo la línea temporal de la animación; la preparación
-del efecto y el envío síncrono al backend añaden latencia de finalización.
-Consulta [Transiciones](../../guides/wallpapers/#transiciones) para el modelo de
-tiempos.
+del efecto y el envío síncrono al backend añaden latencia de finalización. El
+valor por defecto es `600 ms` para que cada efecto y curva sigan siendo visibles
+al navegar entre espacios. `wallpaper.transition` en tiempo de ejecución persiste
+`transition`, `easing` y `duration_ms` en `config.toml` de forma atómica,
+conservando comentarios y claves no relacionadas. Consulta
+[Transiciones](../../guides/wallpapers/#transiciones) para el modelo de tiempos.
 
 `graphics.backend` elige el renderizado y la presentación del fondo:
 

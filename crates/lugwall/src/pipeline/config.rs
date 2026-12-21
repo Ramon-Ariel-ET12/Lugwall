@@ -142,6 +142,28 @@ pub(crate) fn easing_for(kind: EasingKind) -> Easing {
     }
 }
 
+pub(crate) fn transition_kind_for(effect: Effect) -> TransitionKind {
+    match effect {
+        Effect::Slide => TransitionKind::Slide,
+        Effect::Fade => TransitionKind::Fade,
+        Effect::Cut => TransitionKind::None,
+        Effect::Zoom => TransitionKind::Zoom,
+        Effect::Blur => TransitionKind::Blur,
+        Effect::Wipe => TransitionKind::Wipe,
+        Effect::Circle => TransitionKind::Circle,
+        Effect::Split => TransitionKind::Split,
+    }
+}
+
+pub(crate) fn easing_kind_for(easing: Easing) -> EasingKind {
+    match easing {
+        Easing::Linear => EasingKind::Linear,
+        Easing::EaseIn => EasingKind::EaseIn,
+        Easing::EaseOut => EasingKind::EaseOut,
+        Easing::EaseInOut => EasingKind::EaseInOut,
+    }
+}
+
 pub(crate) fn discover_monitors(engine: &Engine) -> Vec<String> {
     let mut out = engine.monitors();
     if let Ok(live) = lugwall_wallpaper::monitor::discover() {

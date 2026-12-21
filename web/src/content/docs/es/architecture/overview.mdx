@@ -30,10 +30,12 @@ instantáneas inmutables etiquetadas con secuencia; por salida, las peticiones s
 admiten en orden de evento aunque la preparación asíncrona de medios termine en
 otro orden. Las transiciones iniciadas tienen relojes independientes por tiempo
 transcurrido, instantáneas inmutables de origen/destino y ciclos explícitos
-`Created → Running → Completed → Released`: varias pueden correr a la vez en una
-salida (límite de 16 activas y presupuesto de 96 MiB de fotogramas activos, 64
-pendientes y 24 MiB de medios preparados) y un evento nuevo nunca cancela,
-reinicia ni sobrescribe una animación anterior. Un compositor determinista por
+`Created → Running → Completed → Released`. Los eventos de espacio son
+último-gana: un cambio nuevo sustituye las transiciones de espacio pendientes o
+en curso de esa salida (liberando sus recursos), mientras los sets explícitos,
+vistas previas, arranque y reafirmaciones conservan ciclos independientes. El
+trabajo general está acotado a 16 activas y un presupuesto de 96 MiB de
+fotogramas activos, 64 pendientes y 24 MiB de medios preparados. Un compositor determinista por
 salida ordena capas opacas de pantalla completa por secuencia, presenta un único
 fotograma coherente por llamada de fotograma disponible y mantiene autoritativo
 el destino completado más reciente para que una finalización antigua tardía no
@@ -48,11 +50,13 @@ fondos GIF/vídeo se decodifican nativamente con FFmpeg cargado perezosamente
 (demuxer nativo MP4/MOV/M4V; `libavformat` solo para otros contenedores) en hilos
 marcados por tiempo por `(monitor, ruta)` que mantienen un solo fotograma BGRA
 vivo mediante un canal de encuentro y un acuse de fotograma consumido. Los
-decodificadores se suspenden mientras una transición cubre la capa y las
-bibliotecas se descargan al cerrarse el último decodificador, así que el medio
-saliente conserva su registro de ejecución sin retener grandes reservas de
-fotogramas. Un fotograma decodificado tardío nunca bloquea los relojes de
-transición; el último fotograma válido permanece visible.
+decodificadores siguen activos mientras transiciones activas referencian su
+origen/destino (los fotogramas en vivo siguen alimentando la transición), se
+detienen al liberarse la última referencia y un recolector acotado une sus
+hilos; las bibliotecas FFmpeg se descargan al cerrarse el último decodificador.
+Un fotograma decodificado tardío nunca bloquea los relojes de transición; el
+último fotograma válido permanece visible y los errores del decodificador o de
+presentación quedan en diagnósticos.
 
 El renderizado y la presentación están separados detrás de
 `render::FrameRenderer`. La implementación CPU (`CpuRenderer` sobre `lugwall-cpu`)
@@ -108,11 +112,14 @@ que los colores del espacio visible sean los publicados.
 Dentro del demonio, un hilo de pintado dedicado posee el único bucle de
 presentación del motor, mientras un trabajador separado atiende trabajos RPC y
 cadenas de paleta/plantillas y un hilo de sincronización de tema actualiza los
-colores del último espacio confirmado. El observador envía los eventos de espacio
-directamente al motor en lugar de esperar detrás del trabajo de paleta. Las
-peticiones explícitas concurrentes `wallpaper.set` se agrupan en cola, pero las
-transiciones de espacio ya iniciadas nunca se cancelan; un renderizado lento de
-paleta o un hook nunca bloquea los fotogramas de animación.
+colores del último espacio confirmado del monitor enfocado. Un hilo de cambios
+dedicado vacía el buzón del observador y envía peticiones de espacio con
+asignación atómica de secuencia; los eventos nuevos sustituyen las transiciones
+de espacio anteriores (último-gana). Los avisos de tema se agrupan al último y
+una generación obsoleta de paleta nunca se publica; `palette.json` global sigue
+al monitor enfocado. Las peticiones explícitas concurrentes `wallpaper.set` se
+agrupan en cola y un renderizado lento de paleta o un hook nunca bloquea los
+fotogramas de animación.
 
 ## Ciclo de vida del demonio
 

@@ -8,7 +8,7 @@ other workspace crate and has no engine, Wayland or template logic.
 
 | Module | Contents |
 |---|---|
-| `config.rs` | `Config` and section structs, enums, validation, environment overrides, `effective_view` for `config get`. |
+| `config.rs` | `Config` and section structs, enums, validation, environment overrides, `effective_view` for `config get`, atomic `persist_wallpaper_animation` (TOML document edit preserving comments/unrelated keys). |
 | `paths.rs` | XDG path helpers (`config_dir`, `config_path`, `cache_dir`, `palette_cache_dir`, `palette_json_path`, `state_path`, `wallpapers_dir`, `user_templates_dir`, `system_template_dirs`), `expand_home_path`, `resolve_path`. |
 | `render.rs` | Shared rendering contract: `Effect`, `Easing`, `Direction`, `TransitionSpec`, `direction_for`, `ease`, `MAX_FRAME_PIXELS`, `checked_frame_bytes`. Backends implement pixels; they never redefine these types. |
 | `media.rs` | Extension hints `MediaKind::{Image, Gif, Video}`, `media_kind`, `is_animated_media`; used when no native decoder probe is available and by the palette engine's direct video sampling. |
@@ -21,8 +21,8 @@ other workspace crate and has no engine, Wayland or template logic.
 - `wallpaper: WallpaperSection` — `dir: Option<PathBuf>`, `preload_threads`
   (accepted for backwards compatibility; full-frame preloading is disabled so
   static daemons retain no decoded images), `transition` (default `slide`),
-  `duration_ms` (default 200, clamped to 50..=2000 on load), `easing` (default
-  `ease-out`).
+  `duration_ms` (default 600, clamped to 50..=2000 on load with a warning when
+  clamped, `LUGWALL_DURATION_MS` override), `easing` (default `ease-in-out`).
 - `graphics: GraphicsSection` — `backend: GraphicsKind` (`auto` default, `cpu`,
   `gpu`).
 - `palette: PaletteSection` — `scheme` (empty = default), `contrast` (validated
@@ -36,9 +36,13 @@ other workspace crate and has no engine, Wayland or template logic.
   resolution.
 
 `Config::load(path)` returns defaults when the file is missing, parses TOML
-(unknown keys ignored), clamps `duration_ms`, normalizes paths once, applies
-environment overrides and validates. `Config::load_default()` uses
-`paths::config_path()`.
+(unknown keys ignored), clamps `duration_ms` (reporting a warning when out of
+range), normalizes paths once, applies environment overrides and validates.
+`Config::load_default()` uses `paths::config_path()`.
+`Config::persist_wallpaper_animation(path, transition, duration_ms, easing)`
+edits the existing TOML document in place (preserving comments, formatting and
+unrelated keys) and atomically renames a sibling temporary file; it creates a
+missing file with only `[wallpaper]`.
 
 ### Validation
 

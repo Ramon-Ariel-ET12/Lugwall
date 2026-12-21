@@ -19,6 +19,7 @@ part of the published site or the packaged documentation.
 | `crates/lugwall` | Application layer: CLI, daemon, JSON-RPC IPC, pipeline worker, durable state, glue between the two engines. |
 | `assets/templates/` | 17 default template examples installed to `/usr/share/lugwall/templates/`. |
 | `packaging/` | AUR `lugwall-bin` and `lugwall-git` PKGBUILDs, systemd user unit, `config.toml.example`, release script. |
+| `scripts/` | `memory_regression.py` strict live memory/playback gates; `setup_lugwall_git.sh` local working-tree package build/install/start. |
 | `web/` | Release documentation website (Astro + Starlight, EN/ES). |
 | `docs/` | This source-code documentation, including [fix records](fixes/concurrent-transitions-and-native-media.md). |
 
@@ -52,7 +53,7 @@ See [Architecture](architecture.md) for the runtime flow and threading model.
 - [Crate: lugwall-colors](crates/lugwall-colors.md) — extraction, palettes, cache, templates.
 - [Crate: lugwall](crates/lugwall.md) — CLI, daemon, IPC, pipeline, state.
 - [Invariants](invariants.md) — behavior that must not regress when changing code.
-- [Testing](testing.md) — test layout, fixtures, hardware-gated tests, benchmarks.
+- [Testing](testing.md) — test layout, fixtures, hardware-gated tests, benchmarks, strict live memory regression and local package installation.
 - [Extending](extending.md) — recipes for adding config keys, effects, filters, IPC methods and templates.
 
 ## Build and test

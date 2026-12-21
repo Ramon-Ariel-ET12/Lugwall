@@ -81,7 +81,15 @@ fn palette_mode_accepts_documented_auto() {
 
 #[test]
 fn transition_args_accept_name_and_easing() {
-    let cli = parse(&["wallpaper", "transition", "zoom", "--easing", "linear"]);
+    let cli = parse(&[
+        "wallpaper",
+        "transition",
+        "zoom",
+        "--easing",
+        "linear",
+        "--duration-ms",
+        "1000",
+    ]);
     let Command::Wallpaper(w) = cli.cmd else {
         panic!("not a wallpaper command");
     };
@@ -90,6 +98,16 @@ fn transition_args_accept_name_and_easing() {
     };
     assert_eq!(a.name.as_deref(), Some("zoom"));
     assert_eq!(a.easing.as_deref(), Some("linear"));
+    assert_eq!(a.duration_ms, Some(1000));
+
+    let cli = parse(&["wallpaper", "transition", "--duration", "800"]);
+    let Command::Wallpaper(w) = cli.cmd else {
+        panic!("not a wallpaper command");
+    };
+    let WallpaperSub::Transition(a) = w.cmd else {
+        panic!("not a transition command");
+    };
+    assert_eq!(a.duration_ms, Some(800));
 
     let cli = parse(&["wallpaper", "transition"]);
     let Command::Wallpaper(w) = cli.cmd else {
@@ -100,6 +118,7 @@ fn transition_args_accept_name_and_easing() {
     };
     assert!(a.name.is_none());
     assert!(a.easing.is_none());
+    assert!(a.duration_ms.is_none());
 }
 
 #[test]

@@ -135,6 +135,7 @@ struct RecordingBackend {
     present_calls: AtomicUsize,
     backpressure_every: AtomicUsize,
     blocked: std::sync::atomic::AtomicBool,
+    present_delay_ms: AtomicUsize,
 }
 
 impl RecordingBackend {
@@ -144,6 +145,10 @@ impl RecordingBackend {
 
     fn set_blocked(&self, blocked: bool) {
         self.blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    fn set_present_delay_ms(&self, delay_ms: usize) {
+        self.present_delay_ms.store(delay_ms, Ordering::SeqCst);
     }
 
     fn frames_for(&self, monitor: &str) -> Vec<Presentation> {
@@ -190,6 +195,10 @@ impl SurfaceBackend for RecordingBackend {
         width: u32,
         height: u32,
     ) -> Result<(), RenderError> {
+        let delay = self.present_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay as u64));
+        }
         let n = self.present_calls.fetch_add(1, Ordering::SeqCst) + 1;
         let every = self.backpressure_every.load(Ordering::SeqCst);
         if every > 0 && n.is_multiple_of(every) {

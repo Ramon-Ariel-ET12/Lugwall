@@ -28,7 +28,8 @@ impl Engine {
             persist_assignment: false,
             received_at: Some(event.received_at),
         };
-        self.submit_request(request).map(Some)
+        let sequence = self.submit_request(request)?;
+        Ok(Some(sequence))
     }
 
     /// Submit an explicit set/preview/startup/reassert request asynchronously.
@@ -83,6 +84,10 @@ impl Engine {
         if is_animated(&request.path) && !self.player.available() {
             return Err(EngineError::Player(player::PlayerError::Missing));
         }
+        // Allocate and insert under one lock: allocating a sequence and then
+        // inserting it later let a fast concurrent submitter take a higher
+        // sequence first, turning the earlier request into a stale regression.
+        let _submit = locks::lock(&self.submit_lock);
         request.sequence_id = self.reserve_sequence(request.sequence_id);
         if request.workspace_id.is_none() {
             request.workspace_id = request
@@ -95,23 +100,11 @@ impl Engine {
         let handle = self.output_handle(&request.output_id);
         let sequence_id = request.sequence_id;
         let output_id = request.output_id.clone();
-        // Suspend an outgoing animated layer as soon as a different wallpaper
-        // request is accepted, before preparation allocates the next image.
-        // The runtime stays registered (and NullPlayer/test hooks are no-ops),
-        // while the native decoder releases its FFmpeg frame pool in time.
-        let outgoing_animated = {
-            let out = locks::lock(&handle);
-            out.completed_top
-                .as_ref()
-                .filter(|layer| layer.snapshot.animated)
-                .map(|layer| layer.snapshot.path.clone())
-                .filter(|path| path != &request.path)
-        };
-        if let Some(path) = outgoing_animated {
-            self.player.suspend(&output_id, &path);
-        }
+        let received_at = request.received_at.unwrap_or_else(Instant::now);
         // Every request prepares its media asynchronously; there is no
-        // persistent full-frame cache to short-circuit or retain.
+        // persistent full-frame cache to short-circuit or retain. A decoder
+        // for an outgoing animated layer stays alive until no active transition
+        // or completed top layer references it (reconcile_playback stops it).
         {
             let mut out = locks::lock(&handle);
             if sequence_id <= out.last_received_sequence {
@@ -146,6 +139,10 @@ impl Engine {
                     prep_bytes: 0,
                     prepared_bytes: 0,
                     deferred_hint: 0,
+                    received_at,
+                    prep_started_at: None,
+                    prep_finished_at: None,
+                    prep_duration: None,
                 },
             );
             drop(out);
@@ -164,5 +161,90 @@ impl Engine {
         }
         self.notify_wake();
         Ok(sequence_id)
+    }
+
+    /// Latest-request-wins for daemon workspace events: cancel pending and
+    /// running workspace transitions older than `keep_sequence` on one output.
+    /// Other kinds (explicit sets, previews, startup/reassert cuts) are never
+    /// superseded. Resources are dropped here; the next paint step also
+    /// reconciles any playback sessions that lost their last reference.
+    pub fn supersede_workspace_requests(&self, output_id: &str, keep_sequence: u64) -> usize {
+        let Some(handle) = self.get_output_handle(output_id) else {
+            return 0;
+        };
+        let (removed_pending, removed_active) = {
+            let mut out = locks::lock(&handle);
+            out.workspace_floor = out.workspace_floor.max(keep_sequence);
+            let stale_pending: Vec<u64> = out
+                .pending
+                .iter()
+                .filter(|(seq, p)| {
+                    **seq < keep_sequence && p.request.kind == RequestKind::Workspace
+                })
+                .map(|(seq, _)| *seq)
+                .collect();
+            let removed_pending: Vec<PendingRequest> = stale_pending
+                .into_iter()
+                .filter_map(|seq| out.remove_pending(seq))
+                .collect();
+            let mut removed_active = Vec::new();
+            let mut keep = Vec::with_capacity(out.active.len());
+            for t in out.active.drain(..) {
+                if t.request_kind == RequestKind::Workspace && t.sequence_id < keep_sequence {
+                    removed_active.push(t);
+                } else {
+                    keep.push(t);
+                }
+            }
+            out.active = keep;
+            out.active.sort_by_key(|t| t.sequence_id);
+            if !removed_active.is_empty() {
+                // The screen is still showing the previous committed layer;
+                // the next transition must animate from that, not from an
+                // obsolete intermediate destination that never reached it.
+                out.latest_destination = out.completed_top.as_ref().map(|l| l.snapshot.metadata());
+            }
+            (removed_pending, removed_active)
+        };
+        let superseded = removed_pending.len() + removed_active.len();
+        for pending in removed_pending {
+            self.record_result(RequestResult {
+                sequence_id: pending.request.sequence_id,
+                output_id: output_id.to_string(),
+                workspace: pending.request.workspace.clone(),
+                workspace_id: pending.request.workspace_id,
+                path: pending.request.path.clone(),
+                state: RequestState::Prepared,
+                outcome: None,
+                error: None,
+                kind: pending.request.kind,
+            });
+        }
+        for t in removed_active {
+            self.record_result(RequestResult {
+                sequence_id: t.sequence_id,
+                output_id: output_id.to_string(),
+                workspace: t.destination.workspace.clone(),
+                workspace_id: t.destination.workspace_id,
+                path: t.destination.path.clone(),
+                state: RequestState::Completed,
+                outcome: Some(SetOutcome {
+                    monitor: t.output_id.clone(),
+                    workspace: t.destination.workspace.clone().unwrap_or_default(),
+                    path: PathBuf::from(&t.destination.path),
+                    animated: t.destination.animated,
+                    palette_path: t.destination.palette_path.clone(),
+                }),
+                error: None,
+                kind: t.request_kind,
+            });
+            let mut counters = locks::lock(&self.counters);
+            counters.completed_transitions += 1;
+            counters.released_transitions += 1;
+        }
+        if superseded > 0 {
+            self.notify_wake();
+        }
+        superseded
     }
 }

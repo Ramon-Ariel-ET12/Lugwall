@@ -45,17 +45,17 @@ full-frame buffers are unmapped instead of retained in per-worker arenas.
 
 | Crate | Where | What it covers |
 |---|---|---|
-| `lugwall-core` | `src/config.rs`, `src/paths.rs`, `src/media.rs`, `src/render.rs` module tests | Config defaults/validation/env overrides/provenance, path resolution/fallbacks, media hints, shared effect/easing names, direction and frame limits. |
-| `lugwall-cpu` | `src/lib.rs`, `src/transition_tests.rs` module tests | Streaming cover-fit parity against the reference resampler, all effect endpoints/midpoints, slide/wipe/split/circle/zoom/blur semantics, exact circle integer mask, blank/tiny frames. |
+| `lugwall-core` | `src/config.rs`, `src/paths.rs`, `src/media.rs`, `src/render.rs` module tests | Config defaults (600 ms / ease-in-out) / validation / explicit-value preservation / env overrides / provenance / atomic animation persistence, path resolution/fallbacks, media hints, shared effect/easing names, easing curve exactness/monotonicity/distinctness, direction and frame limits. |
+| `lugwall-cpu` | `src/lib.rs`, `src/transition_tests.rs` module tests | Streaming cover-fit parity against the reference resampler, all effect endpoints/quarter-points, pairwise effect distinctness at intermediate progress, each easing changing every animated effect, slide/wipe/split/circle/zoom/blur semantics, exact circle integer mask, blank/tiny frames. |
 | `lugwall-colors` | Module tests in `rgb`, `extract`, `scheme`, `palette`, `cache`, `template/*` | Parsing/HSL/contrast/mix, source sampling and limits, variant ordering and readability, palette JSON round-trip, cache invalidation, template context/filters/strict errors/hooks/quoting/transaction rollback/roll-forward, catalog precedence/seed/restore. |
 | `lugwall-colors` | `tests/shipped_templates.rs` | Renders every file in `assets/templates/`, checks no unsubstituted keywords/color presence, validates `palette.json`, renders the full configured set through the catalog and tests seeding. |
 | `lugwall-wallpaper` | Module tests in `lib`, `engine_*`, `scene`, `prep`, `media`, `assign`, `decode`, `transition`, `pacing`, `player`, `watch`, `monitor`, `live/*`, `render`, `backend`; `src/tests/{concurrency,lifecycle,media,memory}.rs` | Assignment validation/atomicity, native decoder fixtures/probe/poster, decode caps/cover-fit, scheduler timing, watcher parsing/backoff, monitor JSON parsing, live slot/callback/sync bookkeeping. `src/tests/concurrency.rs` holds the mandatory deterministic concurrency suite A–I (4→3→4, rapid 1..7 overlap, independent clocks, reverse preparation completion, repeated A/B/A/B/A integrity, occluded and exposed transition frame rendering with rendered/composited/occluded/presented counters, mixed image/GIF/video decoder ownership, presentation backpressure not stopping clocks, multi-monitor isolation, deterministic stress with scripted backpressure, and scripted live-media frame delivery with deferred decoder release). `lifecycle.rs`, `media.rs` and `memory.rs` add native GIF/video pipeline tests, release/no-cache behavior, replaced-file redecoding, active-frame byte admission and deferred pending preparation budgets; media tests cover the native MP4 sample table parser, rewind timelines, palette thumbnails and single-frame first-frame decoding. |
 | `lugwall-wallpaper` | `tests/engine_graphics.rs` | Headless GPU paint path, multi-monitor CPU paints, CPU fallback after simulated GPU failures. |
 | `lugwall-wallpaper` | `tests/fallback_selection.rs` | CPU/GPU/auto backend selection rules and fallback reasons without requiring a display. |
-| `lugwall-wallpaper` | `tests/gpu_correctness.rs` (hardware-gated) | CPU reference vs GPU scaling (Lanczos3/Triangle/crop/odd sizes/1080p), all transition effects/directions, easing curves, alpha, exact endpoints and circle masks; tolerances at most one 8-bit level (MAE < 0.5 scaling, < 0.05 transitions), identical palettes because extraction is CPU. |
+| `lugwall-wallpaper` | `tests/gpu_correctness.rs` (hardware-gated) | CPU reference vs GPU scaling (Lanczos3/Triangle/crop/odd sizes/1080p), all transition effects/directions/easings at 0/0.25/0.5/0.75/1, easing curves, alpha, exact endpoints and circle masks; tolerances at most one 8-bit level (MAE < 0.5 scaling, < 0.05 transitions), identical palettes because extraction is CPU. |
 | `lugwall-gpu` | `tests/smoke.rs` + `src/vk/tests.rs` module tests | Vulkan loader/device selection, invalid inputs, modifier export/round-trip, cross-device/aliased textures, readback, resource lifecycle, allocation-budget release, in-place transition frame updates and device-loss error handling; skips without hardware. |
 | `lugwall` | Module tests in `cli` (`cli/tests.rs`, `cli/commands.rs`), `ipc` (`ipc/tests.rs`), `pipeline` (`pipeline/{runtime,chains,config}.rs`), `daemon` (`daemon/{rpc,process,tests}.rs`), `state`, `app` | Clap parsing/exit codes, IPC framing/limits/event ordering/reaping/startup lock, pipeline drain/coalescing/supersession, state corruption/update, startup arg parsing, config glue. |
-| `lugwall` | `tests/integration.rs` + `tests/integration/{daemon,cli,workspace}.rs` | Real daemon and CLI flows in sandboxed temp roots: set/batch, events, variant override, reload, restart, workspace attribution, rapid overlapping workspace events with final theme sync, cache, template actions, shutdown. |
+| `lugwall` | `tests/integration.rs` + `tests/integration/{daemon,cli,workspace}.rs` | Real daemon and CLI flows in sandboxed temp roots: set/batch, events, variant override, reload, restart, workspace attribution, rapid workspace events with latest-wins supersession and final theme sync, `wallpaper.transition` validation/atomic config persistence across restart, cache, template actions, shutdown. |
 
 ## CI checks
 
@@ -135,40 +135,141 @@ Template output updates must follow the final committed workspace.
 (including rendered and presented frame counts and max frame interval), not
 per-frame logging.
 
-Latest verification on Hyprland 0.57.2 / HDMI-A-1 with runtime `circle` +
-`linear` 200 ms transitions on the default `auto`/CPU path (`selected: cpu`,
-`presentation: wl_shm`): a `4 → 3 → 4` burst ran 3 concurrent transitions
-(counters cumulative: 8 started = completed = released, 0 failed, 3 occluded / 9
-composited frames) and settled on workspace 4; a 50 ms `1 → … → 7` burst ran up
-to 4 concurrent transitions (17 started = completed = released, 0 failed, 11
-occluded / 20 composited frames) and settled on workspace 7. A workspace
-assigned a real MP4 produced increasing `playback_frames_decoded` and
-`playback_frames_presented` (40/40 during the check) with zero
-`playback_errors`, two `grim` screenshots 0.15 s apart differed, no
-`mpvpaper`/`ffmpeg` children existed, and the decoder stopped after switching
-away (daemon 63.9 MiB while playing, 16.0 MiB after stop, 9 threads). The
-CPU-only `--features live` build, release `live,gpu` build and all-features
-CPU/GPU tests all pass.
+Latest verification on Hyprland 0.57.2 / HDMI-A-1 with the default `auto`/CPU
+path (`selected: cpu`, `presentation: wl_shm`): live workspace transitions
+reported the first presented frame at progress `0.0` in `running` state and
+completed with the full configured duration (`visible=700.9–715.0ms` for 700 ms
+and `visible=1002.0–1025ms` for 1000 ms; frame scheduler quantization is added,
+never subtracted from the animation clock). A 1000 ms transition kept the same
+sequence active through every status poll with no re-assert or cut overlapping
+it. Diagnostics never show a false active gap while a frame is rendering or
+being presented: the in-flight transition is included in
+`active_transitions`. During an animated switch, playback frames kept decoding
+while the transition was active, then `playback_frames_presented` increased
+once the animated path became top; two `grim` screenshots of the playing video
+differed, no `mpvpaper`/`ffmpeg` children existed, and switching to static kept
+the outgoing decoder in `playback_paths` during all transition samples and
+removed it after release.
 
-Final memory verification used the isolated-daemon suite on Hyprland 0.57.2 /
-HDMI-A-1 1920×1080: fresh startup, 10 sequential still previews, five rapid
-workspace bursts, all effects, 4K/1440p previews, three MP4 and two GIF playback
-cycles, then a 15 s switching loop. The strict static and animated checks sample
-an isolated fresh daemon after startup/settle:
+Reproducible live regression script (isolated daemon, generates a 1920×1080
+MP4 fixture or accepts `--video /path/to/real-1080p.mp4`, calls `hyprctl`
+workspace switches, continuously samples `/proc/<pid>` memory and enforces the
+strict binary-MiB gates). Stop the installed daemon first: the script refuses to
+run while another `lugwall __daemon` process exists, so duplicate instances can
+never be measured accidentally.
 
-- **Static, auto/CPU:** 6.7–7.1 MiB steady RSS across runs (target < 10 MiB), peak ≈22 MiB
-  during the initial 1080p decode.
-- **Animated MP4, auto/CPU:** 62.7–63.5 MiB steady RSS and peak 63.5 MiB over a
-  15 s playback run that loops twice (target < 70 MiB); 422 frames decoded, 422
-  presented, 0 errors, zero `mpvpaper`/`ffmpeg` children, `threads ≈ 9`.
-- **CPU playback then stop:** FFmpeg libraries unload when the last decoder
-  closes; the daemon drops from ≈63 MiB to ≈15–27 MiB depending on palette/template
-  work (some transitive shared-library/allocator pages stay mapped), and a fresh
-  static startup is 6.7–7.1 MiB.
-- **Full suite:** peak RSS dropped from 572 MiB (GPU) / 646 MiB (CPU) to
-  121 MiB (explicit GPU) / 130 MiB (CPU) during rapid-transition stress, with
-  stress-settled CPU at ≈47 MiB while the final queue drains and no failed
-  transitions. GPU explicit mode remains opt-in; `auto` selects CPU.
+```bash
+lugwall daemon stop
+python3 scripts/memory_regression.py \
+  --binary target/release/lugwall \
+  --static-seconds 30 --animated-seconds 10 --idle-seconds 30 \
+  --json-out /tmp/lugwall-memory.json
+```
+
+Use `--video /path/to/1920x1080.mp4` to exercise a real user video wallpaper in
+place of the generated test video, and `--binary /usr/bin/lugwall` to validate
+the installed package binary directly. `--keep` preserves the temporary config,
+fixtures, log and daemon environment. The script always enforces
+`STATIC_RSS_MIB < 10` and `ANIMATED_RSS_MIB < 70` (binary MiB, strict `<`), and
+returns nonzero on any failure. Full JSON includes every memory sample, PSS/USS/
+anon/file totals, `/proc/<pid>/maps` FFmpeg/Vulkan/LLVM RSS, Wayland/GPU pool
+bytes, threads, children, screen hashes, playback stats, per-daemon PID/exe/
+cmdline identity and the five gates (`STATIC_RSS_MIB`, `ANIMATED_RSS_MIB`,
+`REAL_PLAYBACK`, `RESOURCE_CLEANUP`, `DAEMON_UNIQUE`).
+
+Build and install the corrected package from the exact local working tree
+(including uncommitted fixes), stop the old daemon, start the installed one via
+the compositor-compatible launcher, and verify package ownership/executable/PID
+with:
+
+```bash
+scripts/setup_lugwall_git.sh
+```
+
+The script snapshots tracked and untracked source files (respecting
+`.gitignore`, excluding `target/`), pins a `.dirty` package version when the
+working tree is not clean, runs the repository PKGBUILD's `build`/`check`/
+`package` phases in a temporary makepkg directory, installs the resulting
+`lugwall-git` package with pacman, and reports the installed version, PID,
+executable path and memory. It never modifies `~/.config/lugwall` or your
+wallpaper files, and leaves the direct audit binary at `target/release/lugwall`
+untouched. It requires an Arch-like system with `makepkg` and interactive sudo
+for pacman; reruns are safe and idempotent.
+
+Latest strict script run on Hyprland 0.57.2 / HDMI-A-1 1920×1080 / RADV RENOIR
+with the user's real 1920×1080 MP4 (`ssstwitter.com_1796461973534.mp4`, 10.4 s)
+supplied through `--video`, 300 ms transitions, 30 s static window, 10 s
+animated windows and 30 s idle (final run, all five gates PASS):
+
+- **Fresh static, auto/CPU, continuous 30 s window:** all 31 samples stayed at
+  **6.43 MiB RSS** (`max 6588 kB`, growth 0 KiB; PSS max 3.90, USS max 3.87;
+  anon max 1064 kB, file max 5524 kB; `threads=8`, no children, no FFmpeg or
+  Vulkan/LLVM mappings, no playback). Initial HWM ≈21 MiB from the first static
+  decode/transition.
+- **Static navigation:** 7.38 MiB RSS; all FFmpeg/Vulkan mappings absent and no
+  playback/live-frame ownership after settle.
+- **Animated 1080p MP4 playing (from static, 10 s continuous window):** max
+  **62.75 MiB RSS** (PSS max 49.96, USS max 47.46, anon max 42.86 MiB,
+  file max 17.96 MiB; 39 samples); 239 decoded and 239 presented frames advanced
+  during the window with zero dropped/errors and maximum presentation gap
+  0.0 s; one running decoder session; two `grim` screenshots differed; zero
+  children/external players.
+- **Fresh animated daemon restart on the 1080p MP4 (10 s window):** max
+  **62.75 MiB RSS** (PSS 48.23, USS 45.53, anon 42.09 MiB, file 22.17 MiB;
+  FFmpeg RSS 5.28 MiB, no Vulkan/LLVM), 240 decoded / 240 presented with max
+  presentation gap 0.0 s, decoder running, zero errors, screen hash changed.
+- **Return to static after animation:** 7.54 MiB RSS (PSS 4.89, USS 4.85);
+  FFmpeg libraries unmapped (`ffmpeg_mapped=false`), no playback sessions/live
+  frames/active or pending transitions, `threads=9` (one lazy reaper). Fresh
+  animated release: 7.33 MiB RSS (PSS 4.62, USS 4.58), same cleanup.
+- **Animated B + repeated animated MP4/GIF visits + static return:** animated B
+  58.86 MiB RSS (23 decoded / 16 presented at sample); after repeated visits
+  **8.70 MiB RSS** (PSS 5.82, USS 5.76), no playback sessions/live frames/
+  children/FFmpeg mappings.
+- **Rapid burst across static and animated workspaces:** **8.95 MiB RSS** after
+  drain (PSS 6.06, USS 6.01); started=completed=released=66, zero failed
+  transitions, max concurrent 4, max pending 20; peak HWM 255.01 MiB while
+  several decoder/transition references coexisted (playback deliberately
+  continues during transitions and all memory is released on drain).
+- **Final 30 s idle window:** all 31 samples stayed at **8.95 MiB RSS**
+  (`max 9160 kB`, growth 0 KiB; PSS 6.06, USS 6.00 MiB; anon 3248 kB, file
+  5912 kB, shmem 0 kB; `threads=9`, no decoder workers/children), target
+  < 10 MiB.
+- **Wayland pools at idle:** `live_shm_pool_bytes=24,883,200` (3 × 1920×1080×4
+  ARGB slots per output, kernel-shared backing outside process RSS);
+  `retired_shm_pool_bytes=0`, `graveyard_shm_pool_bytes=0`,
+  `live_gpu_pool_bytes=0`; `frame_callbacks_outstanding=1`. Total daemon RSS +
+  live Wayland pool at idle is ≈32.7 MiB; both reported separately.
+- **Daemon identity/uniqueness:** both daemon sessions were verified as
+  `target/release/lugwall __daemon --foreground --config … --socket … --state …`
+  with matching `/proc/<pid>/exe`, count 1 in `/proc` at every sample, no
+  children, and no leftover process after stop.
+- **Transition timing (300 ms configured, clean static switch):**
+  `prep_duration_ms=11.07`, `admission_to_first_submit_ms=16.29`,
+  `first_submit_to_present_ms=1.29`, `event_to_first_visible_ms=28.71`; live
+  completion log `visible=302.5ms`, `admitted_elapsed=320.1ms`; first sampled
+  progress 0.0558 at 10 ms polling cadence (deterministic tests assert exact
+  progress 0.0 on the first presented frame).
+- **Real-wallpaper direct check:** with an isolated copy of the user's actual
+  assignment map, fresh ws1 static `HVTMQUKbwAE7QX6.jpg` measured 7.26 MiB RSS,
+  ws6 `ssstwitter.com_1796461973534.mp4` measured 61.38 MiB RSS (67 decoded /
+  61 presented, one running decoder, screenshots differed), and returning to ws1
+  released the decoder (`playback_paths=[]`) at 8.29 MiB RSS.
+- **Old installed package check:** running the same probe against the stale
+  `/usr/bin/lugwall` (`lugwall-git 0.2.2.r31.gc41dc91-1`) failed with fresh
+  static 87–110 MiB RSS, animated 159 MiB, mapped FFmpeg+Vulkan/LLVM libraries,
+  and a burst at 378 MiB RSS; the script returned nonzero as required.
+
+Additional verification used a real 1080p MP4 on an isolated daemon with
+700 ms/1000 ms live switches: all seven effects (`slide`, `fade`, `zoom`,
+`blur`, `wipe`, `circle`, `split`) presented their first frame at progress 0
+with distinct mid-animation screenshots; continuous playback rose from
+`decoded=58→76`, `presented=34→52` with zero errors, and rapid traversal ran
+12 transitions concurrently (max 4 at once), all starting, completing and
+releasing with zero failures. The CPU-only `--features live` build, release
+`live,gpu` build, all-features CPU/GPU tests and explicit GPU engine/graphics
+tests pass; GPU explicit mode remains opt-in and exceeds 70 MiB because
+RADV/LLVM shared libraries alone are ~30 MiB.
 
 Details and root causes are in
 [fixes/memory-bounded-rendering.md](fixes/memory-bounded-rendering.md).

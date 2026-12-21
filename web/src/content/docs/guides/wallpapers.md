@@ -67,15 +67,17 @@ lugwall wallpaper preview-clear -m DP-1               # restore the assignment
 ```toml
 [wallpaper]
 transition = "slide"   # slide | fade | zoom | blur | wipe | circle | split | none (alias: cut)
-duration_ms = 200      # 50..2000
-easing = "ease-out"    # linear | ease-in | ease-out | ease-in-out
+duration_ms = 600      # 50..2000
+easing = "ease-in-out" # linear | ease-in | ease-out | ease-in-out
 ```
 
 `transition` is the animation of every paint: an explicit `set`, a preview and a
 workspace switch. `lugwall wallpaper transition [NAME]` prints or changes the
-running daemon's transition; add `--easing CURVE` (or pass only `--easing`) to
-change the progress curve. Without either option it prints both values, and the
-configuration file is the persistent source.
+running daemon's transition; add `--easing CURVE` and/or `--duration-ms MS` to
+change the progress curve or visible duration. Without options it prints all
+three values. Changes are written back atomically to `config.toml` (preserving
+comments and unrelated keys), so the configuration file and the running daemon
+stay one source of truth across restarts.
 
 The effects are:
 
@@ -93,10 +95,12 @@ The effects are:
   sides; direction swaps the sides the two bands open from.
 - `none` (alias `cut`): draws the new frame in one step, with no animation.
 
-`easing` defaults to the cubic `ease-out` used by earlier releases; `ease-in`,
-`ease-in-out` and `linear` are also available.
+`easing` defaults to the symmetric cubic `ease-in-out`; `ease-in`, `ease-out`
+(the cubic ease-out used by earlier releases) and `linear` are also available.
 
-`duration_ms` controls the animation timeline, not a hard end-to-end deadline:
+`duration_ms` defaults to `600` so every effect and curve stays perceptible
+during normal workspace navigation. It controls the animation timeline, not a
+hard end-to-end deadline:
 
 - **Preparation:** effect setup (the blur buffer and lookup tables) runs before
   the animation clock starts and adds to total latency.

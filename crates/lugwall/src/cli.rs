@@ -110,6 +110,9 @@ struct TransitionArgs {
     name: Option<String>,
     #[arg(long)]
     easing: Option<String>,
+    /// Visible animation duration in milliseconds (50..=2000).
+    #[arg(long = "duration-ms", alias = "duration")]
+    duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -461,7 +464,11 @@ fn dispatch(cli: &Cli) -> Outcome {
             WallpaperSub::Transition(a) => remote(
                 &sock,
                 crate::ipc::methods::WALLPAPER_TRANSITION,
-                json!({"name": a.name, "easing": a.easing}),
+                json!({
+                    "name": a.name,
+                    "easing": a.easing,
+                    "duration_ms": a.duration_ms
+                }),
             ),
             WallpaperSub::Preview(a) => remote(
                 &sock,

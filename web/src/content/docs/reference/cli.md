@@ -30,7 +30,7 @@ lugwall wallpaper get [-m DP-1] [-w 3]
 lugwall wallpaper list
 lugwall wallpaper preview ~/walls/other.jpg [-m DP-1]
 lugwall wallpaper preview-clear [-m DP-1]
-lugwall wallpaper transition [NAME] [--easing CURVE]   # no arguments: print both
+lugwall wallpaper transition [NAME] [--easing CURVE] [--duration-ms MS]   # no arguments: print all
 ```
 
 `--only-if-missing` makes `set` a no-op for a workspace that already has an
@@ -39,8 +39,11 @@ programmatic clients update a monitor's full slot set with the
 [`wallpaper.set_batch` IPC method](../../reference/ipc/#methods).
 
 `wallpaper transition` accepts `slide`, `fade`, `zoom`, `blur`, `wipe`, `circle`,
-`split` or `none` (alias `cut`), and `--easing` accepts `linear`, `ease-in`,
-`ease-out` or `ease-in-out`. Either option can be passed alone.
+`split` or `none` (alias `cut`), `--easing` accepts `linear`, `ease-in`,
+`ease-out` or `ease-in-out`, and `--duration-ms`/`--duration` accepts an integer
+`50..=2000`. Any option can be passed alone; the daemon validates all values
+atomically, applies them to future transitions, persists them to `config.toml`,
+and returns `{transition, easing, duration_ms}`.
 
 ## Palette (local)
 

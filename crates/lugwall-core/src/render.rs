@@ -66,8 +66,8 @@ impl Effect {
 pub enum Easing {
     Linear,
     EaseIn,
-    #[default]
     EaseOut,
+    #[default]
     EaseInOut,
 }
 
@@ -105,7 +105,7 @@ impl Easing {
     }
 }
 
-/// The default cubic ease-out, kept for callers that only need a curve.
+/// The default ease-in-out cubic curve, kept for callers that only need a curve.
 pub fn ease(t: f64) -> f64 {
     Easing::default().apply(t)
 }
@@ -198,7 +198,75 @@ mod tests {
         }
         assert!((Easing::EaseIn.apply(0.5) - 0.125).abs() < 1e-9);
         assert!((Easing::EaseOut.apply(0.5) - 0.875).abs() < 1e-9);
-        assert!((ease(0.5) - 0.875).abs() < 1e-9);
+        assert!((Easing::EaseInOut.apply(0.25) - 0.0625).abs() < 1e-9);
+        assert!((Easing::EaseInOut.apply(0.5) - 0.5).abs() < 1e-9);
+        assert!((Easing::EaseInOut.apply(0.75) - 0.9375).abs() < 1e-9);
+        assert!((ease(0.5) - 0.5).abs() < 1e-9);
+        assert_eq!(Easing::default(), Easing::EaseInOut);
+    }
+
+    #[test]
+    fn every_easing_curve_is_exact_monotonic_and_distinct() {
+        let curves = [
+            Easing::Linear,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+        ];
+        let samples = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let expected = [
+            [0.0, 0.25, 0.5, 0.75, 1.0],
+            [0.0, 0.015625, 0.125, 0.421875, 1.0],
+            [0.0, 0.578125, 0.875, 0.984375, 1.0],
+            [0.0, 0.0625, 0.5, 0.9375, 1.0],
+        ];
+        for (curve, want) in curves.iter().zip(expected) {
+            for (t, want) in samples.iter().copied().zip(want) {
+                let got = curve.apply(t);
+                assert!(
+                    (got - want).abs() < 1e-12,
+                    "{curve:?} at {t}: {got} != {want}"
+                );
+                assert!((0.0..=1.0).contains(&got), "{curve:?} out of range at {t}");
+            }
+            let mut prev = -1.0;
+            for step in 0..=100 {
+                let t = step as f64 / 100.0;
+                let got = curve.apply(t);
+                assert!(
+                    got >= prev || (got - prev).abs() < 1e-15,
+                    "{curve:?} decreased at {t}"
+                );
+                prev = got;
+            }
+            // Out-of-range progress is clamped to the exact endpoints.
+            assert_eq!(curve.apply(-1.0), 0.0);
+            assert_eq!(curve.apply(2.0), 1.0);
+        }
+        for i in 0..curves.len() {
+            for j in (i + 1)..curves.len() {
+                let differs = samples
+                    .iter()
+                    .any(|&t| (curves[i].apply(t) - curves[j].apply(t)).abs() > 1e-6);
+                assert!(
+                    differs,
+                    "{:?} and {:?} are indistinguishable",
+                    curves[i], curves[j]
+                );
+            }
+        }
+        // Curve shapes: ease-in starts slow and ends fast, ease-out the reverse;
+        // ease-in-out accelerates then decelerates around the midpoint.
+        assert!(Easing::EaseIn.apply(0.25) < Easing::Linear.apply(0.25));
+        assert!(Easing::EaseIn.apply(0.75) < Easing::Linear.apply(0.75));
+        assert!(Easing::EaseOut.apply(0.25) > Easing::Linear.apply(0.25));
+        assert!(Easing::EaseOut.apply(0.75) > Easing::Linear.apply(0.75));
+        assert!(Easing::EaseInOut.apply(0.25) < 0.25);
+        assert!(Easing::EaseInOut.apply(0.75) > 0.75);
+        let near_start = Easing::EaseInOut.apply(0.30) - Easing::EaseInOut.apply(0.25);
+        let near_middle = Easing::EaseInOut.apply(0.55) - Easing::EaseInOut.apply(0.50);
+        let near_end = Easing::EaseInOut.apply(0.75) - Easing::EaseInOut.apply(0.70);
+        assert!(near_start < near_middle && near_end < near_middle);
     }
 
     #[test]

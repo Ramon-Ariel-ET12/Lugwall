@@ -14,14 +14,14 @@ mod chains;
 mod config;
 mod runtime;
 
-use config::{discover_monitors, easing_for, effect_for};
-use runtime::{paint_loop, theme_loop, worker_loop};
+use config::{discover_monitors, easing_for, easing_kind_for, effect_for, transition_kind_for};
+use runtime::{paint_loop, switch_loop, theme_loop, worker_loop};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex,
+    mpsc, Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -174,7 +174,20 @@ struct Inner {
     /// Palette/template synchronization for workspace switches; never blocks
     /// the paint thread.
     theme_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    theme_tx: mpsc::SyncSender<ThemeCommand>,
+    /// Latest-wins palette/template notifications: no bounded FIFO, no dropped
+    /// newest notice, and stale work is skipped before publishing.
+    theme_queue: ThemeQueue,
+    /// Last resolved palette target (monitor, wallpaper path) successfully
+    /// published; duplicate focus/workspace events for it are no-ops.
+    last_theme_target: Mutex<Option<(String, String)>>,
+    /// Workspace switches are handled off the compositor watcher thread so a
+    /// `hyprctl` discovery call on multi-monitor setups cannot block reading
+    /// further events.
+    switch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    switch_tx: mpsc::SyncSender<SwitchJob>,
+    /// Clone of the worker job queue used by the switch thread to request a
+    /// reconciliation when its bounded mailbox overflows.
+    job_tx: mpsc::SyncSender<Job>,
     /// Shutdown was requested: the worker must not start another paint.
     stopping: AtomicBool,
     /// Monitor that last received focus (used to attribute bare workspace
@@ -196,9 +209,71 @@ struct ThemeNotice {
     palette_path: PathBuf,
 }
 
-enum ThemeCommand {
-    Sync(ThemeNotice),
+enum SwitchJob {
+    Switch(Switch),
     Stop,
+}
+
+#[derive(Default)]
+struct ThemeState {
+    pending: Option<ThemeNotice>,
+    latest: Option<ThemeNotice>,
+    stopping: bool,
+}
+
+/// Coalescing mailbox for palette/template sync. Offering a newer notice
+/// replaces any older pending one; the latest target is kept so a worker that
+/// already started generating an obsolete wallpaper can detect it before
+/// publishing.
+struct ThemeQueue {
+    state: Mutex<ThemeState>,
+    cv: Condvar,
+}
+
+impl ThemeQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ThemeState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn offer(&self, notice: ThemeNotice) {
+        let mut state = lugwall_wallpaper::locks::lock(&self.state);
+        if state.stopping {
+            return;
+        }
+        state.latest = Some(notice.clone());
+        state.pending = Some(notice);
+        self.cv.notify_all();
+    }
+
+    fn current(&self) -> Option<ThemeNotice> {
+        lugwall_wallpaper::locks::lock(&self.state).latest.clone()
+    }
+
+    fn take(&self) -> Option<ThemeNotice> {
+        let mut state = lugwall_wallpaper::locks::lock(&self.state);
+        loop {
+            if state.stopping {
+                return None;
+            }
+            if let Some(notice) = state.pending.take() {
+                return Some(notice);
+            }
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn stop(&self) {
+        let mut state = lugwall_wallpaper::locks::lock(&self.state);
+        state.stopping = true;
+        state.pending = None;
+        self.cv.notify_all();
+    }
 }
 
 struct ReassertState {
@@ -257,7 +332,8 @@ impl Pipeline {
                 .map(|m| (m.name, m.workspace))
                 .collect()
         };
-        let (theme_tx, theme_rx) = mpsc::sync_channel::<ThemeCommand>(64);
+        let (switch_tx, switch_rx) = mpsc::sync_channel::<SwitchJob>(64);
+        let (tx, rx) = mpsc::sync_channel::<Job>(JOB_QUEUE_CAP);
         let inner = Arc::new(Inner {
             backend_was_degraded: AtomicBool::new(engine.degraded()),
             hub,
@@ -277,14 +353,17 @@ impl Pipeline {
             worker: Mutex::new(None),
             paint_thread: Mutex::new(None),
             theme_thread: Mutex::new(None),
-            theme_tx: theme_tx.clone(),
+            theme_queue: ThemeQueue::new(),
+            last_theme_target: Mutex::new(None),
+            switch_thread: Mutex::new(None),
+            switch_tx,
+            job_tx: tx.clone(),
             stopping: AtomicBool::new(false),
             focused_monitor: Mutex::new(focused_monitor),
             known_active: Mutex::new(known_active),
             last_event_target: Mutex::new(HashMap::new()),
         });
 
-        let (tx, rx) = mpsc::sync_channel::<Job>(JOB_QUEUE_CAP);
         let worker = Arc::clone(&inner);
         let handle = std::thread::spawn(move || worker_loop(worker, rx));
         *lugwall_wallpaper::locks::lock(&inner.worker) = Some(handle);
@@ -295,8 +374,11 @@ impl Pipeline {
         });
         *lugwall_wallpaper::locks::lock(&inner.paint_thread) = Some(paint_handle);
         let theme_inner = Arc::clone(&inner);
-        let theme_handle = std::thread::spawn(move || theme_loop(theme_inner, theme_rx));
+        let theme_handle = std::thread::spawn(move || theme_loop(theme_inner));
         *lugwall_wallpaper::locks::lock(&inner.theme_thread) = Some(theme_handle);
+        let switch_inner = Arc::clone(&inner);
+        let switch_handle = std::thread::spawn(move || switch_loop(switch_inner, switch_rx));
+        *lugwall_wallpaper::locks::lock(&inner.switch_thread) = Some(switch_handle);
         Ok(Self { inner, queue: tx })
     }
 
@@ -381,9 +463,20 @@ impl Pipeline {
                 let _ = handle.join();
             }
         }
-        let _ = self.inner.theme_tx.try_send(ThemeCommand::Stop);
+        self.inner.theme_queue.stop();
         let theme = lugwall_wallpaper::locks::lock(&self.inner.theme_thread).take();
         if let Some(handle) = theme {
+            let deadline = Instant::now() + Duration::from_millis(2000);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+        let _ = self.inner.switch_tx.try_send(SwitchJob::Stop);
+        let switch = lugwall_wallpaper::locks::lock(&self.inner.switch_thread).take();
+        if let Some(handle) = switch {
             let deadline = Instant::now() + Duration::from_millis(2000);
             while !handle.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
@@ -464,24 +557,55 @@ impl Pipeline {
         self.inner.engine.easing().name().into()
     }
 
+    pub fn transition_ms(&self) -> u64 {
+        self.inner.engine.transition_ms()
+    }
+
+    /// Effective animation settings as one atomic snapshot: transition name,
+    /// easing name and duration in milliseconds. This is the single source of
+    /// truth for `status`, `wallpaper.transition` replies and Quickshell.
+    pub fn animation(&self) -> (String, String, u64) {
+        (self.transition(), self.easing(), self.transition_ms())
+    }
+
+    fn apply_animation(&self, effect: Effect, easing: Easing, duration_ms: u64) {
+        let duration_ms = duration_ms.clamp(50, 2000);
+        self.inner.engine.set_effect(effect);
+        self.inner.engine.set_transition_ms(duration_ms);
+        self.inner.engine.set_easing(easing);
+        let kind = transition_kind_for(effect);
+        let easing_kind = easing_kind_for(easing);
+        {
+            let mut config = lugwall_wallpaper::locks::lock(&self.inner.config);
+            config.wallpaper.transition = kind;
+            config.wallpaper.duration_ms = duration_ms;
+            config.wallpaper.easing = easing_kind;
+        }
+        *lugwall_wallpaper::locks::lock(&self.inner.applied_anim) =
+            (kind, duration_ms, easing_kind);
+    }
+
     pub fn set_transition(&self, name: &str) -> Result<(), String> {
-        Effect::from_name(name)
-            .map(|e| self.inner.engine.set_effect(e))
-            .ok_or_else(|| format!("unknown transition '{name}' ({})", Effect::NAMES))
+        self.set_animation(Some(name), None, None)
     }
 
     pub fn set_easing(&self, name: &str) -> Result<(), String> {
-        Easing::from_name(name)
-            .map(|e| self.inner.engine.set_easing(e))
-            .ok_or_else(|| format!("unknown easing '{name}' ({})", Easing::NAMES))
+        self.set_animation(None, Some(name), None)
     }
 
-    /// Validate and apply the two animation choices together, so an invalid
-    /// second value cannot leave the first one half-applied.
+    pub fn set_transition_ms(&self, duration_ms: u64) -> Result<(), String> {
+        self.set_animation(None, None, Some(duration_ms))
+    }
+
+    /// Validate and apply the animation choices together, so an invalid value
+    /// cannot leave the others half-applied. Active transitions keep the
+    /// duration/easing sealed in their own request; only future transitions
+    /// use the new effective values.
     pub fn set_animation(
         &self,
         transition: Option<&str>,
         easing: Option<&str>,
+        duration_ms: Option<u64>,
     ) -> Result<(), String> {
         let effect = transition
             .map(|name| {
@@ -495,12 +619,19 @@ impl Pipeline {
                     .ok_or_else(|| format!("unknown easing '{name}' ({})", Easing::NAMES))
             })
             .transpose()?;
-        if let Some(effect) = effect {
-            self.inner.engine.set_effect(effect);
-        }
-        if let Some(easing) = easing {
-            self.inner.engine.set_easing(easing);
-        }
+        let duration = match duration_ms {
+            Some(ms) if (50..=2000).contains(&ms) => Some(ms),
+            Some(ms) => {
+                return Err(format!(
+                    "transition duration must be between 50 and 2000 ms (got {ms})"
+                ))
+            }
+            None => None,
+        };
+        let effective_effect = effect.unwrap_or_else(|| self.inner.engine.effect());
+        let effective_easing = easing.unwrap_or_else(|| self.inner.engine.easing());
+        let effective_duration = duration.unwrap_or_else(|| self.inner.engine.transition_ms());
+        self.apply_animation(effective_effect, effective_easing, effective_duration);
         Ok(())
     }
 
@@ -563,144 +694,18 @@ impl Pipeline {
     /// is captured immediately with a monotonic sequence id, its resolved
     /// output and workspace identity; the engine prepares it asynchronously
     /// and the paint thread never stops advancing active transitions.
+    /// Enqueue a workspace switch from the compositor watcher. The watcher
+    /// thread only pushes to a bounded mailbox; attribution and submission run
+    /// on the dedicated switch thread.
     pub fn request_switch(&self, switch: Switch) {
-        let known_count = lugwall_wallpaper::locks::lock(&self.inner.known_monitors).len();
-        let wants_reconcile = switch.monitors_changed
-            || (switch.workspace_list_changed && known_count > 1)
-            || (switch.monitor.is_none()
-                && switch.workspace.is_none()
-                && !switch.monitors_changed
-                && !switch.workspace_list_changed);
-        if wants_reconcile {
-            let _ = self.queue.try_send(Job::Reconcile);
-        }
-        if switch.workspace_list_changed && switch.workspace.is_none() && !switch.monitors_changed {
-            return;
-        }
-        if let Some(monitor) = &switch.monitor {
-            *lugwall_wallpaper::locks::lock(&self.inner.focused_monitor) = Some(monitor.clone());
-        }
-        let Some(workspace_id) = switch.workspace else {
-            return;
-        };
-        // Resolve output association at ingestion. For a bare workspace event,
-        // ask the compositor immediately which output currently holds this
-        // exact captured workspace id; the event's own workspace id remains
-        // authoritative for assignment lookup and transition identity. Never
-        // use the discovery's active workspace as a substitute for it.
-        let monitor = if let Some(monitor) = switch.monitor.clone() {
-            let mut active = lugwall_wallpaper::locks::lock(&self.inner.known_active);
-            if let Some(entry) = active.iter_mut().find(|(m, _)| *m == monitor) {
-                entry.1 = workspace_id;
-            } else {
-                active.push((monitor.clone(), workspace_id));
-            }
-            debug_log(&format!("switch -> {active:?}"));
-            Some(monitor)
-        } else {
-            let known_count = lugwall_wallpaper::locks::lock(&self.inner.known_monitors).len();
-            let resolved = if known_count <= 1 {
-                // Single output: the only monitor owns every workspace; no
-                // discovery fork is needed per event.
-                let monitor = lugwall_wallpaper::locks::lock(&self.inner.known_monitors)
-                    .first()
-                    .cloned()
-                    .or_else(|| {
-                        lugwall_wallpaper::locks::lock(&self.inner.focused_monitor).clone()
-                    });
-                let mut active = lugwall_wallpaper::locks::lock(&self.inner.known_active);
-                if let Some(name) = &monitor {
-                    if let Some(entry) = active.iter_mut().find(|(m, _)| m == name) {
-                        entry.1 = workspace_id;
-                    } else {
-                        active.push((name.clone(), workspace_id));
-                    }
-                }
-                debug_log(&format!("switch -> {active:?}"));
-                monitor
-            } else {
-                match lugwall_wallpaper::monitor::discover() {
-                    Ok(mons) => {
-                        let pairs: Vec<(String, i32)> =
-                            mons.iter().map(|m| (m.name.clone(), m.workspace)).collect();
-                        if let Some(focused) = mons.iter().find(|m| m.focused) {
-                            *lugwall_wallpaper::locks::lock(&self.inner.focused_monitor) =
-                                Some(focused.name.clone());
-                        }
-                        self.inner.set_known_monitors(
-                            &mons.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
-                        );
-                        *lugwall_wallpaper::locks::lock(&self.inner.known_active) = pairs.clone();
-                        debug_log(&format!("switch -> {pairs:?}"));
-                        mons.iter()
-                            .find(|m| m.workspace == workspace_id)
-                            .map(|m| m.name.clone())
-                    }
-                    Err(e) => {
-                        debug_log(&format!("discovery during switch failed: {e}"));
-                        None
-                    }
-                }
-                .or_else(|| lugwall_wallpaper::locks::lock(&self.inner.focused_monitor).clone())
-                .or_else(|| {
-                    lugwall_wallpaper::locks::lock(&self.inner.known_monitors)
-                        .first()
-                        .cloned()
-                })
-            };
-            resolved
-        };
-        let Some(monitor) = monitor else {
-            debug_log(&format!(
-                "switch ws {workspace_id} dropped: no monitor association"
-            ));
-            return;
-        };
-        let workspace = workspace_id.to_string();
-        let sequence_id = self.inner.engine.next_sequence_id();
-        let received_at = Instant::now();
-        // Suppress only a consecutive duplicate for the same output/target
-        // (Hyprland emits workspace + workspacev2 for one change). Distinct
-        // alternating events 4 -> 3 -> 4 are never coalesced.
-        let Some(path) = self.inner.engine.get(&monitor, &workspace) else {
-            let event = WorkspaceEvent {
-                sequence_id,
-                output_id: monitor,
-                workspace_id,
-                workspace,
-                received_at,
-            };
-            let _ = self.inner.engine.submit_workspace_event(
-                event,
-                self.inner.engine.effect(),
-                self.inner.engine.transition_ms(),
-                self.inner.engine.easing(),
-            );
-            return;
-        };
+        if self
+            .inner
+            .switch_tx
+            .try_send(SwitchJob::Switch(switch))
+            .is_err()
         {
-            let mut last = lugwall_wallpaper::locks::lock(&self.inner.last_event_target);
-            if last.get(&monitor) == Some(&(workspace_id, path.clone())) {
-                return;
-            }
-            last.insert(monitor.clone(), (workspace_id, path));
-        }
-        let event = WorkspaceEvent {
-            sequence_id,
-            output_id: monitor,
-            workspace_id,
-            workspace,
-            received_at,
-        };
-        if let Err(e) = self.inner.engine.submit_workspace_event(
-            event,
-            self.inner.engine.effect(),
-            self.inner.engine.transition_ms(),
-            self.inner.engine.easing(),
-        ) {
-            debug_log(&format!(
-                "switch ws {workspace_id} sequence {sequence_id} rejected: {e}"
-            ));
+            debug_log("switch queue full; requesting reconciliation");
+            let _ = self.queue.try_send(Job::Reconcile);
         }
     }
 
@@ -736,6 +741,182 @@ fn debug_log(msg: &str) {
     }
 }
 
+impl Inner {
+    fn process_switch(&self, switch: Switch) {
+        let known_count = lugwall_wallpaper::locks::lock(&self.known_monitors).len();
+        let wants_reconcile = switch.monitors_changed
+            || (switch.workspace_list_changed && known_count > 1)
+            || (switch.monitor.is_none()
+                && switch.workspace.is_none()
+                && !switch.monitors_changed
+                && !switch.workspace_list_changed);
+        if wants_reconcile {
+            let _ = self.job_tx.try_send(Job::Reconcile);
+        }
+        if switch.workspace_list_changed && switch.workspace.is_none() && !switch.monitors_changed {
+            return;
+        }
+        // Only an explicit focus event changes the palette owner monitor;
+        // `moveworkspace` names a monitor without focusing it.
+        if switch.focus_change {
+            if let Some(monitor) = &switch.monitor {
+                let changed = {
+                    let mut focused = lugwall_wallpaper::locks::lock(&self.focused_monitor);
+                    let changed = focused.as_deref() != Some(monitor.as_str());
+                    if changed {
+                        *focused = Some(monitor.clone());
+                    }
+                    changed
+                };
+                if changed {
+                    // Focus moved to an output that may already show its
+                    // wallpaper without a new transition: publish its palette.
+                    if let Some((workspace, _, path)) = self.engine.latest_committed_target(monitor)
+                    {
+                        let palette_path = self.engine.palette_input(&path);
+                        self.enqueue_theme_notice(ThemeNotice {
+                            output_id: monitor.clone(),
+                            workspace,
+                            path,
+                            palette_path,
+                        });
+                    }
+                }
+            }
+        }
+        let Some(workspace_id) = switch.workspace else {
+            return;
+        };
+        // Resolve output association at ingestion. For a bare workspace event,
+        // ask the compositor immediately which output currently holds this
+        // exact captured workspace id; the event's own workspace id remains
+        // authoritative for assignment lookup and transition identity. Never
+        // use the discovery's active workspace as a substitute for it.
+        let monitor = if let Some(monitor) = switch.monitor.clone() {
+            let mut active = lugwall_wallpaper::locks::lock(&self.known_active);
+            if let Some(entry) = active.iter_mut().find(|(m, _)| *m == monitor) {
+                entry.1 = workspace_id;
+            } else {
+                active.push((monitor.clone(), workspace_id));
+            }
+            debug_log(&format!("switch -> {active:?}"));
+            Some(monitor)
+        } else {
+            let known_count = lugwall_wallpaper::locks::lock(&self.known_monitors).len();
+            let resolved = if known_count <= 1 {
+                // Single output: the only monitor owns every workspace; no
+                // discovery fork is needed per event.
+                let monitor = lugwall_wallpaper::locks::lock(&self.known_monitors)
+                    .first()
+                    .cloned()
+                    .or_else(|| lugwall_wallpaper::locks::lock(&self.focused_monitor).clone());
+                let mut active = lugwall_wallpaper::locks::lock(&self.known_active);
+                if let Some(name) = &monitor {
+                    if let Some(entry) = active.iter_mut().find(|(m, _)| m == name) {
+                        entry.1 = workspace_id;
+                    } else {
+                        active.push((name.clone(), workspace_id));
+                    }
+                }
+                debug_log(&format!("switch -> {active:?}"));
+                monitor
+            } else {
+                match lugwall_wallpaper::monitor::discover() {
+                    Ok(mons) => {
+                        let pairs: Vec<(String, i32)> =
+                            mons.iter().map(|m| (m.name.clone(), m.workspace)).collect();
+                        if let Some(focused) = mons.iter().find(|m| m.focused) {
+                            *lugwall_wallpaper::locks::lock(&self.focused_monitor) =
+                                Some(focused.name.clone());
+                        }
+                        self.set_known_monitors(
+                            &mons.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
+                        );
+                        *lugwall_wallpaper::locks::lock(&self.known_active) = pairs.clone();
+                        debug_log(&format!("switch -> {pairs:?}"));
+                        mons.iter()
+                            .find(|m| m.workspace == workspace_id)
+                            .map(|m| m.name.clone())
+                    }
+                    Err(e) => {
+                        debug_log(&format!("discovery during switch failed: {e}"));
+                        None
+                    }
+                }
+                .or_else(|| lugwall_wallpaper::locks::lock(&self.focused_monitor).clone())
+                .or_else(|| {
+                    lugwall_wallpaper::locks::lock(&self.known_monitors)
+                        .first()
+                        .cloned()
+                })
+            };
+            resolved
+        };
+        let Some(monitor) = monitor else {
+            debug_log(&format!(
+                "switch ws {workspace_id} dropped: no monitor association"
+            ));
+            return;
+        };
+        let workspace = workspace_id.to_string();
+        let received_at = Instant::now();
+        // Suppress only a consecutive duplicate for the same output/target
+        // (Hyprland emits workspace + workspacev2 for one change). Distinct
+        // alternating events 4 -> 3 -> 4 are never coalesced.
+        let Some(path) = self.engine.get(&monitor, &workspace) else {
+            let event = WorkspaceEvent {
+                sequence_id: 0,
+                output_id: monitor,
+                workspace_id,
+                workspace,
+                received_at,
+            };
+            let _ = self.engine.submit_workspace_event(
+                event,
+                self.engine.effect(),
+                self.engine.transition_ms(),
+                self.engine.easing(),
+            );
+            return;
+        };
+        {
+            let last = lugwall_wallpaper::locks::lock(&self.last_event_target);
+            if last.get(&monitor) == Some(&(workspace_id, path.clone())) {
+                return;
+            }
+        }
+        let event = WorkspaceEvent {
+            sequence_id: 0,
+            output_id: monitor.clone(),
+            workspace_id,
+            workspace,
+            received_at,
+        };
+        match self.engine.submit_workspace_event(
+            event,
+            self.engine.effect(),
+            self.engine.transition_ms(),
+            self.engine.easing(),
+        ) {
+            Ok(Some(sequence_id)) => {
+                let mut last = lugwall_wallpaper::locks::lock(&self.last_event_target);
+                last.insert(monitor.clone(), (workspace_id, path));
+                drop(last);
+                let superseded = self
+                    .engine
+                    .supersede_workspace_requests(&monitor, sequence_id);
+                if superseded > 0 {
+                    debug_log(&format!(
+                        "switch ws {workspace_id} superseded {superseded} older workspace transition(s)"
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => debug_log(&format!("switch ws {workspace_id} rejected: {e}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::runtime::*;
@@ -747,6 +928,7 @@ mod tests {
             workspace,
             monitors_changed: false,
             workspace_list_changed: false,
+            focus_change: false,
         }
     }
 
@@ -903,6 +1085,7 @@ mod tests {
                 workspace: None,
                 monitors_changed: false,
                 workspace_list_changed: true,
+                focus_change: false,
             },
         }]);
         assert!(plan.has_workspace_list_change());
@@ -918,6 +1101,7 @@ mod tests {
                 workspace: None,
                 monitors_changed: true,
                 workspace_list_changed: false,
+                focus_change: false,
             },
         }]);
         assert!(plan.monitors_changed);

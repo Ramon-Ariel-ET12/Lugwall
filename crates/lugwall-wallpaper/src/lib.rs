@@ -43,12 +43,12 @@ pub mod watch;
 
 pub use prep::{NativePreparer, PrepJob, PrepResult, PreparedMedia, Preparer};
 pub use scene::{
-    EngineCounters, EngineDiagnostics, EngineEvent, OutputDiagnostics, PaintRequest, RequestKind,
-    RequestResult, RequestState, SetOutcome, StepReport, TransitionDiagnostics, TransitionState,
-    WorkspaceEvent,
+    EngineCounters, EngineDiagnostics, EngineEvent, OutputDiagnostics, PaintRequest,
+    PlaybackSessionDiagnostics, RequestKind, RequestResult, RequestState, SetOutcome, StepReport,
+    TransitionDiagnostics, TransitionState, WorkspaceEvent,
 };
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -118,6 +118,19 @@ pub enum EngineError {
     Render(String),
 }
 
+/// Wayland buffer-pool ownership reported through `status.runtime`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PoolStats {
+    pub live_shm_bytes: u64,
+    pub retired_shm_bytes: u64,
+    pub graveyard_shm_bytes: u64,
+    pub live_gpu_bytes: u64,
+    pub retired_gpu_bytes: u64,
+    pub graveyard_gpu_bytes: u64,
+    pub frame_callbacks_outstanding: usize,
+    pub callback_timed_out: bool,
+}
+
 /// Presentation sink for decoded frames.
 pub trait SurfaceBackend: Send + Sync {
     fn name(&self) -> &'static str;
@@ -161,6 +174,22 @@ pub trait SurfaceBackend: Send + Sync {
     /// gates this on the output-owned `wl_surface.frame` callback.
     fn frame_ready(&self, _monitor: &str) -> bool {
         true
+    }
+
+    /// Live/retired/graveyard buffer pool bytes and callback state for one
+    /// output. Headless and test backends own no pools.
+    fn output_pool_stats(&self, _monitor: &str) -> PoolStats {
+        PoolStats::default()
+    }
+}
+
+/// Ask glibc to return fully free heap pages after an output becomes idle.
+/// Live frame ownership is released explicitly before this point; this only
+/// releases allocator-retained free pages (no-op off glibc/Linux).
+fn release_idle_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -236,6 +265,21 @@ struct PendingRequest {
     /// Observed decoded size for a result that did not fit the pending budget;
     /// prevents immediate re-submission until room exists.
     deferred_hint: usize,
+    /// Request arrival time used for event-to-preparation and first-visible
+    /// latency diagnostics.
+    received_at: Instant,
+    prep_started_at: Option<Instant>,
+    prep_finished_at: Option<Instant>,
+    prep_duration: Option<Duration>,
+}
+
+#[derive(Clone, Copy)]
+struct RequestTiming {
+    received_at: Instant,
+    prep_started_at: Option<Instant>,
+    prep_finished_at: Option<Instant>,
+    prep_duration: Option<Duration>,
+    admitted_at: Instant,
 }
 
 struct QueuedPlaybackFrame {
@@ -246,10 +290,10 @@ struct QueuedPlaybackFrame {
 #[derive(Default)]
 struct PlaybackRuntime {
     started: bool,
-    suspended: bool,
     origin: Option<Instant>,
     pending: VecDeque<QueuedPlaybackFrame>,
     next_due: Option<Instant>,
+    last_frame_pts_us: Option<i64>,
     error: Option<String>,
     frames_decoded: u64,
     frames_dropped: u64,
@@ -266,6 +310,10 @@ struct CompletedLayer {
 struct OutputRuntime {
     output_id: String,
     active: Vec<ActiveTransition>,
+    /// Snapshot of the transition currently removed from `active` for a
+    /// synchronous backend presentation. Diagnostics include it so status
+    /// never observes a false gap while a frame is being submitted.
+    presenting: Option<TransitionDiagnostics>,
     pending: BTreeMap<u64, PendingRequest>,
     completed_top: Option<CompletedLayer>,
     presented_frame: Option<Arc<Frame>>,
@@ -276,6 +324,9 @@ struct OutputRuntime {
     presented_animated: bool,
     presented_palette_path: PathBuf,
     last_received_sequence: u64,
+    /// Highest workspace request admitted through the latest-wins daemon path;
+    /// older workspace transitions are superseded rather than rendered hidden.
+    workspace_floor: u64,
     last_activated_sequence: u64,
     last_completed_sequence: u64,
     last_activated_workspace: Option<String>,
@@ -305,6 +356,7 @@ impl OutputRuntime {
         Self {
             output_id: output_id.to_string(),
             active: Vec::new(),
+            presenting: None,
             pending: BTreeMap::new(),
             completed_top: None,
             presented_frame: None,
@@ -315,6 +367,7 @@ impl OutputRuntime {
             presented_animated: false,
             presented_palette_path: PathBuf::new(),
             last_received_sequence: 0,
+            workspace_floor: 0,
             last_activated_sequence: 0,
             last_completed_sequence: 0,
             last_activated_workspace: None,
@@ -385,6 +438,9 @@ pub struct Engine {
     sizes: Mutex<HashMap<String, (u32, u32)>>,
     outputs: Mutex<HashMap<String, Arc<Mutex<OutputRuntime>>>>,
     next_sequence: AtomicU64,
+    /// Serialises sequence allocation with pending insertion so concurrent
+    /// submitters can never insert a lower sequence after a higher one.
+    submit_lock: Mutex<()>,
     stop_requested: AtomicBool,
     counters: Mutex<EngineCounters>,
     results: Mutex<BTreeMap<u64, RequestResult>>,
@@ -395,6 +451,9 @@ pub struct Engine {
     wake_hook: WakeHook,
     epoch: Instant,
     last_step: Mutex<Instant>,
+    /// When true (daemon paint loop), timestamps after synchronous work use
+    /// the real clock at that point; unit tests keep injected virtual time.
+    live_clock: AtomicBool,
 }
 
 impl Engine {
@@ -512,6 +571,7 @@ impl Engine {
             sizes: Mutex::new(HashMap::new()),
             outputs: Mutex::new(HashMap::new()),
             next_sequence: AtomicU64::new(1),
+            submit_lock: Mutex::new(()),
             stop_requested: AtomicBool::new(false),
             counters: Mutex::new(EngineCounters::default()),
             results: Mutex::new(BTreeMap::new()),
@@ -522,6 +582,7 @@ impl Engine {
             wake_hook,
             epoch: Instant::now(),
             last_step: Mutex::new(Instant::now()),
+            live_clock: AtomicBool::new(false),
         })
     }
 
@@ -544,6 +605,26 @@ impl Engine {
         if let Some(cb) = locks::lock(&self.wake_hook).as_ref() {
             cb();
         }
+    }
+
+    /// Timestamp for events that occur after synchronous work inside a step.
+    /// In production this is the real clock now; deterministic tests keep the
+    /// injected `step_presentations(now)` time exactly.
+    pub(crate) fn step_timestamp(&self, injected: Instant) -> Instant {
+        if self.live_clock.load(Ordering::Relaxed) {
+            Instant::now()
+        } else {
+            injected
+        }
+    }
+
+    /// Production entry point used by the daemon paint thread: same stepping
+    /// as [`Self::step_presentations`], but timestamps taken after synchronous
+    /// build/render/present work reflect real elapsed time instead of the step
+    /// start (`now`).
+    pub fn step_presentations_live(&self) -> StepReport {
+        self.live_clock.store(true, Ordering::Relaxed);
+        self.step_presentations(Instant::now())
     }
 
     /// Current external wake generation; pass it to [`Self::wait_for_wake`].

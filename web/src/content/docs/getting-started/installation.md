@@ -57,6 +57,41 @@ and refreshes its checksum plus both `.SRCINFO` files; the tag must exist first
 (`--dev` builds from the working tree for CI). CI runs `makepkg` for both
 packages on every push.
 
+### Installing a local working-tree build
+
+To install a corrected `lugwall-git` from the exact local checkout, including
+uncommitted fixes, run from the repository root:
+
+```bash
+scripts/setup_lugwall_git.sh
+```
+
+The script builds a local source snapshot through the repository PKGBUILD's
+normal `build`/`check`/`package` phases, marks a dirty snapshot `.dirty`, stops
+old daemons gracefully, upgrades the package with pacman, starts the installed
+daemon via `lugwall daemon run`, and verifies the installed version, PID,
+executable path, status and memory. It never overwrites `~/.config/lugwall` or
+your wallpapers, and it leaves the direct audit binary at `target/release/lugwall`
+available. Reruns are idempotent.
+
+### Memory regression gates
+
+The live acceptance limits are binary `STATIC_RSS_MIB < 10` for a fresh static
+daemon and `ANIMATED_RSS_MIB < 70` for real 1920×1080 animated playback. Stop
+the running daemon first, then run the isolated probe from the repository root:
+
+```bash
+lugwall daemon stop
+python3 scripts/memory_regression.py --binary target/release/lugwall \
+  --video /path/to/real-1080p.mp4 --static-seconds 30 --animated-seconds 10 \
+  --idle-seconds 30 --json-out /tmp/lugwall-memory.json
+```
+
+It refuses duplicate daemons, records continuous RSS/PSS/USS samples and
+Wayland/GPU pools, validates real decoded/presented frames and screen changes,
+checks cleanup, prints PASS/FAIL gates and returns nonzero on violation. Use
+`--keep` to retain its temporary config, fixtures and daemon log.
+
 ## From source
 
 Requirements: Rust **1.88+**, `pkg-config` and the FFmpeg development libraries

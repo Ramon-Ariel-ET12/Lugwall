@@ -45,12 +45,12 @@ stage is reported through the `pipeline.failed` event with `stage:"color"`).
 | `wallpaper.set_batch` | `{monitor, assignments:[{workspace,path}], wallpaper_only?, only_if_missing?}` | `{monitor, applied:[{monitor,workspace,path}], skipped:[{monitor,workspace,reason}], rendered:[{monitor,workspace}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
 | `wallpaper.get` | `{monitor?, workspace?}` | `{entries:[{monitor,workspace,path}]}` |
 | `wallpaper.list` | — | `{monitors:[{name,workspaces:{ws:path}}], known_monitors:[…]}` |
-| `wallpaper.transition` | `{name?, easing?}` | `{transition, easing}`; an unknown name or curve is `-32602` |
+| `wallpaper.transition` | `{name?, easing?, duration_ms?}` | `{transition, easing, duration_ms, supported_transitions, supported_easings, defaults}`; unknown names/curves, wrong types or duration outside `50..=2000` are `-32602`. Changes are applied atomically and persisted to `config.toml` (comments/unrelated keys preserved). |
 | `wallpaper.preview` | `{monitor?, path}` | `{ok}` (not persisted) |
 | `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restores the assignment) |
 | `theme.get` | — | `{variant, override, variant_mode}` |
 | `theme.set` | `{variant: "dark"\|"light"\|"auto"}` | `{variant, applied, resolved, override}` |
-| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, graphics{…}, runtime{…}, last_pipeline{…}}` |
+| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, animation{…}, engines{…}, graphics{…}, runtime{…}, last_pipeline{…}}` |
 | `cache.info` | — | `{palette{entries,bytes}, posters{…}, palette_json{path,bytes}, state_bytes}` |
 | `cache.clear` | `{scope: "palette"\|"posters"\|"all"}` | `{removed}` |
 | `daemon.reload` | — | `{ok}` |
@@ -90,7 +90,11 @@ The fields for a CPU selection are present with `api`/`device` as `null` and
 the capabilities `false`. `daemon.reload` does not switch the renderer; restart
 the daemon to apply a changed `graphics.backend`.
 
-`status.runtime` is additive diagnostics for the concurrent transition engine:
+`status.animation` (and the `wallpaper.transition` reply) expose the effective
+`transition`, `easing` and `duration_ms` plus the supported lists and defaults;
+Quickshell and other clients read these values instead of keeping a second
+copy. `status.runtime` is additive diagnostics for the concurrent transition
+engine:
 
 ```json
 {
@@ -126,7 +130,16 @@ the daemon to apply a changed `graphics.backend`.
           "destination_workspace_id": 3,
           "source_wallpaper": "/home/u/walls/ws4.jpg",
           "destination_wallpaper": "/home/u/walls/ws3.jpg",
+          "received_at_ms": 120340,
+          "prep_started_at_ms": 120341,
+          "prep_finished_at_ms": 120344,
+          "prep_duration_ms": 2.8,
+          "admitted_at_ms": 120345,
           "started_at_ms": 120345,
+          "admission_to_first_submit_ms": 0.0,
+          "first_submit_to_present_ms": 0.0,
+          "event_to_first_visible_ms": 5.0,
+          "visible_duration_ms": 90.0,
           "duration_ms": 200,
           "current_progress": 0.45,
           "lifecycle_state": "running",
@@ -158,12 +171,44 @@ the daemon to apply a changed `graphics.backend`.
       "presentation_backpressure": false,
       "playing_path": null,
       "playback_paths": [],
-      "playback_frames_decoded": 0,
-      "playback_frames_presented": 0,
+      "playback_sessions": [
+        {
+          "path": "/home/u/walls/clip.mp4",
+          "started": true,
+          "decoder_running": true,
+          "frames_decoded": 30,
+          "frames_presented": 13,
+          "frames_dropped": 0,
+          "pending_frames": 0,
+          "pending_bytes": 0,
+          "last_frame_pts_us": 1208334,
+          "origin_ms": 14690,
+          "next_due_ms": 0,
+          "error": null
+        }
+      ],
+      "active_decoder_sessions": 1,
+      "live_frame_paths": [],
+      "live_frame_bytes": 0,
+      "live_shm_pool_bytes": 24883200,
+      "retired_shm_pool_bytes": 0,
+      "graveyard_shm_pool_bytes": 0,
+      "live_gpu_pool_bytes": 0,
+      "retired_gpu_pool_bytes": 0,
+      "graveyard_gpu_pool_bytes": 0,
+      "frame_callbacks_outstanding": 0,
+      "callback_timed_out": false,
+      "playback_frames_decoded": 30,
+      "playback_frames_presented": 13,
       "playback_frames_dropped": 0,
+      "playback_pending_frames": 0,
+      "playback_pending_bytes": 0,
       "playback_errors": [],
       "active_peak": 5,
-      "active_render_targets": 2
+      "active_render_targets": 2,
+      "active_frame_bytes": 0,
+      "pending_prepared_bytes": 0,
+      "pending_prep_reserved_bytes": 0
     }
   }
 }
@@ -171,26 +216,41 @@ the daemon to apply a changed `graphics.backend`.
 
 Outputs expose sequence counters, active/pending counts, presented
 workspace/wallpaper/sequence, frame-callback readiness, presentation
-backpressure, playing path, active native `playback_paths` and
-`playback_frames_decoded/presented/dropped` plus per-path `playback_errors`,
-peak concurrency and active render target count. `status.player` is `"native"`
-when the built-in FFmpeg decoder is available; no external player is spawned.
-Every active transition exposes its immutable identity (sequence, output,
-source/destination workspace and paths), start time, duration, progress,
-lifecycle state (`created`, `running`, `completed`, `released`, or exceptional
-`failed`), effect/easing/direction, rendered/composited/occluded/presented frame
-counts, terminal-frame state, next due time and frame-interval diagnostics.
-Occluded transitions render their own frames without presenting them. Counters let clients distinguish
+backpressure, playing path, active native `playback_paths`, per-path
+`playback_sessions` (decoder running state, pending frames/bytes, last PTS,
+origin/next-due deadline and the preserved error string),
+`active_decoder_sessions`, `live_frame_paths`/`live_frame_bytes` (engine-owned
+animated frames), Wayland pool bytes (`live_shm_pool_bytes`,
+`retired_shm_pool_bytes`, `graveyard_shm_pool_bytes`, `live_gpu_pool_bytes`,
+`retired_gpu_pool_bytes`, `graveyard_gpu_pool_bytes`) plus
+`frame_callbacks_outstanding`/`callback_timed_out`,
+`playback_frames_decoded/presented/dropped`,
+`playback_errors`, pending playback counts/bytes, peak concurrency, active
+render target count, active/pending frame byte budgets. `status.player` is
+`"native"` when the built-in FFmpeg decoder is available; no external player is
+spawned. Every active transition exposes its immutable identity (sequence,
+output, source/destination workspace and paths), admitted/start time (the
+visible clock is unset until the first progress-0 frame is accepted by the
+backend), duration, progress, lifecycle state (`created`, `running`, `completed`,
+`released`, or exceptional `failed`), effect/easing/direction,
+rendered/composited/occluded/presented frame counts, terminal-frame state, next
+ due time, frame-interval diagnostics and timing fields (`prep_duration_ms`,
+`event_to_first_visible_ms`, `admission_to_first_submit_ms`,
+`first_submit_to_present_ms`, `visible_duration_ms`). Occluded transitions render
+their own frames without presenting them. Counters let clients distinguish
 preparation failures, overloaded pending queues and GPU fallbacks from active
 animation progress. `started_transitions`/`completed_transitions`/
-`released_transitions` balance once an output settles; started transitions are
-never cancelled by newer workspace events.
+`released_transitions` balance once an output settles; a newer workspace event
+supersedes older pending/running workspace transitions (completing/releasing them)
+without counting failures, while explicit sets, previews, startup and re-assert
+cuts keep independent lifecycles.
 
-Workspace events are assigned monotonic sequence ids at ingestion and admitted in
-that order per output even when preparation finishes out of order. A `4 → 3 → 4`
-burst runs both transitions concurrently and settles on workspace 4's wallpaper;
-`wallpaper.changed`/`palette.changed` are published for the newest committed
-destination, never for an older late completion.
+Workspace events are assigned monotonic sequence ids atomically at submission and
+admitted in that order per output even when preparation finishes out of order.
+A `4 → 3 → 4` burst settles on workspace 4's wallpaper with only the latest
+workspace transition consuming resources; `wallpaper.changed`/`palette.changed`
+are published for the newest committed destination of the focused monitor, never
+for an older late completion or an unfocused monitor overwrite.
 
 `wallpaper.set` with `wallpaper_only` paints and assigns without generating a
 palette or rendering templates, and publishes no `palette.changed` /

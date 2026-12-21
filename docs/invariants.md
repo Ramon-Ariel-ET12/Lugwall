@@ -38,7 +38,12 @@ tests. Treat them as review checklist items when changing the implementation.
 - A workspace switch triggers two forced `Effect::Cut` re-assert transitions
   after the settle interval to correct a frame replaced by the compositor's own
   animation. Re-asserts are deferred while any transition is active on the
-  output, have newer sequence ids, and never cancel an older transition.
+  output, have newer sequence ids, and are ordinary non-cancelled transitions.
+- A newer workspace event supersedes older pending/running `RequestKind::Workspace`
+  transitions on the same output (latest-request-wins): their resources are
+  dropped immediately and their results are completed/released without a
+  palette commit. Explicit `Set`, `Preview`, `Startup` and `Reassert` requests
+  are not cancelled by workspace supersession.
 - `shown` is the target intent; `incomplete` marks a failed/backpressured final
   presentation so a later correction cannot skip it. A partial blend from an
   older transition is never treated as the final destination of a newer event.
@@ -51,29 +56,55 @@ tests. Treat them as review checklist items when changing the implementation.
   `Created → Running → Completed → Released`. `Failed` is only for exceptional
   shutdown, output removal, unrecoverable renderer failure or a 5 s presentation
   stall; it is followed by `Released`.
-- No new event may cancel, freeze, reset, restart, replace or overwrite a
-  started transition. `Engine` has no latest-state-wins cancellation generation
-  for active animations.
-- Multiple transitions are active concurrently per output (cap 16 active, 64
-  pending per output). A full active set leaves prepared requests queued in
-  sequence order; pending overflow returns an explicit overload error and is
-  counted, never an unbounded queue. Every started transition reaches a terminal
-  state.
-- Progress is elapsed-time based: `(now - started_at) / duration`. All active
-  transitions advance every scheduler step, render each due frame into their
-  own target and complete independently, even when visually occluded. A
-  transition only releases after its progress-1.0 terminal frame was generated;
-  occluded frames are counted in `occluded_frames` and are not presented. Only
-  the highest-sequence layer is visible because every current effect renders a
-  full-screen opaque frame; older layers cannot overwrite a newer destination.
-  `completed_top` records the newest completed destination, and late older
-  completions never replace it.
+- Workspace transitions are cancelled/replaced by a newer workspace event as
+  described above; explicit sets, previews, startup and re-assert cuts retain
+  immutable independent lifecycles and are never reset or overwritten.
+- Multiple transitions can be active concurrently per output (cap 16 active, 64
+  pending per output) for non-superseded work. A full active set leaves
+  prepared requests queued in sequence order; pending overflow returns an
+  explicit overload error and is counted, never an unbounded queue. Every
+  started transition reaches a terminal state.
+- Progress is elapsed-time based from an explicit visible clock:
+  `(now - started_at) / duration`, with `started_at = None` while the
+  transition is `Created` and waiting for preparation, resource construction or
+  its first presentation opportunity. The progress-0 frame is rendered before
+  the clock starts; `started_at` is set only after the backend accepts that
+  frame. Waiting for preparation, a Wayland frame callback or an unavailable
+  presentation slot therefore does not consume configured duration. A
+  transition that is rendered already occluded by a newer active layer starts
+  its clock when its progress-0 frame becomes occluded so it can finish
+  independently without leaking resources. In the daemon paint loop, clock
+  timestamps are sampled from the wall clock after synchronous construction,
+  render and presentation work; unit tests keep injected virtual time. Startup
+  latency is therefore visible in `prep_duration_ms`,
+  `admission_to_first_submit_ms`, `first_submit_to_present_ms` and
+  `event_to_first_visible_ms`, but never consumes configured animation
+  duration. All active transitions advance every scheduler step, render each
+  due frame into their own target and complete independently, even when
+  visually occluded. A transition only releases after
+  its progress-1.0 terminal frame was generated; occluded frames are counted in
+  `occluded_frames` and are not presented. A terminal frame that becomes
+  occluded before it reaches the backend is released immediately rather than
+  left in `active_transitions`. While a transition frame is rendered or
+  presented outside the output lock, its diagnostic snapshot remains in the
+  output's in-flight slot and is included in `active_transitions`; status
+  polling never observes a false active gap, and destination fields are updated
+  together with reinsertion. Only the highest-sequence layer is visible
+  because every current effect renders a full-screen opaque frame; older layers
+  cannot overwrite a newer destination. `completed_top` records the newest
+  completed destination, and late older completions never replace it.
 - A new transition's source snapshot is the immutable destination snapshot of
   the previously activated transition (or the seeded image), never a delayed
   global query or a partially presented composite frame. Its source workspace
   is that snapshot's workspace. Newer layers never mutate the snapshots of
   older transitions.
 - `duration_ms` is a timeline target, not an end-to-end display guarantee.
+  Runtime `wallpaper.transition` changes (`transition`, `easing`, `duration_ms`)
+  apply only to transitions admitted afterwards; an active transition's
+  duration, easing and effect are immutable and its progress is not reset.
+- Post-switch `Reassert` cuts are deferred while any transition is pending or
+  active on the output, so a delayed compositor-settle correction can never
+  interrupt or replace a visible workspace transition.
 - Re-asserts/startup use forced cuts; an event storm cannot replay an animation
   that is already heading to the same target.
 
@@ -104,16 +135,21 @@ tests. Treat them as review checklist items when changing the implementation.
   only the immutable frames they need while rendering, and completed snapshots
   hold metadata rather than pixels. Animated paths stay registered in
   `playback_paths` while an active transition source/destination or the
-  completed top layer references them; while any transition covers the layer
-  the native decoder is suspended and its FFmpeg frame pool released, and it
-  resumes only if that layer becomes top again. A newer event suspends an
-  outgoing animated decoder before preparing the replacement, never stops or
-  removes its ownership entry before the transition releases, and never opens a
-  decoder for a queued request that never starts. Playback uses a paced
-  rendezvous channel plus a frame-consumed acknowledgement; at most one decoded
-  BGRA frame is live outside the decoder and late frames are dropped with
-  counters instead of blocking clocks or growing memory. A decoder error never
-  stops transition progress or clears the last valid frame.
+  completed top layer references them; decoders keep running while referenced
+  (including during outgoing/incoming transitions) so live frames continue to
+  feed the transition snapshots. When the last active/completed reference
+  releases, the session is removed, its live frame is dropped, and the decoder
+  worker is cancelled and joined by a bounded reaper thread off the paint
+  thread. Queued requests that never start never open a decoder, and a
+  `(monitor, path)` pair never has duplicate active sessions. Playback uses a
+  paced one-slot channel (send then wake, no wake/empty-poll race) plus a
+  frame-consumed acknowledgement; at most one
+  decoded BGRA frame is live outside the decoder and late frames are dropped
+  with counters instead of blocking clocks or growing memory. Decoder open/
+  decode/presentation errors are preserved in logs and diagnostics and never
+  stop transition progress or clear the last valid frame. Stopping FFmpeg
+  reclaims clean file pages of NODELETE companion libraries and trims idle
+  glibc heap; mappings and PSS/USS remain measurable.
 - Shutdown/output removal are the only lifecycle cancellation exceptions: they
   move pending/active entries to `Failed`/`Released` explicit terminal states
   and stop their players.
@@ -221,14 +257,30 @@ tests. Treat them as review checklist items when changing the implementation.
   MP4/MOV/M4V are demuxed by `media/mp4_demux.c` (no `libavformat`); other
   containers fall back to lazily loaded `libavformat`. Playback uses one paced
   worker per path, a rendezvous channel, one decoded BGRA frame live at a time,
-  and explicit frame-consumed acknowledgements. Native decoders are suspended
-  while a transition covers their layer (including before preparing the next
-  wallpaper), releasing FFmpeg frame pools; transitions render from the frozen
-  poster/last frame and resume only if the layer becomes top again.
+  and explicit frame-consumed acknowledgements. Native decoders keep running
+  while transitions reference their source/destination path, feeding live
+  frames into transition snapshots; when the last reference releases they stop
+  and a bounded reaper joins their worker threads. Stopping FFmpeg reclaims
+  clean file pages of NODELETE companion libraries and trims idle heap; mappings
+  and PSS/USS remain measurable.
 - The daemon configures glibc with `M_ARENA_MAX = 1` and a fixed 256 KiB
   `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` (`daemon/process.rs`) so released
   full-frame buffers are unmapped instead of retained in thread arenas; this is
-  allocator configuration, not a leak mask.
+  allocator configuration, not a leak mask. The engine trims idle heap when an
+  output has no transitions, pending preparation or playback, and the FFmpeg
+  shim releases non-baseline clean file mappings plus heap when the last
+  decoder closes; PSS/USS and mappings stay observable.
+- Installed runtime invariant: `/usr/bin/lugwall` must come from the validated
+  `lugwall-git` package built from the current source (including local fixes),
+  and the running `__daemon` process must resolve its `/proc/<pid>/exe` to that
+  binary. `lugwall status` must not expose removed `frame_cache_bytes` or
+  `preloaded_cache_bytes` fields; `auto` must select `cpu`/`wl_shm`, static
+  wallpapers must not map FFmpeg or Vulkan/LLVM libraries, and the strict
+  acceptance gates are binary `STATIC_RSS_MIB < 10` and `ANIMATED_RSS_MIB < 70`
+  (never `<=`). The regression probe lives in `scripts/memory_regression.py`
+  and refuses concurrent daemons; package installation is automated by
+  `scripts/setup_lugwall_git.sh`, which snapshots the exact working tree so
+  uncommitted fixes cannot be omitted.
 - GPU render failures fall back to CPU at runtime and record `fallback_reason`;
   DMA-BUF presentation failure falls back to `wl_shm` readback per output;
   failed explicit-sync setup retries implicit DMA-BUF.
@@ -251,9 +303,11 @@ tests. Treat them as review checklist items when changing the implementation.
 - Runtime diagnostics (`status.runtime`) expose per-output sequence counters,
   active/pending counts, presented state, frame callback readiness, playing
   path, active playback paths plus decoded/presented/dropped/error playback
-  counters, active render target counts and per-transition
-  identity/progress/lifecycle; `LUGWALL_DEBUG` logs start/completion/failure
-  events, not per-frame noise.
+  counters, per-session playback diagnostics, live-frame ownership, live and
+  retired Wayland SHM/GPU pool bytes, frame callbacks outstanding, active
+  render target counts and per-transition identity/progress/lifecycle plus
+  received/prep/admission/first-submit/first-present timing fields;
+  `LUGWALL_DEBUG` logs start/completion/failure events, not per-frame noise.
 - Backend contract types (`Effect`, `Easing`, `Direction`, `TransitionSpec`) are
   defined once in `lugwall-core::render`; CPU (`lugwall-cpu`) and GPU
   (`lugwall-gpu`) implement pixels without redefining names or easing curves.

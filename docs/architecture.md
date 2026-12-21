@@ -58,9 +58,12 @@ JSON-RPC connection (`ipc::Client`) with a 60 s reply timeout.
   work), persists state, and runs palette/template chains. It submits paint
   requests to the engine and waits only for preparation/admission; it never
   drives transition frames.
-- **Theme sync thread** (`pipeline.rs`): consumes `WallpaperCommitted` notices
-  from the paint thread for workspace events and regenerates the palette/theme
-  for the final destination without blocking animation.
+- **Theme sync thread** (`pipeline.rs`): consumes the latest-wins `ThemeQueue`
+  notice for the focused monitor's newest committed workspace and regenerates
+  the palette/theme without blocking animation. Older pending notices are
+  replaced by newer ones; a generation that became obsolete before publishing
+  is discarded, and the global `palette.json` policy is the focused monitor's
+  active wallpaper.
 - **Paint thread** (`pipeline.rs`): the single presentation owner. It owns
   `Engine::step_presentations`, checks backend `frame_ready`, advances and
   renders every active transition independently (including occluded layers),
@@ -78,16 +81,22 @@ JSON-RPC connection (`ipc::Client`) with a 60 s reply timeout.
   per active `(monitor, path)` pair decodes GIF/video frames with lazily loaded
   FFmpeg/swscale. MP4/MOV/M4V use the native ISO BMFF demuxer; other containers
   load `libavformat` only on fallback. Frames are sent through a rendezvous
-  channel and acknowledged when presented, so at most one decoded BGRA frame is
-  live outside the decoder; FFmpeg libraries are unloaded when the last decoder
-  closes. Decoders are suspended while a transition covers the layer and while
-  an outgoing animated layer prepares its replacement, then resumed if the
-  layer becomes top again. No `mpvpaper` or external player process exists.
+  channel and acknowledged when the engine consumes them, so at most one
+  decoded BGRA frame is live outside the decoder; decoders keep running while
+  an active transition references their path and stop once the last reference
+  releases. A bounded reaper thread joins stopped workers; FFmpeg libraries are
+  unloaded when the last decoder closes and idle heap is trimmed. No `mpvpaper`
+  or external player process exists.
 - **Workspace watcher thread** (`watch::watch`): reads the Hyprland event socket
-  and sends `Switch` values to the pipeline; reconnects with bounded backoff.
-  The watcher callback captures the event's monotonic sequence and timestamp
-  immediately and resolves the captured workspace id, never a delayed global
-  active-workspace query.
+  and enqueues `Switch` values in a bounded mailbox; reconnects with bounded
+  backoff. It never forks `hyprctl` itself.
+- **Workspace switch thread** (`pipeline.rs`): drains that mailbox, resolves the
+  captured workspace id/output association (discovering monitors only for bare
+  multi-monitor events), submits the engine request (which allocates the
+  monotonic sequence atomically under `submit_lock`), and applies
+  latest-request-wins cancellation to older pending/running workspace
+  transitions on that output. A delayed global active-workspace query is never
+  substituted for the captured workspace id.
 - **Signal thread** (`daemon.rs`): SIGHUP calls `Daemon::reload`; SIGTERM/SIGINT
   run the orderly shutdown path.
 - **Event hub dispatcher** (`ipc::EventHub`): serializes sequenced event batches
@@ -109,15 +118,20 @@ jobs are drained into an ordered plan (`DRAIN_BATCH_MAX = 64`):
 - a newer queued `Set` for the same `(monitor, workspace)` supersedes an older
   queued waiter (which receives `"superseded by a newer wallpaper request"`);
 - queued previews are newest-per-monitor and superseded waiters get an error;
-- workspace events are **not** queued through the worker: `Pipeline::request_switch`
-  captures `WorkspaceEvent { sequence_id, output_id, workspace_id, workspace,
-  received_at }` at ingestion and submits directly to the async engine, so the
-  event stream is not blocked by palette/template work or an older animation;
+- workspace events are **not** queued through the worker: the watcher enqueues a
+  `Switch` on a bounded mailbox and the dedicated switch thread resolves and
+  submits `WorkspaceEvent { output_id, workspace_id, workspace, received_at }`
+  to the async engine; the engine assigns the sequence id atomically with
+  pending insertion (no stale-sequence race between submitters);
 - only consecutive duplicate events for the same output/workspace/path are
   dropped (Hyprland emits both `workspace` and `workspacev2` for one switch);
-- the engine admits requests per output in sequence order even when preparation
-  completes out of order. Only not-yet-started requests are coalesced; a
-  started transition is never cancelled, reset or overwritten by a newer event.
+- workspace events are latest-request-wins: submitting a newer workspace request
+  removes older pending workspace requests and releases older pending/active
+  workspace transitions on that output as completed/released, so no obsolete
+  workspace animation keeps consuming CPU/GPU. Explicit `Set`, `Preview`,
+  `Startup` and `Reassert` requests keep their independent lifecycles. The
+  general per-output caps (16 active, 64 pending, frame/preparation byte
+  budgets) still bound all work.
 
 Each worker operation allocates an `EventOperation` sequence (`seq`) when it
 starts. Events belonging to one operation share that sequence; the hub

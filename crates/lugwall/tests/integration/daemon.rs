@@ -563,7 +563,11 @@ fn protocol_errors_are_typed() {
         .call(methods::WALLPAPER_TRANSITION, json!({"name": "fade"}))
         .unwrap();
     assert_eq!(tr["transition"], json!("fade"));
-    assert_eq!(tr["easing"], json!("ease-out"));
+    assert_eq!(tr["easing"], json!("ease-in-out"));
+    assert_eq!(tr["duration_ms"], json!(600));
+    for field in ["supported_transitions", "supported_easings"] {
+        assert!(tr[field].as_array().is_some_and(|a| !a.is_empty()), "{tr}");
+    }
     for name in ["zoom", "blur", "wipe", "circle", "split", "none"] {
         let reply: Value = c
             .call(methods::WALLPAPER_TRANSITION, json!({"name": name}))
@@ -585,6 +589,100 @@ fn protocol_errors_are_typed() {
     let current: Value = c.call(methods::WALLPAPER_TRANSITION, json!({})).unwrap();
     assert_eq!(current["transition"], json!("none"));
     assert_eq!(current["easing"], json!("linear"));
+
+    // Duration, easing and transition update atomically and reject invalid
+    // values (out of range, wrong type, unknown names) without changing state.
+    let before = current.clone();
+    for bad in [
+        json!({"duration_ms": 49}),
+        json!({"duration_ms": 2001}),
+        json!({"duration_ms": "600"}),
+        json!({"duration_ms": 600.5}),
+        json!({"name": 7}),
+        json!({"easing": false}),
+        json!({"name": "spin"}),
+        json!({"easing": "bounce"}),
+        json!({"name": "fade", "duration_ms": 20}),
+    ] {
+        let err = c
+            .call(methods::WALLPAPER_TRANSITION, bad.clone())
+            .expect_err(&format!("must reject {bad}"));
+        match err {
+            ipc::IpcError::Remote { code, .. } => assert_eq!(code, -32602, "{bad}"),
+            other => panic!("unexpected error for {bad}: {other}"),
+        }
+        let now: Value = c.call(methods::WALLPAPER_TRANSITION, json!({})).unwrap();
+        assert_eq!(now["transition"], before["transition"], "{bad}");
+        assert_eq!(now["easing"], before["easing"], "{bad}");
+        assert_eq!(now["duration_ms"], before["duration_ms"], "{bad}");
+    }
+    let updated: Value = c
+        .call(
+            methods::WALLPAPER_TRANSITION,
+            json!({"name": "circle", "easing": "ease-in", "duration_ms": 1000}),
+        )
+        .unwrap();
+    assert_eq!(updated["transition"], json!("circle"));
+    assert_eq!(updated["easing"], json!("ease-in"));
+    assert_eq!(updated["duration_ms"], json!(1000));
+    let partial: Value = c
+        .call(methods::WALLPAPER_TRANSITION, json!({"duration_ms": 750}))
+        .unwrap();
+    assert_eq!(partial["transition"], json!("circle"));
+    assert_eq!(partial["easing"], json!("ease-in"));
+    assert_eq!(partial["duration_ms"], json!(750));
+    let status: Value = c.call(methods::STATUS, json!({})).unwrap();
+    assert_eq!(status["animation"]["transition"], json!("circle"));
+    assert_eq!(status["animation"]["easing"], json!("ease-in"));
+    assert_eq!(status["animation"]["duration_ms"], json!(750));
+}
+
+/// Runtime animation settings are written to config.toml atomically (keeping
+/// comments and unrelated keys), survive a daemon restart, and explicit values
+/// in the file are loaded without being overwritten by defaults.
+#[test]
+fn animation_settings_persist_and_survive_daemon_restart() {
+    let mut sb = Sandbox::start();
+    let config_path = sb.root.join("home/.config/lugwall/config.toml");
+    let original = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, format!("# keep this comment\n{original}")).unwrap();
+    let mut c = sb.client();
+    // Explicit transition from the file survives; missing duration/easing use
+    // the new defaults.
+    let initial: Value = c.call(methods::WALLPAPER_TRANSITION, json!({})).unwrap();
+    assert_eq!(initial["transition"], json!("none"));
+    assert_eq!(initial["easing"], json!("ease-in-out"));
+    assert_eq!(initial["duration_ms"], json!(600));
+    let changed: Value = c
+        .call(
+            methods::WALLPAPER_TRANSITION,
+            json!({"name": "wipe", "easing": "linear", "duration_ms": 1250}),
+        )
+        .unwrap();
+    assert_eq!(changed["transition"], json!("wipe"));
+    assert_eq!(changed["easing"], json!("linear"));
+    assert_eq!(changed["duration_ms"], json!(1250));
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(text.contains("# keep this comment"), "{text}");
+    assert!(text.contains("transition = \"wipe\""), "{text}");
+    assert!(text.contains("duration_ms = 1250"), "{text}");
+    assert!(text.contains("easing = \"linear\""), "{text}");
+    assert!(
+        text.contains("[templates.gtk3]"),
+        "unrelated sections lost: {text}"
+    );
+
+    // Restart on the same sandbox: the persisted effective values load back.
+    sb.restart();
+    let mut c = sb.client();
+    let restarted: Value = c.call(methods::WALLPAPER_TRANSITION, json!({})).unwrap();
+    assert_eq!(restarted["transition"], json!("wipe"));
+    assert_eq!(restarted["easing"], json!("linear"));
+    assert_eq!(restarted["duration_ms"], json!(1250));
+    let status: Value = c.call(methods::STATUS, json!({})).unwrap();
+    assert_eq!(status["animation"]["transition"], json!("wipe"));
+    assert_eq!(status["animation"]["easing"], json!("linear"));
+    assert_eq!(status["animation"]["duration_ms"], json!(1250));
 }
 
 /// The user copy wins, and deleting it falls back to the system default.

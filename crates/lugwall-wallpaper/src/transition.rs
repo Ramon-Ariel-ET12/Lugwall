@@ -7,10 +7,10 @@
 pub use lugwall_core::render::{direction_for, ease, Direction, Easing, Effect, TransitionSpec};
 pub use lugwall_cpu::Transition;
 
-/// Default switch animation length. Short on purpose: a wallpaper switch
-/// should feel immediate, and the compositor already animates workspace
-/// changes. Override with `[wallpaper] duration_ms`.
-pub const DEFAULT_DURATION_MS: u64 = 200;
+/// Default switch animation length, long enough for every effect and easing
+/// curve to be perceptible during normal workspace navigation. Override with
+/// `[wallpaper] duration_ms` (50..=2000 ms).
+pub const DEFAULT_DURATION_MS: u64 = 600;
 /// Nominal sampling cadence. The scheduler schedules samples at `k / FPS`
 /// deadlines and derives progress from elapsed time; if rendering takes
 /// longer, overdue samples are skipped rather than stretching the timeline.

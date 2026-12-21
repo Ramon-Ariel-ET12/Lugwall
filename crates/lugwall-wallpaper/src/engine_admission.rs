@@ -3,24 +3,36 @@ use super::*;
 impl Engine {
     pub(crate) fn ingest_prep_results(&self) {
         while let Some(result) = self.prep.try_recv() {
-            let Some(handle) = self.get_output_handle(&result.output_id) else {
+            let PrepResult {
+                sequence_id,
+                output_id,
+                path,
+                result,
+                prep_started_at,
+                prep_finished_at,
+                prep_duration,
+            } = result;
+            let Some(handle) = self.get_output_handle(&output_id) else {
                 continue;
             };
             let mut out = locks::lock(&handle);
-            let is_head = out.pending.keys().next().copied() == Some(result.sequence_id);
+            let is_head = out.pending.keys().next().copied() == Some(sequence_id);
             let current_prepared = out.pending_prepared_bytes;
             let mut scheduled_release = 0usize;
             let mut prepared_add = 0usize;
             let mut matched = false;
-            if let Some(pending) = out.pending.get_mut(&result.sequence_id) {
-                if pending.request.path == result.path && pending.prepared.is_none() {
+            if let Some(pending) = out.pending.get_mut(&sequence_id) {
+                if pending.request.path == path && pending.prepared.is_none() {
                     matched = true;
+                    pending.prep_started_at = Some(prep_started_at);
+                    pending.prep_finished_at = Some(prep_finished_at);
+                    pending.prep_duration = Some(prep_duration);
                     if pending.prep_scheduled {
                         scheduled_release = pending.prep_bytes;
                         pending.prep_scheduled = false;
                         pending.prep_bytes = 0;
                     }
-                    match result.result {
+                    match result {
                         Ok(media) => {
                             let bytes = prepared_bytes(&media);
                             let fits = current_prepared.saturating_add(bytes)
@@ -182,6 +194,7 @@ impl Engine {
             return StepReport::default();
         }
         self.ingest_prep_results();
+        let mut now = self.step_timestamp(now);
         *locks::lock(&self.last_step) = now;
         let mut report = StepReport::default();
         let handles: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
@@ -194,7 +207,11 @@ impl Engine {
             list
         };
         for (name, handle) in handles {
+            // Live mode refreshes the timestamp so synchronous work on an
+            // earlier output does not age clocks on the next one.
+            now = self.step_timestamp(now);
             let _ = self.schedule_pending_preps(&handle);
+            self.cancel_superseded_workspaces(&name, &handle);
             self.admit_ready(&name, &handle, now, &mut report);
             self.reconcile_playback(&name, &handle);
             self.poll_playback(&name, &handle, now);
@@ -248,7 +265,8 @@ impl Engine {
             if !ready {
                 break;
             }
-            let (request, prepared) = {
+            let admitted_at = self.step_timestamp(now);
+            let (request, prepared, timing) = {
                 let mut out = locks::lock(handle);
                 let Some((&seq, _)) = out.pending.iter().next() else {
                     break;
@@ -257,7 +275,14 @@ impl Engine {
                     break;
                 };
                 let prepared = pending.prepared.expect("checked ready");
-                (pending.request, prepared)
+                let timing = RequestTiming {
+                    received_at: pending.received_at,
+                    prep_started_at: pending.prep_started_at,
+                    prep_finished_at: pending.prep_finished_at,
+                    prep_duration: pending.prep_duration,
+                    admitted_at,
+                };
+                (pending.request, prepared, timing)
             };
             let media = match prepared {
                 Ok(media) => media,
@@ -268,26 +293,9 @@ impl Engine {
             };
             let media_animated = media.animated;
             let media_palette = media.palette_path.clone();
-            // If the outgoing layer is animated, release its decoder/frame pool
-            // before decoding the source poster and building render targets.
-            // The transition shows the frozen source frame; the decoder is
-            // suspended (and resumed if that layer becomes top again).
-            let source_animated_path = {
-                let out = locks::lock(handle);
-                out.latest_destination
-                    .as_ref()
-                    .filter(|s| s.animated && !s.path.is_empty())
-                    .map(|s| s.path.clone())
-            };
-            if let Some(path) = source_animated_path {
-                self.player.suspend(&request.output_id, &path);
-            }
-            let built = self.build_active(handle, &request, media, now);
+            let built = self.build_active(handle, &request, media, timing);
             let active = match built {
-                Ok(mut active) => {
-                    active.state = TransitionState::Running;
-                    active
-                }
+                Ok(active) => active,
                 Err(error) => {
                     self.fail_request(&request, error, report);
                     continue;
@@ -326,7 +334,11 @@ impl Engine {
                 direction: active.direction,
                 duration_ms: active.duration.as_millis() as u64,
                 kind: active.request_kind,
-                started_at: active.started_at,
+                admitted_at: active.admitted_at,
+                received_at: active.received_at,
+                prep_started_at: active.prep_started_at,
+                prep_finished_at: active.prep_finished_at,
+                prep_duration: active.prep_duration,
             };
             let destination_snapshot = active.destination.metadata();
             {
@@ -439,8 +451,9 @@ impl Engine {
         handle: &Arc<Mutex<OutputRuntime>>,
         request: &PaintRequest,
         media: PreparedMedia,
-        now: Instant,
+        timing: RequestTiming,
     ) -> Result<ActiveTransition, String> {
+        let now = timing.admitted_at;
         let (
             source_frame_hint,
             source_ws,
@@ -626,7 +639,14 @@ impl Engine {
             direction,
             easing: request.easing,
             duration,
-            started_at: now,
+            admitted_at: timing.admitted_at,
+            started_at: None,
+            received_at: Some(timing.received_at),
+            prep_started_at: timing.prep_started_at,
+            prep_finished_at: timing.prep_finished_at,
+            prep_duration: timing.prep_duration,
+            first_submit_at: None,
+            first_presented_at: None,
             state: TransitionState::Created,
             width: w,
             height: h,
@@ -634,11 +654,7 @@ impl Engine {
             front: None,
             scratch: None,
             recycle: None,
-            next_due: if instant {
-                now
-            } else {
-                now + transition::frame_period()
-            },
+            next_due: now,
             terminal_frame_rendered: false,
             front_presented: false,
             rendered_frames: 0,

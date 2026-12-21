@@ -32,6 +32,8 @@ pub enum ConfigError {
     },
     #[error("invalid value for {key}: {detail}")]
     Invalid { key: String, detail: String },
+    #[error("cannot persist config file {path}: {detail}")]
+    Persist { path: PathBuf, detail: String },
 }
 
 impl ConfigError {
@@ -95,8 +97,8 @@ impl TransitionKind {
 pub enum EasingKind {
     Linear,
     EaseIn,
-    #[default]
     EaseOut,
+    #[default]
     EaseInOut,
 }
 
@@ -216,10 +218,9 @@ impl Default for WallpaperSection {
             dir: None,
             preload_threads: 0,
             transition: TransitionKind::default(),
-            // `derive(Default)` would give 0 and the engine would clamp that to
-            // 50 ms, so a config file without the key would animate at the
-            // floor instead of the documented default.
-            duration_ms: 200,
+            // The visible animation length in milliseconds. A config file
+            // without this key inherits 600 ms; explicit values are preserved.
+            duration_ms: 600,
             easing: EasingKind::default(),
         }
     }
@@ -373,7 +374,14 @@ impl Config {
                 cfg.base_dir = parent.to_path_buf();
             }
         }
-        cfg.wallpaper.duration_ms = cfg.wallpaper.duration_ms.clamp(50, 2000);
+        let raw_duration = cfg.wallpaper.duration_ms;
+        cfg.wallpaper.duration_ms = raw_duration.clamp(50, 2000);
+        if cfg.wallpaper.duration_ms != raw_duration {
+            eprintln!(
+                "lugwall: warning: wallpaper.duration_ms={raw_duration} is outside 50..2000; using {} ms",
+                cfg.wallpaper.duration_ms
+            );
+        }
         cfg.normalize_paths();
         cfg.apply_env();
         cfg.validate()?;
@@ -513,6 +521,19 @@ impl Config {
                 ),
             }
         }
+        if let Some(v) = env("LUGWALL_DURATION_MS") {
+            match v.trim().parse::<u64>() {
+                Ok(ms) if (50..=2000).contains(&ms) => {
+                    self.wallpaper.duration_ms = ms;
+                    self.provenance
+                        .env_keys
+                        .insert("wallpaper.duration_ms".into());
+                }
+                _ => eprintln!(
+                    "lugwall: ignoring LUGWALL_DURATION_MS={v:?} (expected an integer in 50..2000)"
+                ),
+            }
+        }
         if let Some(v) = env("LUGWALL_GRAPHICS_BACKEND") {
             match GraphicsKind::parse(&v) {
                 Some(kind) => {
@@ -541,6 +562,80 @@ impl Config {
                 self.provenance.env_keys.insert("wallpaper.dir".into());
             }
         }
+    }
+
+    /// Atomically persist the runtime animation choices in `config.toml`.
+    ///
+    /// The file is edited as a TOML document, not regenerated from `Config`,
+    /// so comments, formatting, template sections and unrelated user keys are
+    /// preserved. A missing file is created with only `[wallpaper]`. The
+    /// replacement is written to a sibling temporary file and renamed so a
+    /// crash can never leave a truncated configuration behind.
+    pub fn persist_wallpaper_animation(
+        path: &Path,
+        transition: TransitionKind,
+        duration_ms: u64,
+        easing: EasingKind,
+    ) -> Result<(), ConfigError> {
+        let duration_ms = duration_ms.clamp(50, 2000);
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(ConfigError::Persist {
+                    path: path.to_path_buf(),
+                    detail: format!("cannot read existing file: {e}"),
+                })
+            }
+        };
+        let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| ConfigError::Persist {
+            path: path.to_path_buf(),
+            detail: format!("existing file is not valid TOML: {e}"),
+        })?;
+        if !doc.contains_key("wallpaper") {
+            doc["wallpaper"] = toml_edit::table();
+        }
+        let table = doc
+            .get_mut("wallpaper")
+            .and_then(toml_edit::Item::as_table_mut)
+            .ok_or_else(|| ConfigError::Persist {
+                path: path.to_path_buf(),
+                detail: "existing 'wallpaper' key is not a table".into(),
+            })?;
+        table["transition"] = toml_edit::value(transition.as_str());
+        table["duration_ms"] = toml_edit::value(duration_ms as i64);
+        table["easing"] = toml_edit::value(easing.as_str());
+
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            std::fs::create_dir_all(parent).map_err(|e| ConfigError::Persist {
+                path: path.to_path_buf(),
+                detail: format!("cannot create config directory: {e}"),
+            })?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, doc.to_string()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ConfigError::Persist {
+                path: path.to_path_buf(),
+                detail: format!("cannot write temporary file: {e}"),
+            });
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ConfigError::Persist {
+                path: path.to_path_buf(),
+                detail: format!("cannot replace config file: {e}"),
+            });
+        }
+        Ok(())
     }
 
     /// Flat `dotted.key -> (value, origin)` view for `lugwall config get`.
@@ -643,8 +738,8 @@ mod tests {
         let cfg = Config::load(Path::new("/nonexistent/lugwall.toml")).unwrap();
         assert!(cfg.palette.cache);
         assert_eq!(cfg.wallpaper.transition, TransitionKind::Slide);
-        assert_eq!(cfg.wallpaper.duration_ms, 200);
-        assert_eq!(cfg.wallpaper.easing, EasingKind::EaseOut);
+        assert_eq!(cfg.wallpaper.duration_ms, 600);
+        assert_eq!(cfg.wallpaper.easing, EasingKind::EaseInOut);
         assert_eq!(cfg.theme.variant_mode, VariantMode::Auto);
         assert_eq!(cfg.graphics.backend, GraphicsKind::Auto);
     }
@@ -693,8 +788,8 @@ mod tests {
     fn partial_sections_keep_documented_defaults() {
         let cfg: Config = toml::from_str("[wallpaper]\ntransition = \"fade\"\n").unwrap();
         assert_eq!(cfg.wallpaper.transition, TransitionKind::Fade);
-        assert_eq!(cfg.wallpaper.duration_ms, 200);
-        assert_eq!(cfg.wallpaper.easing, EasingKind::EaseOut);
+        assert_eq!(cfg.wallpaper.duration_ms, 600);
+        assert_eq!(cfg.wallpaper.easing, EasingKind::EaseInOut);
         assert!(cfg.palette.cache);
         assert_eq!(cfg.palette.contrast, 0.0);
     }
@@ -822,15 +917,18 @@ mod tests {
         std::fs::write(&path, "[wallpaper]\ntransition = \"fade\"\n").unwrap();
         std::env::set_var("LUGWALL_TRANSITION", "cut");
         std::env::set_var("LUGWALL_EASING", "linear");
+        std::env::set_var("LUGWALL_DURATION_MS", "750");
         std::env::set_var("LUGWALL_VARIANT_MODE", "light");
         std::env::set_var("LUGWALL_GRAPHICS_BACKEND", "cpu");
         let cfg = Config::load(&path).unwrap();
         std::env::remove_var("LUGWALL_TRANSITION");
         std::env::remove_var("LUGWALL_EASING");
+        std::env::remove_var("LUGWALL_DURATION_MS");
         std::env::remove_var("LUGWALL_VARIANT_MODE");
         std::env::remove_var("LUGWALL_GRAPHICS_BACKEND");
         assert_eq!(cfg.wallpaper.transition, TransitionKind::None);
         assert_eq!(cfg.wallpaper.easing, EasingKind::Linear);
+        assert_eq!(cfg.wallpaper.duration_ms, 750);
         assert_eq!(cfg.theme.variant_mode, VariantMode::Light);
         assert_eq!(cfg.graphics.backend, GraphicsKind::Cpu);
         let _ = std::fs::remove_dir_all(&dir);
@@ -867,6 +965,87 @@ mod tests {
         assert_eq!(view["templates.waybar.input_path"].0, "(by name)");
         assert_eq!(view["theme.variant_mode"].1, "default");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_duration_and_easing_survive_and_missing_keys_inherit_defaults() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = temp_config("explicit-animation");
+        std::fs::write(
+            &path,
+            "[wallpaper]\ntransition = \"wipe\"\nduration_ms = 1250\neasing = \"linear\"\n",
+        )
+        .unwrap();
+        let explicit = Config::load(&path).unwrap();
+        assert_eq!(explicit.wallpaper.transition, TransitionKind::Wipe);
+        assert_eq!(explicit.wallpaper.duration_ms, 1250);
+        assert_eq!(explicit.wallpaper.easing, EasingKind::Linear);
+
+        // Missing keys inherit the new defaults without touching the file.
+        let (dir2, path2) = temp_config("inherit-animation");
+        std::fs::write(&path2, "[wallpaper]\ntransition = \"circle\"\n").unwrap();
+        let inherited = Config::load(&path2).unwrap();
+        assert_eq!(inherited.wallpaper.transition, TransitionKind::Circle);
+        assert_eq!(inherited.wallpaper.duration_ms, 600);
+        assert_eq!(inherited.wallpaper.easing, EasingKind::EaseInOut);
+        assert_eq!(
+            std::fs::read_to_string(&path2).unwrap(),
+            "[wallpaper]\ntransition = \"circle\"\n",
+            "loading must not rewrite the user's file"
+        );
+
+        // Out-of-range values are clamped (observable warning on stderr) but
+        // valid boundary values are preserved.
+        std::fs::write(&path, "[wallpaper]\nduration_ms = 5000\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().wallpaper.duration_ms, 2000);
+        std::fs::write(&path, "[wallpaper]\nduration_ms = 1\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().wallpaper.duration_ms, 50);
+        std::fs::write(&path, "[wallpaper]\nduration_ms = 50\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().wallpaper.duration_ms, 50);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn persist_wallpaper_animation_preserves_unrelated_config_and_survives_reload() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = temp_config("persist-animation");
+        std::fs::write(
+            &path,
+            "# user comment\n[wallpaper]\ndir = \"~/Walls\"\ntransition = \"slide\"\n\n\
+             [palette]\nscheme = \"vibrant\"\n\n\
+             [templates.waybar]\noutput_path = \"~/out/waybar.css\"\n",
+        )
+        .unwrap();
+        Config::persist_wallpaper_animation(
+            &path,
+            TransitionKind::Circle,
+            1000,
+            EasingKind::EaseIn,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# user comment"), "{text}");
+        assert!(text.contains("scheme = \"vibrant\""), "{text}");
+        assert!(text.contains("waybar.css"), "{text}");
+        assert!(!text.contains(".tmp."), "{text}");
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.wallpaper.transition, TransitionKind::Circle);
+        assert_eq!(cfg.wallpaper.duration_ms, 1000);
+        assert_eq!(cfg.wallpaper.easing, EasingKind::EaseIn);
+        assert_eq!(cfg.palette.scheme, "vibrant");
+        assert!(cfg.templates.contains_key("waybar"));
+
+        // A missing config file is created with the animation section only.
+        let (dir2, path2) = temp_config("persist-new");
+        Config::persist_wallpaper_animation(&path2, TransitionKind::Wipe, 850, EasingKind::Linear)
+            .unwrap();
+        let created = Config::load(&path2).unwrap();
+        assert_eq!(created.wallpaper.transition, TransitionKind::Wipe);
+        assert_eq!(created.wallpaper.duration_ms, 850);
+        assert_eq!(created.wallpaper.easing, EasingKind::Linear);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]

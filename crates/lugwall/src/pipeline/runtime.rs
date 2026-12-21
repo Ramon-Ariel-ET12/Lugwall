@@ -260,9 +260,8 @@ pub(crate) fn submit_workspace_transition(
     path: &str,
     force_cut: bool,
 ) -> Result<u64, String> {
-    let seq = inner.engine.next_sequence_id();
     let request = PaintRequest {
-        sequence_id: seq,
+        sequence_id: 0,
         output_id: monitor.to_string(),
         workspace: Some(workspace.to_string()),
         workspace_id: Some(workspace),
@@ -298,7 +297,11 @@ pub(crate) fn reconcile_monitors(inner: &Inner) {
         return;
     }
     let mons = match lugwall_wallpaper::monitor::discover() {
-        Ok(mons) => mons,
+        Ok(mons) if !mons.is_empty() => mons,
+        Ok(_) => {
+            debug_log("discovery returned no monitors; keeping previous mapping");
+            return;
+        }
         Err(e) => {
             debug_log(&format!("discovery failed ({e}); keeping previous mapping"));
             return;
@@ -516,8 +519,8 @@ pub(crate) fn paint_loop(inner: Arc<Inner>, engine: Arc<Engine>) {
         if inner.stopping.load(Ordering::SeqCst) {
             break;
         }
+        let report = engine.step_presentations_live();
         let now = Instant::now();
-        let report = engine.step_presentations(now);
         for event in report.events {
             match event {
                 EngineEvent::TransitionStarted {
@@ -539,20 +542,32 @@ pub(crate) fn paint_loop(inner: Arc<Inner>, engine: Arc<Engine>) {
                 },
                 EngineEvent::WallpaperCommitted {
                     output_id,
-                    workspace,
+                    workspace: Some(workspace),
                     path,
                     palette_path,
-                    kind: RequestKind::Workspace,
+                    kind: RequestKind::Workspace | RequestKind::Reassert,
                     ..
                 } => {
-                    let notice = ThemeNotice {
+                    inner.enqueue_theme_notice(ThemeNotice {
                         output_id,
-                        workspace,
+                        workspace: Some(workspace),
                         path,
                         palette_path,
-                    };
-                    if inner.theme_tx.try_send(ThemeCommand::Sync(notice)).is_err() {
-                        debug_log("theme sync queue full; dropping stale notice");
+                    });
+                }
+                EngineEvent::RequestFailed {
+                    output_id,
+                    workspace_id,
+                    ..
+                } => {
+                    // A failed target must be retryable when the user returns
+                    // to that workspace instead of being suppressed forever.
+                    let mut last = lugwall_wallpaper::locks::lock(&inner.last_event_target);
+                    if last
+                        .get(&output_id)
+                        .is_some_and(|(seen, _)| Some(*seen) == workspace_id)
+                    {
+                        last.remove(&output_id);
                     }
                 }
                 _ => {}
@@ -583,7 +598,7 @@ pub(crate) fn paint_loop(inner: Arc<Inner>, engine: Arc<Engine>) {
                 continue;
             };
             let request = PaintRequest {
-                sequence_id: engine.next_sequence_id(),
+                sequence_id: 0,
                 output_id: monitor.clone(),
                 workspace,
                 workspace_id,
@@ -633,16 +648,23 @@ pub(crate) fn paint_loop(inner: Arc<Inner>, engine: Arc<Engine>) {
     engine.abort_for_shutdown("daemon stopping");
 }
 
-pub(crate) fn theme_loop(inner: Arc<Inner>, rx: mpsc::Receiver<ThemeCommand>) {
-    while let Ok(command) = rx.recv() {
-        match command {
-            ThemeCommand::Stop => break,
-            ThemeCommand::Sync(notice) => {
-                if inner.stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                sync_committed_theme(&inner, notice);
-            }
+pub(crate) fn theme_loop(inner: Arc<Inner>) {
+    while let Some(notice) = inner.theme_queue.take() {
+        if inner.stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        sync_committed_theme(&inner, notice);
+    }
+}
+
+/// Dedicated workspace-switch worker: the compositor watcher thread only
+/// enqueues events, so a multi-monitor `hyprctl` discovery cannot stall the
+/// event socket reader.
+pub(crate) fn switch_loop(inner: Arc<Inner>, rx: mpsc::Receiver<SwitchJob>) {
+    while let Ok(job) = rx.recv() {
+        match job {
+            SwitchJob::Stop => break,
+            SwitchJob::Switch(switch) => inner.process_switch(switch),
         }
     }
 }
@@ -664,16 +686,26 @@ impl Inner {
         // bar would otherwise open on another workspace's colours.
         let active = lugwall_wallpaper::monitor::discover().unwrap_or_default();
         let visible = |name: &str, workspace: i32| self.engine.get(name, &workspace.to_string());
-        let path = active
+        // The global palette follows the focused monitor's visible wallpaper.
+        let chosen = active
             .iter()
-            .find_map(|m| visible(&m.name, m.workspace))
+            .find(|m| m.focused)
+            .and_then(|m| visible(&m.name, m.workspace).map(|p| (m.name.clone(), p)))
             .or_else(|| {
-                self.engine
-                    .monitors()
-                    .into_iter()
-                    .find_map(|m| self.engine.workspaces_for(&m).into_values().next())
+                active
+                    .iter()
+                    .find_map(|m| visible(&m.name, m.workspace).map(|p| (m.name.clone(), p)))
+            })
+            .or_else(|| {
+                self.engine.monitors().into_iter().find_map(|m| {
+                    self.engine
+                        .workspaces_for(&m)
+                        .into_values()
+                        .next()
+                        .map(|p| (m, p))
+                })
             });
-        let Some(path) = path else {
+        let Some((monitor, path)) = chosen else {
             return;
         };
         let config = self.config_snapshot();
@@ -688,9 +720,44 @@ impl Inner {
                     published.all_ok()
                 );
                 *lugwall_wallpaper::locks::lock(&self.last_palette) = Some(palette);
+                *lugwall_wallpaper::locks::lock(&self.last_theme_target) = Some((monitor, path));
             }
             Err(e) => eprintln!("lugwall: cannot prime the palette from {path}: {e}"),
         }
+    }
+
+    /// Offer a committed workspace palette sync. The global palette belongs
+    /// to the focused monitor; commits from other outputs wait until focus
+    /// moves there (which enqueues the then-current target).
+    pub(crate) fn enqueue_theme_notice(&self, notice: ThemeNotice) {
+        let focused = lugwall_wallpaper::locks::lock(&self.focused_monitor).clone();
+        if let Some(monitor) = focused {
+            if monitor != notice.output_id {
+                return;
+            }
+        }
+        self.theme_queue.offer(notice);
+    }
+
+    /// True while `notice` still describes the newest accepted palette target.
+    pub(crate) fn theme_is_current(&self, notice: &ThemeNotice) -> bool {
+        self.theme_queue.current().is_some_and(|latest| {
+            latest.output_id == notice.output_id
+                && latest.workspace == notice.workspace
+                && latest.path == notice.path
+                && latest.palette_path == notice.palette_path
+        })
+    }
+
+    /// True when this exact monitor+wallpaper pair was already published.
+    pub(crate) fn theme_target_matches(&self, notice: &ThemeNotice) -> bool {
+        lugwall_wallpaper::locks::lock(&self.last_theme_target).as_ref()
+            == Some(&(notice.output_id.clone(), notice.path.clone()))
+    }
+
+    pub(crate) fn mark_theme_target(&self, notice: &ThemeNotice) {
+        *lugwall_wallpaper::locks::lock(&self.last_theme_target) =
+            Some((notice.output_id.clone(), notice.path.clone()));
     }
 
     pub(crate) fn config_snapshot(&self) -> Config {

@@ -59,6 +59,43 @@ y actualiza su suma de comprobación y ambos archivos `.SRCINFO`; la etiqueta de
 existir antes (`--dev` compila desde el árbol de trabajo para la CI). La CI
 ejecuta `makepkg` para ambos paquetes en cada push.
 
+### Instalar una compilación local del árbol de trabajo
+
+Para instalar un `lugwall-git` corregido desde el checkout local exacto,
+incluidos los cambios sin confirmar, ejecuta desde la raíz del repositorio:
+
+```bash
+scripts/setup_lugwall_git.sh
+```
+
+El script construye una instantánea local del código con las fases normales del
+PKGBUILD del repositorio (`build`/`check`/`package`), marca una instantánea sucia
+como `.dirty`, detiene los demonios antiguos ordenadamente, actualiza el paquete
+con pacman, inicia el demonio instalado mediante `lugwall daemon run` y verifica
+la versión instalada, el PID, la ruta del ejecutable, el estado y la memoria.
+Nunca sobrescribe `~/.config/lugwall` ni tus fondos, y conserva el binario directo
+de auditoría en `target/release/lugwall`. Repetirlo es idempotente.
+
+### Límites estrictos de memoria
+
+Los límites de aceptación en vivo son `STATIC_RSS_MIB < 10` (MiB binarios) para
+un demonio estático recién iniciado y `ANIMATED_RSS_MIB < 70` para reproducción
+animada real a 1920×1080. Detén primero el demonio en ejecución y ejecuta la
+prueba aislada desde la raíz del repositorio:
+
+```bash
+lugwall daemon stop
+python3 scripts/memory_regression.py --binary target/release/lugwall \
+  --video /ruta/a/video-1080p-real.mp4 --static-seconds 30 --animated-seconds 10 \
+  --idle-seconds 30 --json-out /tmp/lugwall-memory.json
+```
+
+Rechaza demonios duplicados, registra muestras continuas de RSS/PSS/USS y los
+grupos Wayland/GPU, valida fotogramas decodificados/presentados reales y cambios
+en pantalla, comprueba la limpieza, imprime compuertas PASS/FAIL y devuelve un
+código distinto de cero si se incumple un límite. Usa `--keep` para conservar la
+configuración temporal, los archivos de prueba y el registro del demonio.
+
 ## Desde el código fuente
 
 Requisitos: Rust **1.88+**, `pkg-config` y las bibliotecas de desarrollo de

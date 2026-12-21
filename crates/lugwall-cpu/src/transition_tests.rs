@@ -88,7 +88,7 @@ fn every_effect_hits_the_exact_endpoints() {
 }
 
 /// The integer fade must agree with the linear definition while using the
-/// existing ease-out default.
+/// default ease-in-out curve.
 #[test]
 fn fade_matches_linear_blend() {
     let (w, h) = (8u32, 4u32);
@@ -404,6 +404,143 @@ fn explicit_preparation_matches_lazy_render() {
         let mut prepared_out = vec![0u8; old.len()];
         prepared.render(&mut prepared_out, 0.5);
         assert_eq!(lazy_out, prepared_out, "{effect:?}");
+    }
+}
+
+/// Every non-instant effect must be visually distinguishable from every other
+/// effect at intermediate progress, and must differ from both endpoints.
+#[test]
+fn every_effect_is_distinct_at_intermediate_progress() {
+    let (w, h) = (101u32, 57u32);
+    let old = frame(w, h, |i| ((i * 13 + 7) % 251) as u8);
+    let new = frame(w, h, |i| ((i * 29 + 211) % 247) as u8);
+    let mid = |effect| {
+        render(
+            effect,
+            &old,
+            &new,
+            w,
+            h,
+            Direction::Forward,
+            Easing::Linear,
+            0.5,
+        )
+    };
+    let animated: Vec<Effect> = ALL.into_iter().filter(|e| !e.is_instant()).collect();
+    let mut frames: Vec<(Effect, Vec<u8>)> = Vec::new();
+    for effect in &animated {
+        let output = mid(*effect);
+        assert!(output != old, "{effect:?} at 0.5 equals the old frame");
+        assert!(output != new, "{effect:?} at 0.5 equals the new frame");
+        for (other, other_output) in &frames {
+            assert!(
+                &output != other_output,
+                "{effect:?} and {other:?} produced the same intermediate frame"
+            );
+        }
+        frames.push((*effect, output));
+    }
+}
+
+/// The selected easing curve must change the rendered pixels for every
+/// non-instant effect, not just the fade weight.
+#[test]
+fn every_easing_changes_every_animated_effect() {
+    let (w, h) = (101u32, 57u32);
+    let old = frame(w, h, |i| ((i * 13 + 7) % 251) as u8);
+    let new = frame(w, h, |i| ((i * 29 + 211) % 247) as u8);
+    let easings = [
+        Easing::Linear,
+        Easing::EaseIn,
+        Easing::EaseOut,
+        Easing::EaseInOut,
+    ];
+    for effect in ALL.into_iter().filter(|e| !e.is_instant()) {
+        // Linear and ease-in-out meet at 0.5 by symmetry; every pair must
+        // still produce different pixels at some sampled point in the curve.
+        let per_easing: Vec<(Easing, Vec<Vec<u8>>)> = easings
+            .iter()
+            .map(|&easing| {
+                let outputs = [0.25, 0.5, 0.75]
+                    .iter()
+                    .map(|&progress| {
+                        render(
+                            effect,
+                            &old,
+                            &new,
+                            w,
+                            h,
+                            Direction::Forward,
+                            easing,
+                            progress,
+                        )
+                    })
+                    .collect();
+                (easing, outputs)
+            })
+            .collect();
+        for i in 0..per_easing.len() {
+            for j in (i + 1)..per_easing.len() {
+                let (a_name, a) = &per_easing[i];
+                let (b_name, b) = &per_easing[j];
+                assert!(
+                    a != b,
+                    "{effect:?}: {a_name:?} and {b_name:?} produced identical frames at 0.25/0.5/0.75"
+                );
+            }
+        }
+        // Each easing must also be distinct from the linear curve at some
+        // intermediate point (this catches a curve ignored by the renderer).
+        let linear = &per_easing[0].1;
+        for (easing, outputs) in &per_easing[1..] {
+            assert!(
+                outputs != linear,
+                "{effect:?}: easing {easing:?} matches linear at every sampled point"
+            );
+        }
+    }
+}
+
+/// All effects render initial, intermediate and terminal frames correctly at
+/// the quarter points used for live diagnostics, for every direction.
+#[test]
+fn every_effect_samples_quarter_points_and_exact_terminal() {
+    let (w, h) = (101u32, 57u32);
+    let old = frame(w, h, |i| ((i * 13 + 7) % 251) as u8);
+    let new = frame(w, h, |i| ((i * 29 + 211) % 247) as u8);
+    for effect in ALL {
+        for direction in [Direction::Forward, Direction::Backward, Direction::Flat] {
+            let at_zero = render(effect, &old, &new, w, h, direction, Easing::Linear, 0.0);
+            if effect.is_instant() {
+                assert_eq!(at_zero, new, "{effect:?} cut must be instant");
+            } else {
+                assert_eq!(at_zero, old, "{effect:?} {direction:?} at 0");
+            }
+            for progress in [0.25, 0.5, 0.75] {
+                let out = render(
+                    effect,
+                    &old,
+                    &new,
+                    w,
+                    h,
+                    direction,
+                    Easing::Linear,
+                    progress,
+                );
+                if effect.is_instant() {
+                    assert_eq!(out, new, "{effect:?} cut at {progress}");
+                } else {
+                    assert_eq!(out.len(), old.len());
+                    assert_ne!(out, old, "{effect:?} {direction:?} at {progress}");
+                    assert_ne!(out, new, "{effect:?} {direction:?} at {progress}");
+                }
+            }
+            let at_one = render(effect, &old, &new, w, h, direction, Easing::Linear, 1.0);
+            assert_eq!(
+                at_one, new,
+                "{effect:?} {direction:?} at 1 must equal destination"
+            );
+        }
     }
 }
 

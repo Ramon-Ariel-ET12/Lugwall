@@ -10,6 +10,34 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Added
 
+- Python production audit under `scripts/audit/` (`main.py`, `config.py`,
+  `daemon.py`, `scenarios.py`, `metrics.py`, `gpu.py`, `workspace.py`,
+  `report.py`, `README.md`, unit tests) that runs `./target/release/lugwall`
+  against the real configuration and wallpapers with static, dynamic, mixed and
+  idle scenarios, continuous `/proc` CPU/RSS/PSS/USS sampling, optional
+  vendor-neutral GPU telemetry, strict `< 10 MiB` static / `< 70 MiB` dynamic
+  RSS checks and a single delimited result section in `README.md`.
+- `scripts/setup.sh bin|git`: validates the existing configuration, builds the
+  selected AUR package without installing it, extracts the exact candidate
+  release binary to `./target/release/lugwall`, runs the production audit before
+  installation, then installs the package and starts/verifies the installed
+  daemon through the detected systemd user unit or `lugwall daemon run`.
+- `scripts/memory_regression.py` live strict memory regression probe with
+  continuous `/proc` sampling, daemon identity/uniqueness checks, real 1080p
+  playback and screenshot verification, resource-cleanup checks and machine-
+  readable PASS/FAIL gates for `STATIC_RSS_MIB < 10` and
+  `ANIMATED_RSS_MIB < 70`; `scripts/setup_lugwall_git.sh` builds and installs a
+  `lugwall-git` package from the exact local working tree (including
+  uncommitted fixes), handles old daemons, starts it through
+  `lugwall daemon run` and preserves user configuration and wallpapers.
+- `wallpaper.transition` IPC accepts `duration_ms` (50..=2000) alongside
+  `name`/`easing`, updates the live engine for future transitions only,
+  persists all three values atomically to `config.toml` (preserving comments,
+  formatting and unrelated keys), and returns the effective values plus
+  supported lists/defaults. `status.animation` exposes the same effective
+  configuration and `lugwall wallpaper transition` accepts
+  `--duration-ms`/`--duration`. Invalid values or types are rejected with
+  `-32602` without changing runtime or config state.
 - Native GIF/video wallpaper decoding through FFmpeg's libraries
   (`libavformat`/`libavcodec`/`libavutil`/`libswscale`) behind the small C shim
   in `crates/lugwall-wallpaper/src/media`: real decoder probing and first frame,
@@ -18,13 +46,19 @@ Version 0.2.3 is in the tree but not tagged yet.
   natively encoded JPEG posters plus ≤160 px palette thumbnails, paced
   per-`(monitor, path)` decoder threads with a rendezvous channel and
   frame-consumed acknowledgement, timestamped BGRA frames and looping. Active
-  transitions receive live media frames without restarting their clocks;
-  native decoders release their FFmpeg pools while a transition covers the layer
-  and resume if it becomes top again, while runtime entries remain registered
-  through release. `status.player` is `"native"`; `mpvpaper` and external player
-  processes are removed. New `status.runtime` fields report `playback_paths`,
+  transitions receive live media frames without restarting their clocks; native
+  decoders keep decoding while an active transition source/destination or the
+  completed top layer references the path, and stop as soon as the last
+  reference releases. Worker threads are joined by a bounded reaper thread and
+  duplicate sessions for the same `(monitor, path)` are prevented.
+  `status.player` is `"native"`; `mpvpaper` and external player processes are
+  removed. New `status.runtime` fields report `playback_paths`,
+  `playback_sessions` (per-path decoder running, pending frames/bytes, last PTS,
+  origin/next-due and error), `live_frame_paths`/`live_frame_bytes`,
   `playback_frames_decoded`, `playback_frames_presented`,
-  `playback_frames_dropped`, `playback_errors` and matching counters.
+  `playback_frames_dropped`, `playback_errors` and matching counters. Per-transition
+  diagnostics expose preparation, admission, first-submit and first-visible
+  timing fields.
 - `lugwall-cpu` crate: cover-fit scaling and the complete CPU transition pixel
   engine (all effects, blur preparation, live frame swap, exact circle mask)
   moved out of `lugwall-wallpaper`. Shared `Effect`/`Easing`/`Direction`/
@@ -84,10 +118,10 @@ Version 0.2.3 is in the tree but not tagged yet.
 - Five new wallpaper transitions: `zoom`, `blur`, `wipe`, `circle` and
   `split`, alongside `slide`, `fade` and `none`.
 - An independent easing curve for transitions: `[wallpaper] easing`
-  (`linear`, `ease-in`, `ease-out` default, `ease-in-out`), overridable with
+  (`linear`, `ease-in`, `ease-out`, `ease-in-out` default), overridable with
   `LUGWALL_EASING` or at runtime with `lugwall wallpaper transition --easing`
   and the `easing` field of the `wallpaper.transition` IPC method. The default
-  keeps the previous cubic ease-out.
+  is the symmetric cubic ease-in-out; `ease-out` keeps the previous cubic curve.
 - A `hypr_lua.lua` example for Hyprland 0.5x configurations that use the Lua
   config.
 - A release-mode `transition_bench` example that measures transition
@@ -126,6 +160,31 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Changed
 
+- Workspace switches are latest-request-wins: a newer workspace event now
+  supersedes older pending/running workspace transitions on that output
+  (releasing their frames and counting them completed/released), while explicit
+  sets, previews, startup and re-assert cuts keep independent lifecycles.
+  Sequence allocation and pending insertion are serialized inside the engine,
+  removing stale-sequence drops between concurrent submitters, and the Hyprland
+  watcher only enqueues switches onto a dedicated processing thread.
+- The global palette/templates now follow the focused monitor's active
+  wallpaper deterministically: background commits from unfocused outputs are
+  ignored until focus moves there, theme notices are coalesced latest-wins in a
+  queue that never drops the newest notice, and an obsolete palette generation
+  is discarded before publishing. Startup priming also prefers the focused
+  monitor. `lugwall palette generate` publishes `palette.json` and templates as
+  one transaction.
+- Native playback frames use a one-slot channel with wake-after-send instead of
+  the previous 8 ms paint-loop polling fallback; rewind failures and silently
+  dead decoder sessions now surface explicit playback errors instead of freezing
+  the wallpaper, and idle `malloc_trim` runs only when every output is idle.
+- Transition defaults are now `duration_ms = 600` and `easing = "ease-in-out"`
+  (previously `200`/`ease-out`) so every effect and curve stays perceptible
+  during workspace navigation. Explicit values in existing `config.toml` files
+  are preserved; loading a missing/partial file inherits the new defaults,
+  out-of-range durations clamp to 50..=2000 with a warning, and
+  `LUGWALL_DURATION_MS` overrides the duration. Runtime changes to duration,
+  easing or effect never mutate an already-active transition.
 - The `live` feature (Wayland layer-shell) no longer implies `gpu` (Vulkan); CPU
   presentation via `wl_shm` works with `--features live`. Packaged builds use
   `--features live,gpu`. Building from source now requires `pkg-config` and the
@@ -206,6 +265,55 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Fixed
 
+- The IPC accept loop now polls the listener with a bounded timeout instead of
+  blocking forever on `accept()`, so daemon shutdown completes even when the
+  wake connection fails because the socket/session directory was removed during
+  teardown (previously a detached test or session cleanup could leave a stuck
+  daemon process).
+- An occluded workspace transition that finished behind a newer preview or
+  transition never emitted `WallpaperCommitted`, so its palette/theme update
+  could be lost; occluded completions now emit the commit event. Failed
+  workspace targets are removed from duplicate suppression so returning to the
+  workspace retries instead of being suppressed forever.
+- Batch assignment timeouts now roll back the persisted monitor map instead of
+  leaving the new assignments in place while reporting failure; a scheduling
+  update with an empty monitor discovery no longer tears down the active outputs.
+- Post-reboot static/animated 150+ MiB RSS regression was caused by the stale
+  installed `lugwall-git 0.2.2.r31.gc41dc91-1` package: Hyprland autostart ran
+  the old `/usr/bin/lugwall`, which still selected explicit GPU (`libLLVM`,
+  `libvulkan_radeon`, FFmpeg libraries) and kept `frame_cache_bytes=49.7 MiB`
+  and `preloaded_cache_bytes=8.4 MiB`. The corrected working tree avoids those
+  caches and defaults `auto` to CPU/`wl_shm`; `scripts/setup_lugwall_git.sh`
+  now builds the installed package from the validated local source and verifies
+  the running daemon's executable, PID uniqueness and memory.
+- Workspace transitions no longer lose their opening frames to preparation or
+  presentation latency. The visible animation clock (`started_at`) is unset
+  while media prepares, resources build and the first frame waits for a
+  Wayland callback/slot; it starts only after the progress-0 frame is accepted
+  by the backend. Preparation/backend delays therefore do not consume the
+  configured duration, and the terminal frame is generated at progress 1.0
+  from that clock. The paint loop samples wall-clock timestamps after
+  synchronous construction/render/presentation work, so startup latency is
+  reported separately and cannot backdate `started_at`; while a transition
+  renders or presents outside the output lock its snapshot stays in
+  `active_transitions`, avoiding false active gaps. Per-transition diagnostics
+  report event/prepare/first-submit/first-visible timestamps and visible
+  duration. Animated playback now keeps
+  running during transitions that reference its source or destination instead
+  of being suspended/paused, propagates decoder and presentation errors into
+  diagnostics, and joins stopped decoder threads through a bounded reaper.
+- An occlusion regression could strand terminal transition frames forever:
+  once a transition rendered its terminal frame while waiting for a Wayland
+  callback and a newer transition completed first, the older transition stayed
+  in `active_transitions` with its render targets and reserved bytes (up to the
+  full active budget). Occluded terminal transitions now release immediately
+  and `live_frames`/`playback` entries are pruned when their last reference
+  goes away. Returning to a static wallpaper after animated playback now drops
+  to ≈7.7–9.1 MiB RSS after idle (PSS ≈5–6.3 MiB, USS ≈5–6.2 MiB) instead of
+  growing to ≈90–100 MiB; fresh static startup is ≈6.5–7.1 MiB. FFmpeg's
+  NODELETE companion libraries keep clean file pages reclaimable: after the
+  last decoder closes the shim drops those clean mappings' residency and trims
+  idle glibc heap pages, while reporting all mappings/PSS/USS honestly.
 - Long-lived daemon memory no longer grows into hundreds of megabytes during
   ordinary switching, 4K previews or video/GIF playback. Full-resolution frame
   caches were removed, completed snapshots keep metadata only, active transitions
@@ -213,15 +321,16 @@ Version 0.2.3 is in the tree but not tagged yet.
   MiB, and cover-fit scaling remains a streaming row resampler. FFmpeg is opened
   with `dlopen` only on media use, MP4/MOV/M4V avoid `libavformat`, playback
   keeps one parsed BGRA frame live via a paced rendezvous channel and unloads
-  FFmpeg libraries after the last decoder closes; decoders are suspended during
-  transitions and before preparing an outgoing replacement. The daemon bounds
-  glibc to one arena and pins the mmap/trim thresholds so released frames are
-  unmapped; the release binary uses fat LTO, `opt-level = "s"` and
-  `panic = "abort"`. On Hyprland/RADV the fresh auto/CPU static daemon measures
-  6.7–7.1 MiB RSS (peak ≈22 MiB), continuous 1080p MP4 playback 62.7–63.5 MiB
-  RSS/peak over looping runs, and the full switching/media stress suite peaks at
-  121 MiB (explicit GPU) / 130 MiB (CPU) with zero failed transitions and no
-  growth trend.
+  FFmpeg libraries after the last decoder closes; decoders stay active while an
+  active transition references the path and stop once released. The daemon
+  bounds glibc to one arena and pins the mmap/trim thresholds so released
+  frames are unmapped; the release binary uses fat LTO, `opt-level = "s"` and
+  `panic = "abort"`. On Hyprland/RADV the auto/CPU static daemon measures
+  ≈6.5–7.1 MiB fresh and ≈7.7–9.1 MiB after returning from animated playback and
+  idling; continuous 1080p MP4 playback measures ≈55–63 MiB RSS; a rapid burst
+  across multiple animated paths can peak near 250 MiB while those decoder and
+  transition references are simultaneously alive, then returns below 10 MiB
+  once they release, with zero failed transitions.
 - GPU fallback now clears every reachable GPU snapshot/live frame and drops
   presentation state before switching to CPU, so a failed Vulkan device cannot
   stay pinned; texture drops release budget accounting after device loss,

@@ -68,16 +68,18 @@ lugwall wallpaper preview-clear -m DP-1               # restaura la asignación
 ```toml
 [wallpaper]
 transition = "slide"   # slide | fade | zoom | blur | wipe | circle | split | none (alias: cut)
-duration_ms = 200      # 50..2000
-easing = "ease-out"    # linear | ease-in | ease-out | ease-in-out
+duration_ms = 600      # 50..2000
+easing = "ease-in-out" # linear | ease-in | ease-out | ease-in-out
 ```
 
 `transition` es la animación de cada pintado: un `set` explícito, una
 previsualización y un cambio de espacio de trabajo. `lugwall wallpaper transition
 [NAME]` imprime o cambia la transición del demonio en ejecución; añade
-`--easing CURVE` (o pasa solo `--easing`) para cambiar la curva de progreso. Sin
-ninguna de las dos opciones imprime ambos valores, y el archivo de configuración
-es la fuente persistente.
+`--easing CURVE` y/o `--duration-ms MS` para cambiar la curva de progreso o la
+duración visible. Sin opciones imprime los tres valores. Los cambios se escriben
+de forma atómica en `config.toml` (conservando comentarios y claves no
+relacionadas), así que el archivo de configuración y el demonio en ejecución
+comparten una única fuente de verdad entre reinicios.
 
 Los efectos son:
 
@@ -97,11 +99,13 @@ Los efectos son:
   dos secciones.
 - `none` (alias `cut`): dibuja el nuevo fotograma de una vez, sin animación.
 
-`easing` usa por defecto el `ease-out` cúbico de las versiones anteriores;
-también están disponibles `ease-in`, `ease-in-out` y `linear`.
+`easing` usa por defecto el cúbico simétrico `ease-in-out`; también están
+disponibles `ease-in`, `ease-out` (el cúbico de salida de versiones anteriores)
+y `linear`.
 
-`duration_ms` controla la línea temporal de la animación, no un plazo estricto de
-principio a fin:
+`duration_ms` usa por defecto `600` para que cada efecto y curva sigan siendo
+perceptibles durante la navegación normal entre espacios. Controla la línea
+temporal de la animación, no un plazo estricto de principio a fin:
 
 - **Preparación:** la preparación del efecto (el búfer de desenfoque y las
 tablas) se ejecuta antes de arrancar el reloj de la animación y suma latencia.

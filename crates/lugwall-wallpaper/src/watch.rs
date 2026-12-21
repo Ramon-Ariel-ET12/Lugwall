@@ -57,6 +57,9 @@ pub struct Switch {
     /// `workspace` line for the *other* monitors when a workspace moves away or
     /// is destroyed, so with more than one output this also needs discovery.
     pub workspace_list_changed: bool,
+    /// `focusedmon[v2]`: the focused output changed (the only event that moves
+    /// the global-palette owner monitor).
+    pub focus_change: bool,
 }
 
 /// Parse one compositor event line into a [`Switch`], if it is relevant.
@@ -85,6 +88,7 @@ pub fn parse_switch(line: &str) -> Option<Switch> {
                 workspace: first_i32(parts.next().unwrap_or("")),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: true,
             })
         }
         "workspace" | "workspacev2" => {
@@ -97,6 +101,7 @@ pub fn parse_switch(line: &str) -> Option<Switch> {
                 workspace: Some(workspace),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: false,
             })
         }
         // v1 is `NAME,MONITOR`; v2 is `ID,NAME,MONITOR`. Reading part 1 as the
@@ -106,6 +111,7 @@ pub fn parse_switch(line: &str) -> Option<Switch> {
             monitor: next_monitor(&mut parts),
             monitors_changed: false,
             workspace_list_changed: false,
+            focus_change: false,
         }),
         "moveworkspacev2" => {
             let workspace = first_i32(parts.next().unwrap_or(""))?;
@@ -115,6 +121,7 @@ pub fn parse_switch(line: &str) -> Option<Switch> {
                 workspace: Some(workspace),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: false,
             })
         }
         // Hotplug changes the monitor set; the worker re-discovers sizes and
@@ -124,6 +131,7 @@ pub fn parse_switch(line: &str) -> Option<Switch> {
             workspace: None,
             monitors_changed: true,
             workspace_list_changed: false,
+            focus_change: false,
         }),
         // A workspace moving away or being destroyed can change another
         // monitor's active workspace without a `workspace` event for it.
@@ -133,6 +141,7 @@ pub fn parse_switch(line: &str) -> Option<Switch> {
                 workspace: None,
                 monitors_changed: false,
                 workspace_list_changed: true,
+                focus_change: false,
             })
         }
         _ => None,
@@ -242,6 +251,7 @@ mod tests {
                 workspace: Some(4),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: true,
             })
         );
         assert_eq!(
@@ -251,6 +261,7 @@ mod tests {
                 workspace: Some(2),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: true,
             })
         );
         // Workspace-only events carry no monitor: the worker discovers it.
@@ -261,6 +272,7 @@ mod tests {
                 workspace: Some(7),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: false,
             })
         );
 
@@ -271,6 +283,7 @@ mod tests {
                 workspace: Some(5),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: false,
             })
         );
         // v2 has an extra workspace-name field before the monitor.
@@ -281,6 +294,7 @@ mod tests {
                 workspace: Some(5),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: false,
             })
         );
         // Workspace lifecycle lines carry no active-workspace information for
@@ -292,6 +306,7 @@ mod tests {
                 workspace: None,
                 monitors_changed: false,
                 workspace_list_changed: true,
+                focus_change: false,
             })
         );
         assert_eq!(
@@ -301,6 +316,7 @@ mod tests {
                 workspace: None,
                 monitors_changed: false,
                 workspace_list_changed: true,
+                focus_change: false,
             })
         );
         // Named/special workspaces cannot be mapped: ignore instead of forking.
@@ -312,6 +328,7 @@ mod tests {
                 workspace: Some(-99),
                 monitors_changed: false,
                 workspace_list_changed: false,
+                focus_change: false,
             })
         );
         assert_eq!(

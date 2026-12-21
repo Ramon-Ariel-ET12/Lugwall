@@ -80,10 +80,11 @@ exit 0
 }
 
 /// Rapid compositor workspace switches through the real daemon/watcher:
-/// 4 -> 3 -> 4 -> 5 -> 6 -> 7 -> 4 must overlap without cancelling, finish on
-/// workspace 4, and synchronize the palette/theme for the final destination.
+/// 4 -> 3 -> 4 -> 5 -> 6 -> 7 -> 4 must finish on workspace 4, coalesce
+/// superseded workspace transitions (latest request wins) and synchronize the
+/// palette/theme for the final destination.
 #[test]
-fn rapid_workspace_events_overlap_and_finish_on_the_last_workspace() {
+fn rapid_workspace_events_finish_on_the_last_workspace() {
     let script = r#"#!/bin/sh
 if [ "$1" = monitors ]; then
   echo '[{"name":"TEST-0","width":800,"height":600,"focused":true,"activeWorkspace":{"id":1}}]'
@@ -221,7 +222,7 @@ exit 0
                         && status["runtime"]["counters"]["started_transitions"]
                             .as_u64()
                             .unwrap_or(0)
-                            >= baseline_started + 7
+                            > baseline_started
                     {
                         break;
                     }
@@ -244,7 +245,7 @@ exit 0
             .unwrap_or(false)
             && diag["pending_transitions"] == json!(0)
             && counters["failed_transitions"] == json!(0)
-            && counters["started_transitions"].as_u64().unwrap_or(0) >= baseline_started + 7
+            && counters["started_transitions"].as_u64().unwrap_or(0) > baseline_started
             && counters["started_transitions"] == counters["completed_transitions"]
             && counters["released_transitions"] == counters["completed_transitions"]
         {
@@ -266,7 +267,7 @@ exit 0
         "{status}"
     );
     assert!(
-        counters["started_transitions"].as_u64().unwrap() >= baseline_started + 7,
+        counters["started_transitions"].as_u64().unwrap() > baseline_started,
         "{status}"
     );
     let changed: Vec<&Value> = notes

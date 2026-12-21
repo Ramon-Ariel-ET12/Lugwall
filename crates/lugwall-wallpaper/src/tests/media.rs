@@ -340,3 +340,271 @@ fn test_i_live_media_frames_update_transitions_and_release_decoders() {
     assert_eq!(final_rgb(&backend, "DP-1"), [140, 20, 20]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn playback_continues_during_transitions_and_prunes_old_sessions() {
+    let dir = temp_dir("playback-lifecycle");
+    let backend = Arc::new(RecordingBackend::default());
+    let still = dir.join("still.png");
+    let clip_a = dir.join("a.mp4");
+    let clip_b = dir.join("b.gif");
+    png(&still, 32, 24, [140, 20, 20]);
+    std::fs::write(&clip_a, b"a").unwrap();
+    std::fs::write(&clip_b, b"b").unwrap();
+    let preparer = PrefilledPreparer::with([
+        (
+            still.to_string_lossy().into_owned(),
+            decoded(32, 24, [140, 20, 20]),
+        ),
+        (
+            clip_a.to_string_lossy().into_owned(),
+            decoded(32, 24, [10, 20, 200]),
+        ),
+        (
+            clip_b.to_string_lossy().into_owned(),
+            decoded(32, 24, [20, 200, 20]),
+        ),
+    ]);
+    let player = Arc::new(NullPlayer {
+        present: true,
+        ..Default::default()
+    });
+    let eng = engine_with(&dir, backend.clone(), player.clone(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &still), (2, &clip_a), (3, &clip_b)]);
+    eng.seed_shown("DP-1", 1, &still.to_string_lossy());
+    let key_a = ("DP-1".to_string(), clip_a.to_string_lossy().into_owned());
+    let key_b = ("DP-1".to_string(), clip_b.to_string_lossy().into_owned());
+    let inject = |key: &(String, String), rgb: [u8; 3]| {
+        player
+            .events
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .push(PlaybackEvent::Frame(PlaybackFrame {
+                image: decoded(32, 24, rgb),
+                pts_us: 0,
+                duration_us: 40_000,
+            }));
+    };
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+
+    // Static -> animated A: the decoder starts at admission and keeps producing
+    // frames while the transition is active.
+    inject(&key_a, [10, 20, 200]);
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 200, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    assert_eq!(
+        player
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.ends_with("a.mp4"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        eng.diagnostics().outputs["DP-1"].playback_paths,
+        vec![clip_a.to_string_lossy().into_owned()]
+    );
+    assert_eq!(eng.diagnostics().outputs["DP-1"].playback_frames_decoded, 1);
+    inject(&key_a, [200, 30, 30]);
+    step_at(&eng, t0, 50, &mut events);
+    let mid = eng.diagnostics();
+    assert!(!mid.outputs["DP-1"].active_transitions.is_empty());
+    assert!(
+        mid.outputs["DP-1"].playback_frames_decoded >= 2,
+        "decoder stopped while transition referenced the animated destination: {:?}",
+        mid.outputs["DP-1"]
+    );
+    let session = &mid.outputs["DP-1"].playback_sessions[0];
+    assert!(session.started);
+    assert_eq!(session.frames_decoded, 2);
+    assert_eq!(session.pending_frames, 0);
+    assert_eq!(session.last_frame_pts_us, Some(0));
+    assert!(player.stops.lock().unwrap().is_empty());
+
+    step_at(&eng, t0, 200, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    inject(&key_a, [20, 220, 20]);
+    step_at(&eng, t0, 220, &mut events);
+    assert_eq!(final_rgb(&backend, "DP-1"), [20, 220, 20]);
+    assert!(eng.diagnostics().outputs["DP-1"].playback_frames_presented >= 1);
+
+    // Animated A -> animated B: A remains alive until its outgoing transition
+    // releases; B starts while the transition is active and both decode.
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 100, Easing::Linear);
+    step_at(&eng, t0, 230, &mut events);
+    let both = eng.diagnostics();
+    assert!(both.outputs["DP-1"]
+        .playback_paths
+        .contains(&clip_a.to_string_lossy().into_owned()));
+    assert!(both.outputs["DP-1"]
+        .playback_paths
+        .contains(&clip_b.to_string_lossy().into_owned()));
+    inject(&key_b, [20, 200, 20]);
+    step_at(&eng, t0, 250, &mut events);
+    assert!(eng.diagnostics().outputs["DP-1"].playback_frames_decoded >= 3);
+    assert!(player.stops.lock().unwrap().is_empty());
+    step_at(&eng, t0, 330, &mut events);
+    let after_b = eng.diagnostics();
+    assert!(after_b.outputs["DP-1"].active_transitions.is_empty());
+    assert_eq!(
+        after_b.outputs["DP-1"].playback_paths,
+        vec![clip_b.to_string_lossy().into_owned()]
+    );
+    assert_eq!(
+        player
+            .stops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.ends_with("a.mp4"))
+            .count(),
+        1
+    );
+    inject(&key_b, [30, 30, 230]);
+    step_at(&eng, t0, 350, &mut events);
+    assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 230]);
+
+    // Animated B -> static: B keeps decoding during the outgoing transition,
+    // then stops and every stale frame/runtime entry is pruned.
+    submit_ws(&eng, 3, "DP-1", 1, Effect::Slide, 100, Easing::Linear);
+    step_at(&eng, t0, 360, &mut events);
+    assert!(eng.diagnostics().outputs["DP-1"]
+        .playback_paths
+        .contains(&clip_b.to_string_lossy().into_owned()));
+    inject(&key_b, [40, 40, 240]);
+    step_at(&eng, t0, 380, &mut events);
+    assert!(eng.diagnostics().outputs["DP-1"].playback_frames_decoded >= 3);
+    assert!(eng.diagnostics().counters.playback_frames_decoded >= 5);
+    step_at(&eng, t0, 460, &mut events);
+    let done = eng.diagnostics();
+    assert!(done.outputs["DP-1"].active_transitions.is_empty());
+    assert!(done.outputs["DP-1"].playback_paths.is_empty());
+    assert!(done.outputs["DP-1"].playback_sessions.is_empty());
+    assert_eq!(done.outputs["DP-1"].active_frame_bytes, 0);
+    let handle = eng.get_output_handle("DP-1").unwrap();
+    let out = locks::lock(&handle);
+    assert!(out.live_frames.is_empty());
+    assert!(out.playback.is_empty());
+    drop(out);
+    assert_eq!(final_rgb(&backend, "DP-1"), [140, 20, 20]);
+    let calls = player.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.iter().filter(|(_, p)| p.ends_with("a.mp4")).count(),
+        1
+    );
+    assert_eq!(
+        calls.iter().filter(|(_, p)| p.ends_with("b.gif")).count(),
+        1
+    );
+    assert_eq!(
+        player
+            .stops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.ends_with("b.gif"))
+            .count(),
+        1
+    );
+    assert_eq!(engine_with_events_failed(&events), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn engine_with_events_failed(events: &[EngineEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::TransitionFailed { .. }))
+        .count()
+}
+
+struct FailingPlayPlayer;
+
+impl Player for FailingPlayPlayer {
+    fn name(&self) -> &'static str {
+        "failing"
+    }
+    fn available(&self) -> bool {
+        true
+    }
+    fn stop(&self, _monitor: &str) {}
+    fn play(&self, _monitor: &str, path: &str) -> Result<(), crate::player::PlayerError> {
+        if path.ends_with("broken.mp4") {
+            Err(crate::player::PlayerError::Poster(
+                "decoder startup failed: invalid codec data".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn session_running(&self, _monitor: &str, _path: &str) -> bool {
+        false
+    }
+}
+
+#[test]
+fn playback_startup_errors_are_exposed_and_cleared_with_the_session() {
+    let dir = temp_dir("playback-error");
+    let backend = Arc::new(RecordingBackend::default());
+    let still = dir.join("still.png");
+    let broken = dir.join("broken.mp4");
+    png(&still, 32, 24, [150, 40, 20]);
+    std::fs::write(&broken, b"bad").unwrap();
+    let preparer = PrefilledPreparer::with([
+        (
+            still.to_string_lossy().into_owned(),
+            decoded(32, 24, [150, 40, 20]),
+        ),
+        (
+            broken.to_string_lossy().into_owned(),
+            decoded(32, 24, [30, 40, 210]),
+        ),
+    ]);
+    let eng = engine_with(
+        &dir,
+        backend.clone(),
+        Arc::new(FailingPlayPlayer),
+        Arc::new(preparer),
+    );
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &still), (2, &broken)]);
+    eng.seed_shown("DP-1", 1, &still.to_string_lossy());
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 100, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.playback_errors, 1);
+    let out = &diag.outputs["DP-1"];
+    assert_eq!(
+        out.playback_errors,
+        vec!["poster extraction failed: decoder startup failed: invalid codec data".to_string()]
+    );
+    assert_eq!(out.playback_sessions.len(), 1);
+    assert_eq!(
+        out.playback_sessions[0].error.as_deref(),
+        Some("poster extraction failed: decoder startup failed: invalid codec data")
+    );
+    assert!(!out.playback_sessions[0].started);
+    assert!(!out.playback_sessions[0].decoder_running);
+    assert_eq!(out.active_decoder_sessions, 0);
+
+    step_at(&eng, t0, 100, &mut events);
+    // Switching away stops and prunes the failed session; the counter remains
+    // as historical evidence while no stale path is retained.
+    submit_ws(&eng, 2, "DP-1", 1, Effect::Slide, 100, Easing::Linear);
+    step_at(&eng, t0, 110, &mut events);
+    step_at(&eng, t0, 210, &mut events);
+    let diag = eng.diagnostics();
+    assert!(diag.outputs["DP-1"].playback_paths.is_empty());
+    assert!(diag.outputs["DP-1"].playback_errors.is_empty());
+    assert!(diag.outputs["DP-1"].playback_sessions.is_empty());
+    assert_eq!(diag.counters.playback_errors, 1);
+    assert_eq!(final_rgb(&backend, "DP-1"), [150, 40, 20]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

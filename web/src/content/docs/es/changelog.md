@@ -16,6 +16,37 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Añadido
 
+- Auditoría de producción en Python bajo `scripts/audit/` (`main.py`,
+  `config.py`, `daemon.py`, `scenarios.py`, `metrics.py`, `gpu.py`,
+  `workspace.py`, `report.py`, `README.md`, pruebas unitarias) que ejecuta
+  `./target/release/lugwall` con la configuración y los fondos reales, escenarios
+  estático, dinámico, mixto e inactivo, muestreo continuo de CPU/RSS/PSS/USS de
+  `/proc`, telemetría GPU opcional e independiente del fabricante, compuertas
+  estrictas de RSS `< 10 MiB` estático / `< 70 MiB` dinámico y un único bloque
+  delimitado con el resultado en `README.md`.
+- `scripts/setup.sh bin|git`: valida la configuración existente, construye el
+  paquete AUR seleccionado sin instalarlo, extrae el binario candidato exacto a
+  `./target/release/lugwall`, ejecuta la auditoría de producción antes de
+  instalar, instala el paquete y arranca/verifica el demonio instalado mediante
+  la unidad de usuario systemd detectada o `lugwall daemon run`.
+- `scripts/memory_regression.py`, sonda de regresión estricta de memoria en vivo
+  con muestreo continuo de `/proc`, comprobación de identidad/unicidad del
+  demonio, reproducción real a 1080p y verificación de capturas, limpieza de
+  recursos y compuertas PASS/FAIL legibles por máquina para
+  `STATIC_RSS_MIB < 10` y `ANIMATED_RSS_MIB < 70`; `scripts/setup_lugwall_git.sh`
+  compila e instala un paquete `lugwall-git` desde el árbol de trabajo local
+  exacto (incluidos cambios sin confirmar), gestiona demonios antiguos, lo
+  inicia mediante `lugwall daemon run` y conserva la configuración y los fondos
+  del usuario.
+- El IPC `wallpaper.transition` acepta `duration_ms` (50..=2000) junto a
+  `name`/`easing`, actualiza el motor en vivo solo para transiciones futuras,
+  persiste los tres valores de forma atómica en `config.toml` (conservando
+  comentarios, formato y claves no relacionadas) y devuelve los valores
+  efectivos más las listas soportadas y los valores por defecto.
+  `status.animation` expone la misma configuración efectiva y
+  `lugwall wallpaper transition` acepta `--duration-ms`/`--duration`. Los valores
+  o tipos inválidos se rechazan con `-32602` sin cambiar el estado en ejecución
+  ni el archivo de configuración.
 - Decodificación nativa de fondos GIF/vídeo mediante las bibliotecas de FFmpeg
   (`libavformat`/`libavcodec`/`libavutil`/`libswscale`) tras el pequeño shim C en
   `crates/lugwall-wallpaper/src/media`: sondeo real del decodificador y primer
@@ -25,13 +56,19 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   de ≤160 px, hilos decodificadores marcados por tiempo por `(monitor, ruta)` con
   canal de encuentro y acuse de fotograma consumido, fotogramas BGRA con marca de
   tiempo y bucle. Las transiciones activas reciben fotogramas de medios en vivo
-  sin reiniciar sus relojes; los decodificadores nativos liberan sus reservas de
-  FFmpeg mientras una transición cubre la capa y reanudan si vuelve a ser
-  superior, mientras las entradas de ejecución siguen registradas hasta liberarse.
-  `status.player` es `"native"`; se eliminan `mpvpaper` y los procesos
-  reproductores externos. Nuevos campos de `status.runtime` informan
-  `playback_paths`, `playback_frames_decoded`, `playback_frames_presented`,
-  `playback_frames_dropped`, `playback_errors` y contadores equivalentes.
+  sin reiniciar sus relojes; los decodificadores nativos siguen decodificando
+  mientras el origen/destino de una transición activa o la capa superior
+  completada referencia la ruta, y se detienen en cuanto se libera la última
+  referencia. Un hilo recolector acotado une los hilos de trabajo y se evitan
+  sesiones duplicadas para el mismo `(monitor, ruta)`. `status.player` es
+  `"native"`; se eliminan `mpvpaper` y los procesos reproductores externos.
+  Nuevos campos de `status.runtime` informan `playback_paths`,
+  `playback_sessions` (decodificador activo por ruta, fotogramas/pendientes en
+  bytes, último PTS, origen/próximo vencimiento y error),
+  `live_frame_paths`/`live_frame_bytes`, `playback_frames_decoded`,
+  `playback_frames_presented`, `playback_frames_dropped`, `playback_errors` y
+  contadores equivalentes. El diagnóstico por transición expone tiempos de
+  preparación, admisión, primer envío y primera visibilidad.
 - Crate `lugwall-cpu`: ajuste cover-fit y todo el motor de píxeles CPU de
   transiciones (todos los efectos, preparación de desenfoque, intercambio de
   fotogramas en vivo, máscara circular exacta) extraído de `lugwall-wallpaper`.
@@ -139,19 +176,27 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Cambiado
 
-- La característica `live` (layer-shell Wayland) ya no implica `gpu` (Vulkan);
-  la presentación CPU mediante `wl_shm` funciona con `--features live`. Las
-  compilaciones empaquetadas usan `--features live,gpu`. Compilar desde el código
-  ahora requiere `pkg-config` y bibliotecas de desarrollo de FFmpeg; los paquetes
-  de Arch dependen de `ffmpeg` en ejecución y ya no listan `mpvpaper`.
-- Los eventos de espacio se capturan al llegar como instantáneas inmutables con
-  secuencia (id de espacio, salida, marca temporal) y se envían directamente al
-  motor; una consulta tardía del espacio activo ya no puede sustituir la
-  identidad del evento. La activación conserva el orden de los eventos aunque la
-  preparación asíncrona termine en otro orden. El demonio separa el hilo de
-  pintado de los hilos de paleta/plantillas y de sincronización de tema, y los
-  cortes de reafirmación esperan a que no haya transiciones activas en la
-  salida.
+- Los cambios de espacio son ahora último-gana: un evento nuevo sustituye las
+  transiciones de espacio pendientes o en curso de esa salida (liberando sus
+  fotogramas y contándolas como completadas/liberadas), mientras los sets
+  explícitos, vistas previas, arranque y reafirmaciones conservan ciclos
+  independientes. La asignación de secuencia y la inserción de pendientes se
+  serializan dentro del motor, eliminando descartes por secuencia obsoleta entre
+  emisores concurrentes, y el observador de Hyprland solo encola cambios en un
+  hilo de procesamiento dedicado.
+- La paleta global y las plantillas siguen de forma determinista el fondo activo
+  del monitor enfocado: los commits de salidas no enfocadas se ignoran hasta que
+  el foco se mueve allí, los avisos de tema se agrupan al último en una cola que
+  no descarta el más reciente y una generación obsoleta de paleta se descarta
+  antes de publicar. El cebado inicial también prefiere el monitor enfocado.
+  `lugwall palette generate` publica `palette.json` y las plantillas como una
+  sola transacción.
+- Los fotogramas de reproducción nativa usan un canal de una ranura con aviso
+  tras el envío en lugar del sondeo de 8 ms del bucle de pintado; los fallos de
+  rebobinado y los decodificadores muertos silenciosamente ahora exponen errores
+  explícitos de reproducción en vez de congelar el fondo, y `malloc_trim` en
+  inactividad solo se ejecuta cuando todas las salidas están inactivas.
+- Los valores por defecto de transición son ahora `duration_ms = 600`
 
 - **Incompatible:** el proyecto se ha renombrado de Wallflux a Lugwall. Todos los
   identificadores y rutas activos cambian con él: los crates del espacio de
@@ -229,6 +274,59 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
 
 ### Corregido
 
+- El bucle de aceptación de IPC ahora sondea el listener con un tiempo de espera
+  acotado en lugar de bloquearse indefinidamente en `accept()`, de modo que el
+  apagado del demonio termina aunque falle la conexión de aviso porque el
+  socket/directorio de sesión se eliminó durante la limpieza (antes un test
+  desacoplado o la limpieza de sesión podía dejar un proceso demonio colgado).
+- Una transición de espacio ocluida que terminaba detrás de una vista previa o
+  transición más nueva no emitía `WallpaperCommitted`, por lo que podía perderse
+  la actualización de paleta/tema; las finalizaciones ocluidas ahora emiten el
+  evento de commit. Los objetivos de espacio fallidos se retiran de la supresión
+  de duplicados para que volver al espacio reintente en vez de quedar suprimido.
+- Los tiempos de espera de asignación en lote ahora revierten el mapa persistido
+  del monitor en lugar de dejar las asignaciones nuevas mientras informan un
+  fallo; una actualización de programación con descubrimiento vacío de monitores
+  ya no derriba las salidas activas.
+- La regresión de 150+ MiB RSS estáticos/animados tras reiniciar se debía al
+  paquete instalado obsoleto `lugwall-git 0.2.2.r31.gc41dc91-1`: el autostart de
+  Hyprland ejecutaba el antiguo `/usr/bin/lugwall`, que todavía seleccionaba GPU
+  explícita (`libLLVM`, `libvulkan_radeon`, bibliotecas FFmpeg) y conservaba
+  `frame_cache_bytes=49,7 MiB` y `preloaded_cache_bytes=8,4 MiB`. El árbol de
+  trabajo corregido elimina esas cachés y hace que `auto` use CPU/`wl_shm`;
+  `scripts/setup_lugwall_git.sh` ahora compila el paquete instalado desde el
+  código local validado y verifica el ejecutable, la unicidad del PID y la
+  memoria del demonio en ejecución.
+- Las transiciones de espacio ya no pierden sus primeros fotogramas por la
+  preparación o la latencia de presentación. El reloj visible de la animación
+  (`started_at`) permanece sin iniciar mientras se preparan los medios, se
+  construyen los recursos y el primer fotograma espera una llamada/ranura de
+  Wayland; comienza solo tras aceptar el backend el fotograma de progreso 0.
+  Los retrasos de preparación/presentación no consumen la duración configurada
+  y el fotograma terminal se genera en progreso 1.0 desde ese reloj. El bucle
+  de pintado toma marcas de reloj real después del trabajo síncrono de
+  construcción/render/presentación, de modo que la latencia de arranque se
+  informa aparte y no puede retrasar `started_at`; mientras una transición se
+  renderiza o presenta fuera del bloqueo de salida su instantánea permanece en
+  `active_transitions`, evitando huecos activos falsos. El diagnóstico por
+  transición informa marcas de evento/preparación/primer envío/primera
+  visibilidad y duración visible. La reproducción animada sigue
+  activa durante transiciones que referencian su origen o destino en lugar de
+  suspenderse/pausarse, propaga errores del decodificador y de presentación al
+  diagnóstico, y une los hilos detenidos mediante un recolector acotado.
+- Una regresión de oclusión podía retener indefinidamente fotogramas terminales:
+  cuando una transición renderizaba su fotograma terminal esperando una llamada
+  de Wayland y otra más nueva terminaba antes, la antigua quedaba en
+  `active_transitions` con sus objetivos y bytes reservados (hasta todo el
+  presupuesto activo). Las transiciones terminales ocluidas ahora se liberan de
+  inmediato y las entradas de `live_frames`/`playback` se podan al desaparecer su
+  última referencia. Volver a un fondo fijo tras reproducir animación baja a
+  ≈7,7–9,1 MiB RSS en reposo (PSS ≈5–6,3 MiB, USS ≈5–6,2 MiB) en vez de crecer
+  a ≈90–100 MiB; el arranque fijo nuevo mide ≈6,5–7,1 MiB. Las bibliotecas
+  acompañantes NODELETE de FFmpeg conservan páginas de archivo limpias
+  reclamables: al cerrarse el último decodificador el shim descarta su
+  residencia y recorta el heap inactivo de glibc, informando todos los mapeos,
+  PSS y USS de forma transparente.
 - La memoria del demonio de larga duración ya no crece hasta cientos de
   megabytes durante cambios normales, vistas previas 4K o reproducción de
   vídeo/GIF. Se eliminaron las cachés de fotogramas a resolución completa, las
@@ -238,15 +336,16 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   FFmpeg se abre con `dlopen` solo al usar medios, MP4/MOV/M4V evitan
   `libavformat`, la reproducción mantiene un solo fotograma BGRA vivo mediante un
   canal de encuentro marcado por tiempo y descarga las bibliotecas FFmpeg al
-  cerrarse el último decodificador; los decodificadores se suspenden durante
-  transiciones y antes de preparar un reemplazo saliente. El demonio limita glibc
-  a una arena y fija los umbrales de mmap/trim para desmapear fotogramas
-  liberados; el binario release usa LTO completa, `opt-level = "s"` y
-  `panic = "abort"`. En Hyprland/RADV el demonio nuevo en `auto`/CPU con fondo
-  fijo mide 6,7–7,1 MiB RSS (pico ≈22 MiB), la reproducción continua de MP4 a
-  1080p 62,7–63,5 MiB RSS/pico en bucles repetidos, y la suite completa de
-  estrés/cambios/medios alcanza un pico de 121 MiB (GPU explícito) / 130 MiB
-  (CPU) con cero transiciones fallidas y sin tendencia a crecer.
+  cerrarse el último decodificador; los decodificadores siguen activos mientras
+  una transición activa referencia la ruta y se detienen al liberarse. El demonio
+  limita glibc a una arena y fija los umbrales de mmap/trim para desmapear
+  fotogramas liberados; el binario release usa LTO completa, `opt-level = "s"` y
+  `panic = "abort"`. En Hyprland/RADV el demonio `auto`/CPU mide ≈6,5–7,1 MiB
+  nuevo y ≈7,7–9,1 MiB tras volver de animación y quedar en reposo; la
+  reproducción continua de MP4 a 1080p mide ≈55–63 MiB RSS; una ráfaga entre
+  varias rutas animadas puede alcanzar ≈250 MiB mientras conviven esas
+  referencias de decodificadores y transiciones, y vuelve por debajo de 10 MiB
+  al liberarse, con cero transiciones fallidas.
 - El respaldo GPU limpia ahora cada instantánea/fotograma GPU accesible y
   descarta el estado de presentación antes de cambiar a CPU, así que un
   dispositivo Vulkan fallido no puede quedar retenido; las caídas de textura

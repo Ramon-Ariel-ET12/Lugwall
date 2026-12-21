@@ -696,6 +696,30 @@ impl Server {
             if handler.stopping() {
                 break;
             }
+            // Also bound the accept wait so shutdown cannot hang if the wake
+            // connection fails (for example when the session directory or
+            // socket path was already removed during teardown).
+            #[cfg(unix)]
+            {
+                let mut pfd = libc::pollfd {
+                    fd: self.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+                if rc == 0 {
+                    continue;
+                }
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    eprintln!("lugwall: accept poll failed: {err}");
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            }
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

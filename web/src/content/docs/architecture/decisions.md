@@ -102,11 +102,14 @@ snapshot with a monotonic sequence id, output, captured workspace id and
 preparation identity. Per output, activation follows event sequence order even
 when asynchronous preparation finishes out of order. Once admitted, every
 transition has immutable source/destination snapshots, its own elapsed clock and
-an explicit `Created → Running → Completed → Released` lifecycle. A new event
-never cancels, resets or overwrites an active transition; up to 16 transitions
-can run concurrently on one output, subject to the active-frame byte budget
-(96 MiB; four concurrent at 1080p, one at 4K), with up to 64 ordered pending
-requests and a 24 MiB prepared-media budget.
+an explicit `Created → Running → Completed → Released` lifecycle. Workspace
+events are latest-request-wins: a newer workspace switch supersedes older
+pending and running workspace transitions on that output (completing/releasing
+them and dropping their resources), while explicit sets, previews, startup and
+re-assert cuts remain independent. Up to 16 non-superseded transitions can run
+concurrently on one output, subject to the active-frame byte budget (96 MiB;
+four concurrent at 1080p, one at 4K), with up to 64 ordered pending requests and
+a 24 MiB prepared-media budget.
 
 **Why.** The reported failures came from coupling animation state to the newest
 workspace request: rapid switches cancelled each other, a blocked paint thread
@@ -176,12 +179,18 @@ it on first native decode, MP4/MOV/M4V use Lugwall's own sample-table demuxer
 (`mp4_demux.c`), other containers load `libavformat` lazily, and libraries are
 unloaded when the last decoder closes. Playback uses a paced rendezvous channel
 plus a frame-consumed acknowledgement so at most one decoded BGRA frame is live
-outside the decoder; native decoders are suspended while a transition covers
-their layer or while an outgoing animated layer prepares its replacement,
-releasing their frame pools. The daemon bounds glibc to one arena and pins
+outside the decoder; decoders keep running while an active transition source or
+ destination references their path (so transitions animate from live media) and
+stop as soon as the last reference releases. Stopped workers are joined by a
+bounded reaper thread, duplicate `(monitor, path)` sessions are prevented, and
+terminal transitions occluded before presentation release immediately instead
+of retaining their frame budgets. The daemon bounds glibc to one arena and pins
 `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` to 256 KiB so freed full-frame buffers are
-unmapped instead of retained by per-worker arenas; the release binary uses size
-optimisation (`opt-level = "s"`, fat LTO, `panic = "abort"`).
+unmapped instead of retained by per-worker arenas; after the last FFmpeg decoder
+closes the shim drops clean file-backed pages of NODELETE companion libraries
+(such as libstdc++/libglib) and trims idle heap, without hiding mappings from
+PSS/USS accounting. The release binary uses size optimisation (`opt-level = "s"`,
+fat LTO, `panic = "abort"`).
 
 **Why.** Count-only limits multiplied by 4K frames, unconditional full-frame
 caching, FFmpeg libraries linked at startup, default Vulkan driver pages,
@@ -191,16 +200,22 @@ switching, previews and playback. Static-only daemons also paid for FFmpeg and
 Vulkan even when no animated wallpaper or transition was active.
 
 **Consequence.** Measured budgets are met on Hyprland/RADV: a fresh auto/CPU
-static daemon settles at 6.7–7.1 MiB RSS (peak ≈22 MiB during the initial
-decode); continuous MP4 playback stays at 62.7–63.5 MiB RSS/peak over repeated
-loops (target < 70 MiB), with FFmpeg libraries unloaded after the last decoder
-stops. At 1080p up to four transitions animate simultaneously; at 4K the
-budgets admit one at a time while queued requests remain ordered and every
-started transition still completes. The GPU fallback path clears all reachable
-GPU frames and presentation state before switching to CPU, and
-`status.runtime` exposes the byte diagnostics. `live/` bounds retired and
-graveyard buffer pools, restores a slot on a failed SHM write, and keeps at most
-one frame callback outstanding per output.
+static daemon settles at ≈6.5–7.1 MiB RSS (peak ≈22 MiB during the initial
+decode); after visiting animated playback, returning to static and idling it
+settles at ≈7.7–9.1 MiB RSS with PSS/USS ≈5–6.3 MiB (target < 10 MiB).
+Continuous 1080p MP4 playback stays at ≈55–63 MiB RSS (target < 70 MiB), with
+FFmpeg libraries unloaded after the last decoder stops. A rapid burst spanning
+several distinct animated paths can temporarily peak while their decoder and
+transition references coexist, then returns below 10 MiB once the references
+release; newer workspace events also supersede obsolete workspace transitions so
+they stop consuming CPU/GPU promptly. At 1080p up to four non-superseded
+transitions can animate simultaneously; at 4K the budgets admit one at a time
+while queued requests remain ordered and every started transition still
+completes or is explicitly superseded. The GPU fallback path clears all reachable GPU frames and
+presentation state before switching to CPU, and `status.runtime` exposes byte,
+per-session playback and per-transition timing diagnostics. `live/` bounds
+retired and graveyard buffer pools, restores a slot on a failed SHM write, and
+keeps at most one frame callback outstanding per output.
 
 ## Frame callbacks belong to outputs, not transitions
 
@@ -256,9 +271,11 @@ no FFmpeg library is linked into the executable, and libraries are unloaded when
 the last decoder closes. The FFmpeg ABI is isolated behind `ffmpeg_shim.c` with
 opaque handles and packed BGRA output. Each session paces decoding to its media
 timeline, sends through a rendezvous `sync_channel(0)`, waits for a
-`frame_consumed` acknowledgement and can be suspended/resumed as transitions
-cover or reveal the layer, keeping one decoded BGRA frame live at a time. Frames
-that arrive late are dropped rather than delaying animation clocks.
+`frame_consumed` acknowledgement and keeps running while active transitions
+reference its path, stopping once the last reference releases, keeping one
+decoded BGRA frame live at a time. Decoder and presentation errors stay visible
+in logs and diagnostics; stopped workers are joined by a bounded reaper thread.
+Frames that arrive late are dropped rather than delaying animation clocks.
 `status.player` reports `native`; only video frames are played (no audio),
 transitions use the configured effect for animated media too, and direct
 `lugwall palette generate` video sampling keeps its optional `ffmpeg` CLI path.

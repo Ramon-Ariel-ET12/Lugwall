@@ -1,6 +1,24 @@
 use super::*;
 
+use lugwall_core::{EasingKind, TransitionKind};
+
 impl Daemon {
+    fn animation_json(&self) -> Value {
+        let (transition, easing, duration_ms) = self.pipeline.animation();
+        json!({
+            "transition": transition,
+            "easing": easing,
+            "duration_ms": duration_ms,
+            "supported_transitions": lugwall_wallpaper::transition::Effect::NAMES.split('|').collect::<Vec<_>>(),
+            "supported_easings": lugwall_wallpaper::transition::Easing::NAMES.split('|').collect::<Vec<_>>(),
+            "defaults": {
+                "transition": "slide",
+                "easing": "ease-in-out",
+                "duration_ms": 600,
+            },
+        })
+    }
+
     pub(super) fn status(&self) -> Value {
         let state = self.load_state();
         // Native FFmpeg decoding is compiled into the wallpaper engine.
@@ -32,6 +50,7 @@ impl Daemon {
             // hide animated entries when a stripped test player reports none.
             "animated_supported": player.is_some(),
             "player": player,
+            "animation": self.animation_json(),
             "engines": {
                 "wallpaper": wallpaper,
                 "wallpaper_backend": self.pipeline.wallpaper_backend_name(),
@@ -419,25 +438,87 @@ impl Daemon {
             "known_monitors": self.pipeline.known_monitors()})
     }
 
+    fn optional_string_param(params: &Value, key: &str) -> Result<Option<String>, RpcError> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(RpcError {
+                code: Response::INVALID_PARAMS,
+                message: format!("{key} must be a string"),
+                data: Some(json!({"stage": "wallpaper"})),
+            }),
+        }
+    }
+
     pub(super) fn transition(&self, params: &Value) -> Result<Value, RpcError> {
-        let name = crate::ipc::opt_str(params, "name");
-        let easing = crate::ipc::opt_str(params, "easing");
-        if let Err(message) = self
-            .pipeline
-            .set_animation(name.as_deref(), easing.as_deref())
+        let name = Self::optional_string_param(params, "name")?;
+        let easing = Self::optional_string_param(params, "easing")?;
+        let duration_ms = match params.get("duration_ms").or_else(|| params.get("duration")) {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64() {
+                Some(ms) if (50..=2000).contains(&ms) => Some(ms),
+                _ => {
+                    return Err(RpcError {
+                        code: Response::INVALID_PARAMS,
+                        message: "duration_ms must be an integer between 50 and 2000".into(),
+                        data: Some(json!({"stage": "wallpaper"})),
+                    })
+                }
+            },
+        };
+        let _guard = self
+            .animation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if name.is_none() && easing.is_none() && duration_ms.is_none() {
+            return Ok(self.animation_json());
+        }
+        let previous = self.pipeline.animation();
+        if let Err(message) =
+            self.pipeline
+                .set_animation(name.as_deref(), easing.as_deref(), duration_ms)
         {
-            // An unknown transition/easing is a bad request, not a successful
-            // reply carrying an `error` field.
+            // An unknown transition/easing or invalid duration is a bad
+            // request, not a successful reply carrying an `error` field.
             return Err(RpcError {
                 code: Response::INVALID_PARAMS,
                 message,
                 data: Some(json!({"stage": "wallpaper"})),
             });
         }
-        Ok(json!({
-            "transition": self.pipeline.transition(),
-            "easing": self.pipeline.easing(),
-        }))
+        let effective = self.pipeline.animation();
+        if effective != previous {
+            let transition = TransitionKind::parse(&effective.0).ok_or_else(|| RpcError {
+                code: Response::ENGINE_FAILED,
+                message: format!("internal transition state '{}' is invalid", effective.0),
+                data: None,
+            })?;
+            let easing = EasingKind::parse(&effective.1).ok_or_else(|| RpcError {
+                code: Response::ENGINE_FAILED,
+                message: format!("internal easing state '{}' is invalid", effective.1),
+                data: None,
+            })?;
+            if let Err(error) = Config::persist_wallpaper_animation(
+                &self.config_path,
+                transition,
+                effective.2,
+                easing,
+            ) {
+                // Keep runtime and config consistent: a failed write must not
+                // leave a daemon-only setting behind.
+                let _ = self.pipeline.set_animation(
+                    Some(&previous.0),
+                    Some(&previous.1),
+                    Some(previous.2),
+                );
+                return Err(RpcError {
+                    code: Response::ENGINE_FAILED,
+                    message: format!("cannot persist animation settings: {error}"),
+                    data: Some(json!({"stage": "config"})),
+                });
+            }
+        }
+        Ok(self.animation_json())
     }
 
     pub(super) fn preview(&self, params: &Value, clear: bool) -> Result<Value, RpcError> {

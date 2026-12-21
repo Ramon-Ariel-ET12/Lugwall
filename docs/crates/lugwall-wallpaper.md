@@ -15,7 +15,7 @@ happens on the single paint thread that calls `Engine::step_presentations`.
 | `lib.rs` | `Engine` state and core API, per-output runtime types, playback runtime and shared helpers (`SurfaceBackend`, `EngineError`, `NullBackend`). |
 | `engine_admission.rs` | Ordered request admission, preparation result ingestion and byte budgets, pending prep scheduling, early suspension of outgoing animated decoders, transition construction and failure reporting. |
 | `engine_composition.rs` | Per-transition frame rendering (one reusable target per transition), no-frame cuts to animated media, composition/presentation selection, terminal/release handling, GPU fallback and stall bounds. |
-| `engine_playback.rs` | Native decoder session reconciliation/suspend/resume, frame polling and update of active snapshots, playback deadlines, `next_deadline` and structured diagnostics. |
+| `engine_playback.rs` | Reference-driven native decoder session reconciliation (no suspension; stop on last release), frame polling and update of active snapshots/live ownership, playback deadlines, `next_deadline` and structured playback diagnostics. |
 | `engine_assets.rs` | Compatibility metadata seeding (`seed_shown`, `shows`, `preload_all` retained as a no-op), validation and purpose-built cover-fit frame construction; no persistent full-frame cache. |
 | `engine_controls.rs` | Output sizes, monitor retention, animation settings and assignment read helpers. |
 | `engine_fallback.rs` | CPU destination reload and complete GPU-to-CPU fallback state clearing; snapshots are metadata-only after release. |
@@ -32,7 +32,7 @@ happens on the single paint thread that calls `Engine::step_presentations`.
 | `gpu_render.rs` | `GpuRenderer` adapter implementing `FrameRenderer` over `lugwall-gpu`. |
 | `backend.rs` | Runtime selection: `select_graphics(preference)`, CPU/GPU/auto rules, `GraphicsRuntime`. |
 | `live/` | Live Wayland layer-shell backend split into `mod.rs` (connection/state/output types), `slots.rs` (SHM/DMA-BUF slots, callbacks, reap/retention budget), `present.rs` (surface flush/pump/roundtrip), `gpu.rs` (GPU slots/explicit sync selection), `sync.rs` (DRM syncobj ioctls and explicit timeline setup), and `protocol.rs` (Wayland dispatch). |
-| `player.rs` | `Player` service trait (`NativePlayer`, `NullPlayer`), per-(monitor,path) paced decoder threads with a rendezvous channel and frame-consumed acknowledgement, suspend/resume hooks, native poster helper and animated palette source selection. |
+| `player.rs` | `Player` service trait (`NativePlayer`, `NullPlayer`), per-(monitor,path) paced decoder threads with a rendezvous channel and frame-consumed acknowledgement, bounded reaper thread for stopped workers, native poster helper and animated palette source selection. |
 | `watch.rs` | Hyprland event socket watcher and event parser (`Switch`), reconnect backoff, `settle()`. |
 | `monitor.rs` | `hyprctl monitors -j` discovery and JSON parsing (`Monitor`, including `focused`). |
 | `locks.rs` | Poison-tolerant `Mutex`/`RwLock` helpers. |
@@ -172,34 +172,36 @@ full-screen opaque frames. The deterministic composition rule is:
   at most one decoded BGRA frame live outside the decoder while preserving
   timestamped looping across rewinds. `poll` drains at most one event per step.
   Stops set a cancel flag, drop the receiver and reap worker handles off the
-  paint thread; `suspend` joins promptly and releases the decoder/frame pool,
-  `resume` restarts decoding, and `Drop` joins remaining workers. `NullPlayer`
-  is a deterministic test double and treats lifecycle hooks as no-ops. There is
-  no external player process.
+  paint thread; stopped worker handles go to a bounded reaper thread instead of
+  joining on the paint thread, and there is no suspend/resume pause state.
+  `NullPlayer` is a deterministic test double. There is no external player
+  process.
 - The engine keeps a `PlaybackRuntime` per path on each output: one pending
   frame slot (newest-due wins with counted drops under lag), media clock origin
-  at first frame arrival, next-due deadline, suspended flag, error string and
-  decoded/presented/dropped counters. `poll_playback` runs before composition,
-  converts due frames through the active `FrameRenderer`, updates `live_frames`
-  and every active transition source/destination snapshot with the same path,
-  and presents live frames when the animated path is the completed top layer.
-  After a live frame is presented the engine clears the retained live frame and
-  acknowledges the decoder. A delayed or stalled decoder never blocks
-  transition clocks or presentation; the last valid frame stays on screen.
+  at first frame arrival, next-due deadline, last PTS, error string and
+  decoded/presented/dropped counters. Per-session diagnostics also report the
+  path, live decoder status and pending bytes. `poll_playback` runs before
+  composition, converts due frames through the active `FrameRenderer`, updates
+  `live_frames` and every active transition source/destination snapshot with the
+  same path, acknowledges the decoder as soon as the frame is consumed into that
+  bounded ownership, and presents live frames when the animated path is the
+  completed top layer. A delayed or stalled decoder never blocks transition
+  clocks or presentation; the last valid frame stays on screen and decoder or
+  presentation errors are preserved in diagnostics.
 - Media lifecycle is reference-driven: `reconcile_playback` registers every
-  animated path referenced by an active transition source/destination or the
-  completed top layer and stops paths no longer referenced. While any
-  transition is on screen the engine suspends native decoders (releasing their
-  FFmpeg frame pools) and transitions use the frozen poster/last frame; an
-  outgoing decoder is also suspended as soon as a different wallpaper request is
-  submitted, before the next image is prepared. When the animated layer is top
-  again the decoder resumes. The runtime entry stays in `playback_paths` until
-  the transitioning layer releases, so ownership remains visible without
-  paying decoder memory during transitions. There is no full-resolution
-  `frame_cache` or `preloaded` cache: pixels live only in the transition or
-  playback that needs them and are released when that lifecycle ends. Animated
-  instant cuts can complete without allocating an initial frame; the first live
-  decoder frame is presented when ready.
+  animated path referenced by an active transition source/destination (both
+  `Created` and `Running`) or the completed top layer and stops paths no longer
+  referenced. Native decoders keep playing while referenced, so transitions
+  animate from live video instead of freezing on a poster; when the last
+  reference releases the decoder stops, its `live_frames` entry is removed and
+  its worker is joined asynchronously by the reaper, with no duplicate session
+  for the same `(monitor, path)`. Errors from `NativePlayer::play`, decoder
+  threads and live presentation are logged and exposed in `playback_errors`/
+  `playback_sessions`; a failed path is not silently respawned each tick. There
+  is no full-resolution `frame_cache` or `preloaded` cache: pixels live only in
+  the transition or playback that needs them and are released when that
+  lifecycle ends. Animated instant cuts can complete without allocating an
+  initial frame; the first live decoder frame is presented when ready.
 - Playback and palette work are independent: `palette_path` points at a small
   160 px palette thumbnail for animated media (the full poster remains the
   pixel fallback), the still file otherwise. `status.player` reports `"native"`
@@ -353,13 +355,12 @@ budget), `live/present.rs` (surface flush/pump/roundtrip), `live/gpu.rs`
   while playback is active. `player::ensure_poster` and the bounded poster cache
   remain available to callers.
 - `Player` trait (`name`, `available`, `stop`, `stop_path`, `play`, `is_running`,
-  `poll`, `set_wake_hook`, `frame_consumed`, `suspend`, `resume`) is implemented
+  `session_running`, `poll`, `set_wake_hook`, `frame_consumed`) is implemented
   by `NativePlayer` and `NullPlayer` (tests). `NativePlayer` paces each decoder
   to the media timeline, sends frames through a rendezvous `sync_channel(0)` and
   waits for `frame_consumed`, so at most one decoded BGRA frame is live outside
-  the decoder; `suspend` joins the worker and releases its decoder, `resume`
-  restarts it when the layer becomes top again. `NullPlayer` keeps scripted
-  events and treats lifecycle hooks as no-ops.
+  the decoder while it runs; stopping retires the worker to the reaper thread
+  instead of joining on the paint thread. `NullPlayer` keeps scripted events.
 - `palette_source_for(path)` chooses `PaletteSource::Still` or
   `PosterNeeded`; `Engine::palette_input` prefers the thumbnail when present.
 
@@ -389,14 +390,21 @@ budget), `live/present.rs` (surface flush/pump/roundtrip), `live/gpu.rs`
 - per output: active and pending counts, last received/activated/completed
   sequence, requested/presented workspace and wallpaper, presented sequence,
   frame callback readiness, `incomplete`, playing path, active native
-  `playback_paths` with decoded/presented/dropped/error counters, active peak,
-  active render target count, `active_frame_bytes`, `pending_prepared_bytes`,
-  `pending_prep_reserved_bytes` and `playback_pending_bytes`;
+  `playback_paths`, per-path `playback_sessions` (decoder running, pending
+  frames/bytes, last PTS, origin/next-due, error), `active_decoder_sessions`,
+  `live_frame_paths`/`live_frame_bytes`, decoded/presented/dropped/error
+  counters, peak concurrency, active render target count, `active_frame_bytes`,
+  `pending_prepared_bytes`, `pending_prep_reserved_bytes`, `playback_pending_bytes`,
+  and Wayland pool ownership (`live_shm_pool_bytes`, `retired_shm_pool_bytes`,
+  `graveyard_shm_pool_bytes`, GPU equivalents, outstanding callbacks/timeout);
 - per active transition: sequence, output, source/destination workspace,
-  wallpaper paths, start time, duration, progress, lifecycle state, effect,
-  easing, direction, rendered/composited/occluded/presented frame counts,
-  terminal-frame state, next due time, last/max frame interval and request
-  kind.
+  wallpaper paths, admitted/start time (the clock starts only at first
+  presentation), duration, progress, lifecycle state, effect, easing,
+  direction, rendered/composited/occluded/presented frame counts,
+  terminal-frame state, next due time, last/max frame interval, request kind and
+  timing fields (`prep_duration_ms`, `event_to_first_visible_ms`,
+  `admission_to_first_submit_ms`, `first_submit_to_present_ms`,
+  `visible_duration_ms`, plus received/prep/admitted/started timestamps).
 
 ## Tests
 

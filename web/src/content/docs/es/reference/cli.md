@@ -30,7 +30,7 @@ lugwall wallpaper get [-m DP-1] [-w 3]
 lugwall wallpaper list
 lugwall wallpaper preview ~/walls/other.jpg [-m DP-1]
 lugwall wallpaper preview-clear [-m DP-1]
-lugwall wallpaper transition [NAME] [--easing CURVE]   # sin argumentos: imprime ambos
+lugwall wallpaper transition [NAME] [--easing CURVE] [--duration-ms MS]   # sin argumentos: imprime todo
 ```
 
 `--only-if-missing` convierte `set` en una operación vacía para un espacio que ya
@@ -40,8 +40,11 @@ espacios de un monitor con el
 [método IPC `wallpaper.set_batch`](../../reference/ipc/#métodos).
 
 `wallpaper transition` acepta `slide`, `fade`, `zoom`, `blur`, `wipe`, `circle`,
-`split` o `none` (alias `cut`), y `--easing` acepta `linear`, `ease-in`,
-`ease-out` o `ease-in-out`. Cualquiera de las dos opciones se puede pasar sola.
+`split` o `none` (alias `cut`), `--easing` acepta `linear`, `ease-in`,
+`ease-out` o `ease-in-out`, y `--duration-ms`/`--duration` acepta un entero
+`50..=2000`. Cualquier opción se puede pasar sola; el demonio valida todos los
+valores de forma atómica, los aplica a las transiciones futuras, los persiste en
+`config.toml` y devuelve `{transition, easing, duration_ms}`.
 
 ## Paleta (local)
 

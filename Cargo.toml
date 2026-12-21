@@ -32,6 +32,7 @@ rust-version = "1.88"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 toml = { version = "0.8", features = ["parse", "display"] }
+toml_edit = "0.22"
 clap = { version = "4", features = ["derive"] }
 thiserror = { version = "1" }
 # Static-image decoding for the wallpaper still path and palette extraction;

@@ -47,12 +47,12 @@ fallo de la etapa de color se informa con el evento `pipeline.failed` con
 | `wallpaper.set_batch` | `{monitor, assignments:[{workspace,path}], wallpaper_only?, only_if_missing?}` | `{monitor, applied:[{monitor,workspace,path}], skipped:[{monitor,workspace,reason}], rendered:[{monitor,workspace}], palette: bool, theme: bool, wallpaper_only: bool, degraded: bool, seq}` |
 | `wallpaper.get` | `{monitor?, workspace?}` | `{entries:[{monitor,workspace,path}]}` |
 | `wallpaper.list` | — | `{monitors:[{name,workspaces:{ws:path}}], known_monitors:[…]}` |
-| `wallpaper.transition` | `{name?, easing?}` | `{transition, easing}`; un nombre o curva desconocidos son `-32602` |
+| `wallpaper.transition` | `{name?, easing?, duration_ms?}` | `{transition, easing, duration_ms, supported_transitions, supported_easings, defaults}`; nombres/curvas desconocidos, tipos incorrectos o duración fuera de `50..=2000` son `-32602`. Los cambios se aplican de forma atómica y se persisten en `config.toml` (conservando comentarios y claves no relacionadas). |
 | `wallpaper.preview` | `{monitor?, path}` | `{ok}` (no se persiste) |
 | `wallpaper.preview_clear` | `{monitor?}` | `{ok}` (restaura la asignación) |
 | `theme.get` | — | `{variant, override, variant_mode}` |
 | `theme.set` | `{variant: "dark"\|"light"\|"auto"}` | `{variant, applied, resolved, override}` |
-| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, engines{…}, graphics{…}, runtime{…}, last_pipeline{…}}` |
+| `status` | — | `{version, state, uptime_s, degraded, animated_supported, player, animation{…}, engines{…}, graphics{…}, runtime{…}, last_pipeline{…}}` |
 | `cache.info` | — | `{palette{entries,bytes}, posters{…}, palette_json{path,bytes}, state_bytes}` |
 | `cache.clear` | `{scope: "palette"\|"posters"\|"all"}` | `{removed}` |
 | `daemon.reload` | — | `{ok}` |
@@ -92,7 +92,11 @@ Con selección CPU los campos existen con `api`/`device` a `null` y las
 capacidades en `false`. `daemon.reload` no cambia el renderizador; reinicia el
 demonio para aplicar un `graphics.backend` modificado.
 
-`status.runtime` es diagnóstico aditivo del motor de transiciones concurrente:
+`status.animation` (y la respuesta de `wallpaper.transition`) expone el
+`transition`, `easing` y `duration_ms` efectivos, además de las listas soportadas
+y los valores por defecto; Quickshell y otros clientes leen estos valores en
+lugar de mantener una segunda copia. `status.runtime` es diagnóstico aditivo del
+motor de transiciones concurrente:
 
 ```json
 {
@@ -128,7 +132,16 @@ demonio para aplicar un `graphics.backend` modificado.
           "destination_workspace_id": 3,
           "source_wallpaper": "/home/u/walls/ws4.jpg",
           "destination_wallpaper": "/home/u/walls/ws3.jpg",
+          "received_at_ms": 120340,
+          "prep_started_at_ms": 120341,
+          "prep_finished_at_ms": 120344,
+          "prep_duration_ms": 2.8,
+          "admitted_at_ms": 120345,
           "started_at_ms": 120345,
+          "admission_to_first_submit_ms": 0.0,
+          "first_submit_to_present_ms": 0.0,
+          "event_to_first_visible_ms": 5.0,
+          "visible_duration_ms": 90.0,
           "duration_ms": 200,
           "current_progress": 0.45,
           "lifecycle_state": "running",
@@ -160,12 +173,44 @@ demonio para aplicar un `graphics.backend` modificado.
       "presentation_backpressure": false,
       "playing_path": null,
       "playback_paths": [],
-      "playback_frames_decoded": 0,
-      "playback_frames_presented": 0,
+      "playback_sessions": [
+        {
+          "path": "/home/u/walls/clip.mp4",
+          "started": true,
+          "decoder_running": true,
+          "frames_decoded": 30,
+          "frames_presented": 13,
+          "frames_dropped": 0,
+          "pending_frames": 0,
+          "pending_bytes": 0,
+          "last_frame_pts_us": 1208334,
+          "origin_ms": 14690,
+          "next_due_ms": 0,
+          "error": null
+        }
+      ],
+      "active_decoder_sessions": 1,
+      "live_frame_paths": [],
+      "live_frame_bytes": 0,
+      "live_shm_pool_bytes": 24883200,
+      "retired_shm_pool_bytes": 0,
+      "graveyard_shm_pool_bytes": 0,
+      "live_gpu_pool_bytes": 0,
+      "retired_gpu_pool_bytes": 0,
+      "graveyard_gpu_pool_bytes": 0,
+      "frame_callbacks_outstanding": 0,
+      "callback_timed_out": false,
+      "playback_frames_decoded": 30,
+      "playback_frames_presented": 13,
       "playback_frames_dropped": 0,
+      "playback_pending_frames": 0,
+      "playback_pending_bytes": 0,
       "playback_errors": [],
       "active_peak": 5,
-      "active_render_targets": 2
+      "active_render_targets": 2,
+      "active_frame_bytes": 0,
+      "pending_prepared_bytes": 0,
+      "pending_prep_reserved_bytes": 0
     }
   }
 }
@@ -174,24 +219,40 @@ demonio para aplicar un `graphics.backend` modificado.
 Las salidas exponen contadores de secuencia, recuentos activos/pendientes,
 espacio/fondo/secuencia presentados, disponibilidad de llamadas de fotograma,
 contrapresión de presentación, ruta en reproducción, `playback_paths` nativos
-activos, contadores `playback_frames_decoded/presented/dropped` y
-`playback_errors` por ruta, pico de concurrencia y objetivos de render activos.
-`status.player` es `"native"` cuando el decodificador FFmpeg integrado está
-disponible; no se lanza ningún reproductor externo. Cada transición activa expone su identidad
-inmutable (secuencia, salida, espacio y rutas de origen/destino), inicio,
+activos, `playback_sessions` por ruta (estado del decodificador, fotogramas/bytes
+pendientes, último PTS, origen/próximo vencimiento y error preservado),
+`active_decoder_sessions`, `live_frame_paths`/`live_frame_bytes` (fotogramas
+animados propiedad del motor), bytes de grupos Wayland (`live_shm_pool_bytes`,
+`retired_shm_pool_bytes`, `graveyard_shm_pool_bytes`, `live_gpu_pool_bytes`,
+`retired_gpu_pool_bytes`, `graveyard_gpu_pool_bytes`), más
+`frame_callbacks_outstanding`/`callback_timed_out`, contadores
+`playback_frames_decoded/presented/dropped`, `playback_errors`, recuentos y bytes
+pendientes de reproducción, pico de concurrencia, objetivos de render activos y
+presupuestos de bytes activos/pendientes. `status.player` es `"native"` cuando el
+decodificador FFmpeg integrado está disponible; no se lanza ningún reproductor
+externo. Cada transición activa expone su identidad inmutable (secuencia,
+salida, espacio y rutas de origen/destino), inicio/admisión (el reloj visible no
+se inicia hasta que el backend acepta el primer fotograma de progreso 0),
 duración, progreso, estado de ciclo de vida (`created`, `running`, `completed`,
 `released` o `failed` excepcional), efecto/suavizado/dirección, conteos de
 fotogramas renderizados/compuestos/ocluidos/presentados, estado del fotograma
-terminal, próxima fecha y intervalos. Las transiciones ocluidas renderizan sus
-propios fotogramas sin presentarlos. `started_transitions`/`completed_transitions`/
-`released_transitions` quedan equilibrados al asentarse una salida; los eventos
-de espacio nuevos nunca cancelan transiciones ya iniciadas.
+terminal, próxima fecha, intervalos y tiempos (`prep_duration_ms`,
+`event_to_first_visible_ms`, `admission_to_first_submit_ms`,
+`first_submit_to_present_ms`, `visible_duration_ms`). Las transiciones ocluidas
+renderizan sus propios fotogramas sin presentarlos.
+`started_transitions`/`completed_transitions`/`released_transitions` quedan
+equilibrados al asentarse una salida; un evento de espacio nuevo sustituye las
+transiciones de espacio pendientes o en curso (completándolas/liberándolas) sin
+contar fallos, mientras los sets explícitos, vistas previas, arranque y
+reafirmaciones conservan ciclos independientes.
 
-Los eventos de espacio reciben identificadores de secuencia monótonos al llegar
-y se admiten en ese orden por salida aunque la preparación termine en otro
-orden. Una ráfaga `4 → 3 → 4` ejecuta ambas transiciones a la vez y termina con
-el fondo del espacio 4; `wallpaper.changed`/`palette.changed` se publican para
-el destino confirmado más reciente, nunca para una finalización antigua tardía.
+Los eventos de espacio reciben identificadores de secuencia monótonos de forma
+atómica al enviarse y se admiten en ese orden por salida aunque la preparación
+termine en otro orden. Una ráfaga `4 → 3 → 4` termina con el fondo del espacio 4
+consumiendo recursos solo la última transición de espacio;
+`wallpaper.changed`/`palette.changed` se publican para el destino confirmado más
+reciente del monitor enfocado, nunca para una finalización antigua tardía ni para
+sobrescrituras de un monitor no enfocado.
 
 `wallpaper.set` con `wallpaper_only` pinta y asigna sin generar una paleta ni
 renderizar plantillas, y no publica `palette.changed` / `theme.changed`. Con

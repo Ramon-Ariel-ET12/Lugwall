@@ -33,8 +33,8 @@ that override is shown with `default` or `file:…` origin rather than `env`.
 preload_threads = 0                       # accepted for compatibility; pixel preloading disabled
 transition = "slide"                      # slide | fade | zoom | blur | wipe | circle | split | none
                                            # none accepts the alias cut
-duration_ms = 200                         # 50..2000 ms
-easing = "ease-out"                       # linear | ease-in | ease-out | ease-in-out
+duration_ms = 600                         # 50..2000 ms
+easing = "ease-in-out"                    # linear | ease-in | ease-out | ease-in-out
 
 [graphics]
 backend = "auto"                          # auto | cpu | gpu
@@ -75,6 +75,7 @@ An explicit `lugwall theme set dark|light` (served by the daemon) overrides
 | `LUGWALL_CONFIG` | Configuration file path. |
 | `LUGWALL_TRANSITION` | `slide` \| `fade` \| `zoom` \| `blur` \| `wipe` \| `circle` \| `split` \| `none` (alias `cut`). |
 | `LUGWALL_EASING` | `linear` \| `ease-in` \| `ease-out` \| `ease-in-out`. |
+| `LUGWALL_DURATION_MS` | Visible animation duration in milliseconds, integer `50`..`2000`. |
 | `LUGWALL_GRAPHICS_BACKEND` | `auto` \| `cpu` \| `gpu`. |
 | `LUGWALL_VARIANT_MODE` | `auto` \| `dark` \| `light`. |
 | `LUGWALL_WALLPAPER_DIR` | Wallpapers directory. |
@@ -94,12 +95,18 @@ the workspace had changed, so the palette has to be regenerated with
 painting.
 
 `easing` is applied to the normalized progress before any effect renders a
-frame. `ease-out` (the default) is the cubic ease-out used by earlier releases;
-`ease-in-out` is symmetric, and `linear` disables the curve.
+frame. The default is the symmetric cubic `ease-in-out`; `ease-out` keeps the
+cubic ease-out used by earlier releases, `ease-in` accelerates, and `linear`
+disables the curve. Existing explicit `easing`/`duration_ms` values in
+`config.toml` are preserved.
 
 `duration_ms` controls the animation timeline only; effect preparation and
-synchronous backend submission add to completion latency. See
-[Transitions](../../guides/wallpapers/#transitions) for the timing model.
+synchronous backend submission add to completion latency. The default is
+`600 ms` so every effect and easing curve remains visible during workspace
+navigation. `wallpaper.transition` at runtime persists `transition`, `easing`
+and `duration_ms` back to `config.toml` atomically, preserving comments and
+unrelated keys. See [Transitions](../../guides/wallpapers/#transitions) for the
+timing model.
 
 `graphics.backend` selects wallpaper rendering and presentation:
 

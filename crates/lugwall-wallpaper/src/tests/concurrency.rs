@@ -543,7 +543,7 @@ fn test_f_exposed_transition_keeps_rendering_after_a_newer_event() {
 }
 
 #[test]
-fn test_g_presentation_backpressure_does_not_stop_animation_clocks() {
+fn test_g_presentation_backpressure_does_not_shorten_visible_animation() {
     let dir = temp_dir("g-backpressure");
     let backend = Arc::new(RecordingBackend::default());
     let a = dir.join("a.png");
@@ -581,16 +581,13 @@ fn test_g_presentation_backpressure_does_not_stop_animation_clocks() {
     let second = active
         .iter()
         .find(|t| t.sequence_id == 2)
-        .expect("backpressured final stays pending");
-    assert_eq!(second.current_progress, 1.0);
-    assert!(second.terminal_frame_rendered);
-    assert!(second.rendered_frames > 0);
-    assert_eq!(second.presented_frames, 0);
-    assert!(
-        second.rendered_frames >= 5,
-        "animation frames must still be generated under backpressure: {}",
-        second.rendered_frames
+        .expect("backpressured transition stays pending");
+    assert_eq!(
+        second.current_progress, 0.0,
+        "waiting for the first presentation must not advance the animation clock"
     );
+    assert!(!second.terminal_frame_rendered);
+    assert_eq!(second.presented_frames, 0);
     assert!(eng.diagnostics().counters.backpressure_retries > 0);
     assert!(
         eng.diagnostics().counters.completed_transitions >= 1,
@@ -598,9 +595,401 @@ fn test_g_presentation_backpressure_does_not_stop_animation_clocks() {
     );
 
     backend.set_backpressure_every(0);
-    advance(&eng, t0, 240, 320, 20, &mut events);
+    step_at(&eng, t0, 230, &mut events);
+    let second = eng
+        .active_transitions("DP-1")
+        .into_iter()
+        .find(|t| t.sequence_id == 2)
+        .unwrap();
+    assert_eq!(
+        second.current_progress, 0.0,
+        "first successful presentation starts at progress zero"
+    );
+    assert_eq!(second.presented_frames, 1);
+    assert!(!second.terminal_frame_rendered);
+    advance(&eng, t0, 240, 430, 10, &mut events);
     assert!(eng.active_transitions("DP-1").is_empty());
     assert_eq!(eng.diagnostics().counters.failed_transitions, 0);
+    assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 210]);
+    let completed = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::TransitionCompleted {
+                sequence_id,
+                started_at,
+                completed_at,
+                ..
+            } if *sequence_id == 2 => Some((*started_at, *completed_at)),
+            _ => None,
+        })
+        .expect("second transition completed");
+    let started = completed.0.expect("clock started on first presentation");
+    assert_eq!(started, t0 + Duration::from_millis(230));
+    assert_eq!(completed.1, t0 + Duration::from_millis(430));
+    assert_eq!(
+        completed.1.saturating_duration_since(started),
+        Duration::from_millis(200)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_h_preparation_delay_does_not_shorten_visible_animation() {
+    let dir = temp_dir("h-prep-delay");
+    let backend = Arc::new(RecordingBackend::default());
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    png(&a, 32, 24, [200, 40, 40]);
+    png(&b, 32, 24, [40, 40, 200]);
+    let gate = Arc::new(Gate::new());
+    let preparer = GatedPreparer {
+        images: Arc::new(HashMap::from([
+            (
+                a.to_string_lossy().into_owned(),
+                decoded(32, 24, [200, 40, 40]),
+            ),
+            (
+                b.to_string_lossy().into_owned(),
+                decoded(32, 24, [40, 40, 200]),
+            ),
+        ])),
+        gates: HashMap::from([(b.to_string_lossy().into_owned(), Arc::clone(&gate))]),
+    };
+    let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &a), (2, &b)]);
+    eng.seed_shown("DP-1", 1, &a.to_string_lossy());
+    let t0 = Instant::now();
+    let event = WorkspaceEvent {
+        sequence_id: 1,
+        output_id: "DP-1".into(),
+        workspace_id: 2,
+        workspace: "2".into(),
+        received_at: t0,
+    };
+    eng.submit_workspace_event(event, Effect::Slide, 200, Easing::Linear)
+        .unwrap()
+        .expect("assignment");
+    gate.wait_started();
+    let mut events = Vec::new();
+    // Preparation is blocked through 500 ms of virtual time: no transition,
+    // no rendered frame and no visible clock yet.
+    step_at(&eng, t0, 0, &mut events);
+    advance(&eng, t0, 100, 300, 100, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    assert_eq!(backend.count(), 0);
+    gate.release();
+    wait_prepared(&eng, "DP-1", 1);
+    step_at(&eng, t0, 500, &mut events);
+    let active = eng.active_transitions("DP-1");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].lifecycle_state, TransitionState::Running);
+    assert_eq!(active[0].current_progress, 0.0);
+    assert_eq!(active[0].presented_frames, 1);
+    assert_eq!(active[0].started_at, Some(t0 + Duration::from_millis(500)));
+    assert!(
+        active[0].admission_to_first_submit_ms < 1.0,
+        "frame should submit at admission: {}",
+        active[0].admission_to_first_submit_ms
+    );
+    assert!(active[0].event_to_first_visible_ms >= 499.0);
+    advance(&eng, t0, 550, 650, 100, &mut events);
+    let mid = eng.active_transitions("DP-1");
+    assert_eq!(mid.len(), 1);
+    assert!(
+        (mid[0].current_progress - 0.75).abs() < 0.03,
+        "visible progress {}",
+        mid[0].current_progress
+    );
+    step_at(&eng, t0, 700, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    let completed = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::TransitionCompleted {
+                sequence_id,
+                started_at,
+                completed_at,
+                ..
+            } if *sequence_id == 1 => Some((*started_at, *completed_at)),
+            _ => None,
+        })
+        .expect("completion event");
+    assert_eq!(completed.0, Some(t0 + Duration::from_millis(500)));
+    assert_eq!(completed.1, t0 + Duration::from_millis(700));
+    assert_eq!(final_rgb(&backend, "DP-1"), [40, 40, 200]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_i_delayed_first_presentation_waits_for_backend_without_shortening_animation() {
+    let dir = temp_dir("i-present-delay");
+    let backend = Arc::new(RecordingBackend::default());
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    png(&a, 32, 24, [200, 40, 40]);
+    png(&b, 32, 24, [40, 40, 200]);
+    let preparer = PrefilledPreparer::with([
+        (
+            a.to_string_lossy().into_owned(),
+            decoded(32, 24, [200, 40, 40]),
+        ),
+        (
+            b.to_string_lossy().into_owned(),
+            decoded(32, 24, [40, 40, 200]),
+        ),
+    ]);
+    let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &a), (2, &b)]);
+    eng.seed_shown("DP-1", 1, &a.to_string_lossy());
+    backend.set_blocked(true);
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 200, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    assert_eq!(backend.count(), 0);
+    let blocked = &eng.active_transitions("DP-1")[0];
+    assert_eq!(blocked.lifecycle_state, TransitionState::Created);
+    assert_eq!(blocked.current_progress, 0.0);
+    assert_eq!(blocked.presented_frames, 0);
+    advance(&eng, t0, 20, 80, 20, &mut events);
+    let blocked = &eng.active_transitions("DP-1")[0];
+    assert_eq!(blocked.current_progress, 0.0);
+    assert_eq!(blocked.lifecycle_state, TransitionState::Created);
+    assert_eq!(backend.count(), 0);
+    assert!(!eng.diagnostics().outputs["DP-1"].frame_callback_ready);
+
+    backend.set_blocked(false);
+    step_at(&eng, t0, 100, &mut events);
+    let started = &eng.active_transitions("DP-1")[0];
+    assert_eq!(started.lifecycle_state, TransitionState::Running);
+    assert_eq!(started.current_progress, 0.0);
+    assert_eq!(started.presented_frames, 1);
+    assert_eq!(started.started_at, Some(t0 + Duration::from_millis(100)));
+    assert!(
+        (started.admission_to_first_submit_ms - 100.0).abs() < 1.0,
+        "admission-to-first-submit {}",
+        started.admission_to_first_submit_ms
+    );
+    assert!(
+        (started.event_to_first_visible_ms - 100.0).abs() < 1.0,
+        "event-to-first-visible {}",
+        started.event_to_first_visible_ms
+    );
+
+    step_at(&eng, t0, 150, &mut events);
+    let mid = &eng.active_transitions("DP-1")[0];
+    assert!(
+        (mid.current_progress - 0.25).abs() < 0.03,
+        "visible progress {}",
+        mid.current_progress
+    );
+    step_at(&eng, t0, 300, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    let completed = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::TransitionCompleted {
+                sequence_id,
+                started_at,
+                completed_at,
+                ..
+            } if *sequence_id == 1 => Some((*started_at, *completed_at)),
+            _ => None,
+        })
+        .expect("completion event");
+    assert_eq!(completed.0, Some(t0 + Duration::from_millis(100)));
+    assert_eq!(completed.1, t0 + Duration::from_millis(300));
+    assert_eq!(final_rgb(&backend, "DP-1"), [40, 40, 200]);
+    assert_eq!(eng.diagnostics().counters.failed_transitions, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Production paint-loop ticking (`step_presentations_live`) must timestamp
+/// the visible clock with the real clock *after* synchronous build/present
+/// work, not with the time captured at the beginning of the step.
+#[test]
+fn test_k_live_clock_starts_after_slow_presentation_work() {
+    let dir = temp_dir("k-live-clock");
+    let backend = Arc::new(RecordingBackend::default());
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    png(&a, 32, 24, [200, 40, 40]);
+    png(&b, 32, 24, [40, 40, 200]);
+    let preparer = PrefilledPreparer::with([
+        (
+            a.to_string_lossy().into_owned(),
+            decoded(32, 24, [200, 40, 40]),
+        ),
+        (
+            b.to_string_lossy().into_owned(),
+            decoded(32, 24, [40, 40, 200]),
+        ),
+    ]);
+    let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &a), (2, &b)]);
+    eng.seed_shown("DP-1", 1, &a.to_string_lossy());
+    backend.set_present_delay_ms(60);
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 200, Easing::Linear);
+    let call_at = Instant::now();
+    let _ = eng.step_presentations_live();
+    let active = eng.active_transitions("DP-1");
+    assert_eq!(active.len(), 1);
+    let t = &active[0];
+    let started = t.started_at.expect("clock started at first present");
+    assert!(
+        started.saturating_duration_since(call_at) >= Duration::from_millis(50),
+        "clock started too early: {:?} after step start",
+        started.saturating_duration_since(call_at)
+    );
+    assert!(
+        t.first_submit_to_present_ms >= 50.0,
+        "first-submit-to-present must include the blocking backend call: {}",
+        t.first_submit_to_present_ms
+    );
+    assert!(
+        t.event_to_first_visible_ms >= 50.0,
+        "event-to-first-visible must include the blocking backend call: {}",
+        t.event_to_first_visible_ms
+    );
+    assert_eq!(t.current_progress, 0.0);
+    assert_eq!(t.presented_frames, 1);
+    backend.set_present_delay_ms(0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Diagnostics must keep reporting an active transition while its frame is
+/// being rendered/presented outside the output lock. Otherwise a status poll
+/// sees a false active gap and can mistake the in-flight transition for done.
+#[test]
+fn test_l_presenting_transition_stays_visible_in_diagnostics() {
+    let dir = temp_dir("l-presenting");
+    let backend = Arc::new(RecordingBackend::default());
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    png(&a, 32, 24, [200, 40, 40]);
+    png(&b, 32, 24, [40, 40, 200]);
+    let preparer = PrefilledPreparer::with([
+        (
+            a.to_string_lossy().into_owned(),
+            decoded(32, 24, [200, 40, 40]),
+        ),
+        (
+            b.to_string_lossy().into_owned(),
+            decoded(32, 24, [40, 40, 200]),
+        ),
+    ]);
+    let eng = Arc::new(engine_with(
+        &dir,
+        backend.clone(),
+        null_player(),
+        Arc::new(preparer),
+    ));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &a), (2, &b)]);
+    eng.seed_shown("DP-1", 1, &a.to_string_lossy());
+    backend.set_present_delay_ms(80);
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 200, Easing::Linear);
+    let in_step = Arc::new(AtomicBool::new(true));
+    let in_step_thread = Arc::clone(&in_step);
+    let step_engine = Arc::clone(&eng);
+    let step = std::thread::spawn(move || {
+        let report = step_engine.step_presentations_live();
+        in_step_thread.store(false, Ordering::SeqCst);
+        report
+    });
+    let mut seen = false;
+    let mut empty_while_stepping = 0usize;
+    while in_step.load(Ordering::SeqCst) {
+        let active = eng.diagnostics().outputs["DP-1"].active_transitions.clone();
+        if !active.is_empty() {
+            seen = true;
+            assert_eq!(active[0].request_kind, RequestKind::Workspace);
+        } else if seen {
+            empty_while_stepping += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = step.join().unwrap();
+    assert!(
+        seen,
+        "transition never visible in diagnostics during presentation"
+    );
+    assert_eq!(
+        empty_while_stepping, 0,
+        "active transition disappeared from diagnostics while presenting"
+    );
+    let active = eng.active_transitions("DP-1");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].current_progress, 0.0);
+    assert_eq!(active[0].presented_frames, 1);
+    backend.set_present_delay_ms(0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terminal_frame_occluded_before_presentation_releases_after_newer_transition() {
+    let dir = temp_dir("terminal-occluded");
+    let backend = Arc::new(RecordingBackend::default());
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let c = dir.join("c.png");
+    png(&a, 32, 24, [210, 30, 30]);
+    png(&b, 32, 24, [30, 210, 30]);
+    png(&c, 32, 24, [30, 30, 210]);
+    let preparer = PrefilledPreparer::with([
+        (
+            a.to_string_lossy().into_owned(),
+            decoded(32, 24, [210, 30, 30]),
+        ),
+        (
+            b.to_string_lossy().into_owned(),
+            decoded(32, 24, [30, 210, 30]),
+        ),
+        (
+            c.to_string_lossy().into_owned(),
+            decoded(32, 24, [30, 30, 210]),
+        ),
+    ]);
+    let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(&eng, "DP-1", &[(1, &a), (2, &b), (3, &c)]);
+    eng.seed_shown("DP-1", 1, &a.to_string_lossy());
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 100, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    assert_eq!(eng.active_transitions("DP-1")[0].presented_frames, 1);
+    backend.set_blocked(true);
+    step_at(&eng, t0, 100, &mut events);
+    let old = &eng.active_transitions("DP-1")[0];
+    assert!(old.terminal_frame_rendered);
+    assert_eq!(old.current_progress, 1.0);
+    assert_eq!(old.presented_frames, 1);
+
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 100, Easing::Linear);
+    step_at(&eng, t0, 110, &mut events);
+    let active = eng.active_transitions("DP-1");
+    assert!(
+        active.iter().all(|t| t.sequence_id != 1),
+        "occluded terminal transition stayed active forever: {active:?}"
+    );
+    assert_eq!(eng.diagnostics().counters.completed_transitions, 1);
+    assert_eq!(eng.diagnostics().counters.released_transitions, 1);
+
+    backend.set_blocked(false);
+    step_at(&eng, t0, 120, &mut events);
+    step_at(&eng, t0, 220, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.started_transitions, 2);
+    assert_eq!(diag.counters.completed_transitions, 2);
+    assert_eq!(diag.counters.released_transitions, 2);
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert_eq!(diag.outputs["DP-1"].active_frame_bytes, 0);
+    assert_eq!(diag.outputs["DP-1"].active_render_targets, 0);
     assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 210]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -885,5 +1274,92 @@ fn test_h_stress_keeps_lifecycle_bounded_and_final_correct() {
         let last = backend.last(monitor).unwrap();
         assert_eq!(&last.pixels[0..4], &expected.rgba[0..4]);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runtime duration/easing/effect changes apply to future transitions only;
+/// an already-running transition keeps its sealed duration, curve and pixels.
+#[test]
+fn test_j_runtime_animation_change_does_not_reset_active_transitions() {
+    let dir = temp_dir("j-runtime-animation");
+    let backend = Arc::new(RecordingBackend::default());
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let c = dir.join("c.png");
+    png(&a, 48, 32, [220, 30, 30]);
+    png(&b, 48, 32, [30, 220, 30]);
+    png(&c, 48, 32, [30, 30, 220]);
+    let preparer = PrefilledPreparer::with([
+        (
+            a.to_string_lossy().into_owned(),
+            decoded(48, 32, [220, 30, 30]),
+        ),
+        (
+            b.to_string_lossy().into_owned(),
+            decoded(48, 32, [30, 220, 30]),
+        ),
+        (
+            c.to_string_lossy().into_owned(),
+            decoded(48, 32, [30, 30, 220]),
+        ),
+    ]);
+    let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 48, 32);
+    assign(&eng, "DP-1", &[(1, &a), (2, &b), (3, &c)]);
+    eng.seed_shown("DP-1", 1, &a.to_string_lossy());
+    eng.set_effect(Effect::Slide);
+    eng.set_transition_ms(300);
+    eng.set_easing(Easing::Linear);
+    assert_eq!(eng.transition_ms(), 300);
+    assert_eq!(eng.easing(), Easing::Linear);
+    assert_eq!(eng.effect(), Effect::Slide);
+
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 300, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    advance(&eng, t0, 20, 100, 10, &mut events);
+    let before = eng.active_transitions("DP-1");
+    assert_eq!(before.len(), 1);
+    assert!((before[0].current_progress - 0.333).abs() < 0.03);
+    assert_eq!(before[0].duration_ms, 300);
+    assert_eq!(before[0].easing, "linear");
+    assert_eq!(before[0].effect, "slide");
+
+    // Change every default while the old transition is mid-flight.
+    eng.set_transition_ms(1000);
+    eng.set_easing(Easing::EaseIn);
+    eng.set_effect(Effect::Circle);
+    assert_eq!(eng.transition_ms(), 1000);
+    assert_eq!(eng.easing(), Easing::EaseIn);
+    assert_eq!(eng.effect(), Effect::Circle);
+
+    advance(&eng, t0, 110, 180, 10, &mut events);
+    let mid = eng.active_transitions("DP-1");
+    assert_eq!(mid.len(), 1);
+    assert_eq!(mid[0].sequence_id, before[0].sequence_id);
+    assert_eq!(mid[0].duration_ms, 300, "active duration was changed");
+    assert_eq!(mid[0].easing, "linear", "active easing was changed");
+    assert_eq!(mid[0].effect, "slide", "active effect was changed");
+    assert!((mid[0].current_progress - 0.6).abs() < 0.03);
+
+    advance(&eng, t0, 190, 320, 10, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    assert_eq!(final_rgb(&backend, "DP-1"), [30, 220, 30]);
+
+    // A transition submitted after the change uses the new defaults.
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Circle, 1000, Easing::EaseIn);
+    step_at(&eng, t0, 330, &mut events);
+    let after = eng.active_transitions("DP-1");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].duration_ms, 1000);
+    assert_eq!(after[0].effect, "circle");
+    assert_eq!(after[0].easing, "ease-in");
+    advance(&eng, t0, 340, 830, 10, &mut events);
+    assert_eq!(eng.active_transitions("DP-1").len(), 1);
+    advance(&eng, t0, 840, 1340, 10, &mut events);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 220]);
+    assert_eq!(eng.diagnostics().counters.failed_transitions, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

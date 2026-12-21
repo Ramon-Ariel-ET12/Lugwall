@@ -31,10 +31,12 @@ immutable sequence-tagged snapshots at ingestion; per output, requests are
 admitted in event order even when asynchronous media preparation completes out
 of order. Started transitions have independent elapsed clocks, immutable
 source/destination snapshots and explicit
-`Created → Running → Completed → Released` lifecycles: several can run
-concurrently on one output (bounded at 16 active and by a 96 MiB active-frame
-byte budget, 64 pending, 24 MiB prepared-media budget) and a new event never
-cancels, resets or overwrites an older animation. A deterministic
+`Created → Running → Completed → Released` lifecycles. Workspace events are
+latest-request-wins: a newer workspace switch supersedes older pending/running
+workspace transitions on that output (releasing their resources) while explicit
+sets, previews, startup and re-assert cuts keep independent lifecycles. General
+work is bounded at 16 active and by a 96 MiB active-frame byte budget, 64
+pending, 24 MiB prepared-media budget. A deterministic
 per-output compositor orders full-screen opaque layers by sequence id, presents
 one coherent frame per available Wayland frame callback, and keeps the newest
 completed destination authoritative so a late older completion cannot overwrite
@@ -46,11 +48,13 @@ pending preparation; full frames are never cached between requests). Stills
 decode through the `image` crate; GIF/video wallpapers are decoded natively with
 lazily loaded FFmpeg (native MP4/MOV/M4V demuxer; `libavformat` only for other
 containers) by paced per-`(monitor, path)` threads that keep one BGRA frame live
-via a rendezvous channel and frame-consumed acknowledgement. Decoders are
-suspended while a transition covers the layer and unloaded when the last decoder
-closes, so outgoing media keeps its runtime registration without retaining large
-frame pools. Delayed decoder frames never block transition clocks; the last
-valid frame stays visible.
+via a rendezvous channel and frame-consumed acknowledgement. Decoders keep
+running while active transitions reference their source/destination path (live
+frames continue feeding the transition), stop when the last reference releases
+and are joined by a bounded reaper; FFmpeg libraries unload after the last
+decoder closes. Delayed decoder frames never block transition clocks; the last
+valid frame stays visible and decoder/presentation errors are surfaced in
+diagnostics.
 
 Rendering and presentation are separate behind `render::FrameRenderer`. The CPU
 implementation (`CpuRenderer` over `lugwall-cpu`) is the reference; the GPU
@@ -101,11 +105,14 @@ switches so the visible workspace's colors are the ones published.
 
 Inside the daemon, a dedicated paint thread owns the engine's single
 presentation loop, while a separate worker handles RPC jobs and palette/template
-chains and a theme-sync thread updates colors for the final committed workspace.
-The watcher submits workspace events directly to the engine instead of waiting
-behind palette work. Concurrent explicit `wallpaper.set` requests still coalesce
-when queued, but started workspace transitions are never cancelled; a slow
-palette render or hook never blocks animation frames.
+chains and a theme-sync thread updates colors for the focused monitor's latest
+committed workspace. A dedicated switch thread drains the watcher mailbox and
+submits workspace requests with atomic sequence allocation; newer workspace
+events supersede older workspace transitions (latest-request-wins). Theme
+notices are coalesced latest-wins and an obsolete palette generation is never
+published; the global `palette.json` follows the focused monitor. Concurrent
+explicit `wallpaper.set` requests coalesce when queued, and a slow palette render
+or hook never blocks animation frames.
 
 ## Daemon lifecycle
 

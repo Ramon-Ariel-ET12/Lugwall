@@ -88,15 +88,13 @@ pub trait Player: Send + Sync {
     }
     /// Wake callback used when a decoder publishes a frame.
     fn set_wake_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
-    /// A presented or discarded frame buffer is no longer needed; the native
+    /// A consumed or discarded frame buffer is no longer needed; the native
     /// player may decode the next frame. Default is a no-op for test doubles.
     fn frame_consumed(&self, _monitor: &str, _path: &str) {}
-    /// Pause decoding while a transition covers the layer. Test doubles keep
-    /// their scripted events; the native player releases its FFmpeg decoder
-    /// and frame pool until resumed or stopped.
-    fn suspend(&self, _monitor: &str, _path: &str) {}
-    /// Restart decoding for a path after a transition reveals it again.
-    fn resume(&self, _monitor: &str, _path: &str) {}
+    /// Whether a live decoder thread currently exists for this exact path.
+    fn session_running(&self, _monitor: &str, _path: &str) -> bool {
+        true
+    }
 }
 
 type SessionKey = (String, String);
@@ -113,10 +111,18 @@ struct Session {
 /// `(monitor, media path)` pair.
 type WakeHook = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Default)]
+struct RetiredState {
+    handles: Vec<JoinHandle<()>>,
+    closed: bool,
+}
+
+type Retired = Arc<(Mutex<RetiredState>, std::sync::Condvar)>;
+
 pub struct NativePlayer {
     sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
-    paused: Arc<Mutex<std::collections::HashSet<SessionKey>>>,
-    retired: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    retired: Retired,
+    reaper: Mutex<Option<JoinHandle<()>>>,
     wake: Arc<Mutex<Option<WakeHook>>>,
 }
 
@@ -126,26 +132,72 @@ impl Default for NativePlayer {
     }
 }
 
+fn spawn_reaper(retired: Retired) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("lugwall-reaper".into())
+        .spawn(move || {
+            let mut finished: Vec<JoinHandle<()>> = Vec::new();
+            let mut state = crate::locks::lock(&retired.0);
+            loop {
+                let mut index = 0;
+                while index < state.handles.len() {
+                    if state.handles[index].is_finished() {
+                        finished.push(state.handles.remove(index));
+                    } else {
+                        index += 1;
+                    }
+                }
+                if state.closed {
+                    finished.append(&mut state.handles);
+                    drop(state);
+                    for handle in finished {
+                        let _ = handle.join();
+                    }
+                    return;
+                }
+                if !finished.is_empty() {
+                    drop(state);
+                    for handle in finished.drain(..) {
+                        let _ = handle.join();
+                    }
+                    state = crate::locks::lock(&retired.0);
+                    continue;
+                }
+                if state.handles.is_empty() {
+                    state = retired
+                        .1
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                } else {
+                    let (next, _) = retired
+                        .1
+                        .wait_timeout(state, Duration::from_millis(10))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = next;
+                }
+            }
+        })
+        .expect("reaper thread")
+}
+
 impl NativePlayer {
     pub fn new() -> Self {
+        let retired: Retired = Arc::new((
+            Mutex::new(RetiredState::default()),
+            std::sync::Condvar::new(),
+        ));
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            paused: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            retired: Arc::new(Mutex::new(Vec::new())),
+            retired,
+            reaper: Mutex::new(None),
             wake: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn reap_finished(&self) {
-        let mut retired = crate::locks::lock(&self.retired);
-        let mut index = 0;
-        while index < retired.len() {
-            if retired[index].is_finished() {
-                let handle = retired.remove(index);
-                let _ = handle.join();
-            } else {
-                index += 1;
-            }
+    fn ensure_reaper(&self) {
+        let mut reaper = crate::locks::lock(&self.reaper);
+        if reaper.is_none() {
+            *reaper = Some(spawn_reaper(Arc::clone(&self.retired)));
         }
     }
 
@@ -153,8 +205,14 @@ impl NativePlayer {
         if handles.is_empty() {
             return;
         }
-        crate::locks::lock(&self.retired).extend(handles);
-        self.reap_finished();
+        crate::locks::lock(&self.retired.0).handles.extend(handles);
+        self.ensure_reaper();
+        self.retired.1.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_count(&self) -> usize {
+        crate::locks::lock(&self.retired.0).handles.len()
     }
 }
 
@@ -165,13 +223,31 @@ impl Drop for NativePlayer {
         for (_, session) in sessions {
             session.cancel.store(true, Ordering::SeqCst);
             drop(session.rx);
+            drop(session.ack_tx);
             if let Some(handle) = session.handle {
                 handles.push(handle);
             }
         }
-        handles.extend(std::mem::take(&mut *crate::locks::lock(&self.retired)));
-        for handle in handles {
-            let _ = handle.join();
+        if handles.is_empty() {
+            if let Some(reaper) = crate::locks::lock(&self.reaper).take() {
+                {
+                    let mut state = crate::locks::lock(&self.retired.0);
+                    state.closed = true;
+                }
+                self.retired.1.notify_all();
+                let _ = reaper.join();
+            }
+        } else {
+            self.retire(handles);
+            let mut reaper = crate::locks::lock(&self.reaper).take();
+            {
+                let mut state = crate::locks::lock(&self.retired.0);
+                state.closed = true;
+            }
+            self.retired.1.notify_all();
+            if let Some(reaper) = reaper.take() {
+                let _ = reaper.join();
+            }
         }
     }
 }
@@ -190,7 +266,6 @@ impl Player for NativePlayer {
     }
 
     fn stop(&self, monitor: &str) {
-        crate::locks::lock(&self.paused).retain(|(m, _)| m != monitor);
         let removed: Vec<Session> = {
             let mut sessions = crate::locks::lock(&self.sessions);
             let keys: Vec<SessionKey> = sessions
@@ -207,7 +282,6 @@ impl Player for NativePlayer {
 
     fn stop_path(&self, monitor: &str, path: &str) {
         let key = (monitor.to_string(), path.to_string());
-        crate::locks::lock(&self.paused).remove(&key);
         let removed = crate::locks::lock(&self.sessions).remove(&key);
         if let Some(session) = removed {
             self.stop_sessions(vec![session]);
@@ -221,11 +295,7 @@ impl Player for NativePlayer {
         if !Path::new(path).is_file() {
             return Err(PlayerError::Poster(format!("media file not found: {path}")));
         }
-        self.reap_finished();
         let key = (monitor.to_string(), path.to_string());
-        if crate::locks::lock(&self.paused).contains(&key) {
-            return Ok(());
-        }
         {
             let sessions = crate::locks::lock(&self.sessions);
             if let Some(session) = sessions.get(&key) {
@@ -234,7 +304,10 @@ impl Player for NativePlayer {
                 }
             }
         }
-        let (tx, rx) = mpsc::sync_channel::<PlaybackEvent>(0);
+        // One-slot channel: the decoder sends (never blocks on an empty
+        // slot), then wakes the paint thread. Capacity 1 plus the ack below
+        // still keeps at most one decoded frame live outside the decoder.
+        let (tx, rx) = mpsc::sync_channel::<PlaybackEvent>(1);
         let (ack_tx, ack_rx) = mpsc::channel::<()>();
         let cancel = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
@@ -257,9 +330,8 @@ impl Player for NativePlayer {
             let mut decoder = match NativeDecoder::open(Path::new(&path_owned)) {
                 Ok(d) => d,
                 Err(err) => {
-                    notify();
-                    let _ = tx.send(PlaybackEvent::Error(err));
                     worker_running.store(false, Ordering::SeqCst);
+                    let _ = tx.send(PlaybackEvent::Error(err));
                     notify();
                     return;
                 }
@@ -290,23 +362,19 @@ impl Player for NativePlayer {
                         if worker_cancel.load(Ordering::SeqCst) {
                             break;
                         }
-                        // Rendezvous channel: wake the paint thread first,
-                        // then block until it takes this frame. The worker
-                        // holds at most one future buffer while the engine
-                        // holds the presented frame.
-                        notify();
+                        // Publish the frame, then wake the paint thread so a
+                        // wake never races the frame into an empty poll. The
+                        // worker holds at most one future buffer while the
+                        // engine holds the presented frame.
                         if tx.send(event).is_err() {
                             break;
                         }
-                        // Wait until the paint thread has presented or dropped
-                        // this frame before decoding the next one. This keeps
-                        // the live pipeline to one full-resolution CPU frame
-                        // instead of piling decoded frames ahead of a stalled
-                        // or slow presentation path.
-                        match ack_rx.recv_timeout(Duration::from_millis(150)) {
-                            Ok(()) => {}
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        notify();
+                        // Wait until the engine has consumed or dropped this
+                        // frame before decoding the next one. The sender is
+                        // dropped when the session stops, waking this wait.
+                        if ack_rx.recv().is_err() {
+                            break;
                         }
                     }
                     Ok(None) => {
@@ -316,15 +384,19 @@ impl Player for NativePlayer {
                             .max(last_pts.saturating_add(last_duration))
                             .max(1);
                         loop_offset = loop_offset.saturating_add(span);
-                        if decoder.rewind().is_err() {
+                        if let Err(err) = decoder.rewind() {
+                            worker_running.store(false, Ordering::SeqCst);
+                            let _ = tx.send(PlaybackEvent::Error(err));
+                            notify();
                             break;
                         }
                         last_pts = 0;
                         last_duration = 1;
                     }
                     Err(err) => {
-                        notify();
+                        worker_running.store(false, Ordering::SeqCst);
                         let _ = tx.send(PlaybackEvent::Error(err));
+                        notify();
                         break;
                     }
                 }
@@ -357,32 +429,18 @@ impl Player for NativePlayer {
         }
     }
 
-    fn suspend(&self, monitor: &str, path: &str) {
-        let key = (monitor.to_string(), path.to_string());
-        crate::locks::lock(&self.paused).insert(key.clone());
-        let removed = crate::locks::lock(&self.sessions).remove(&key);
-        if let Some(session) = removed {
-            self.stop_sessions(vec![session]);
-        }
-        // Join promptly: the decoder's FFmpeg frame pool is the largest
-        // allocation released while a transition is on screen.
-        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *crate::locks::lock(&self.retired));
-        for handle in handles {
-            let _ = handle.join();
-        }
-    }
-
-    fn resume(&self, monitor: &str, path: &str) {
-        let key = (monitor.to_string(), path.to_string());
-        crate::locks::lock(&self.paused).remove(&key);
-        let _ = self.play(monitor, path);
-    }
-
     fn is_running(&self, monitor: &str) -> bool {
         let sessions = crate::locks::lock(&self.sessions);
         sessions
             .iter()
             .any(|((m, _), s)| m == monitor && s.running.load(Ordering::SeqCst))
+    }
+
+    fn session_running(&self, monitor: &str, path: &str) -> bool {
+        let sessions = crate::locks::lock(&self.sessions);
+        sessions
+            .get(&(monitor.to_string(), path.to_string()))
+            .is_some_and(|s| s.running.load(Ordering::SeqCst))
     }
 
     fn poll(&self, monitor: &str, path: &str) -> Vec<PlaybackEvent> {
@@ -410,6 +468,7 @@ impl NativePlayer {
         for session in sessions {
             session.cancel.store(true, Ordering::SeqCst);
             drop(session.rx);
+            drop(session.ack_tx);
             if let Some(handle) = session.handle {
                 handles.push(handle);
             }
@@ -619,5 +678,64 @@ mod tests {
         };
         p.play("DP-1", "/v/a.mp4").unwrap();
         assert_eq!(crate::locks::lock(&p.calls).len(), 1);
+    }
+
+    #[test]
+    fn stopped_native_session_is_reaped_without_new_playback() {
+        let p = NativePlayer::new();
+        let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.mp4");
+        let path = video.to_string_lossy().into_owned();
+        p.play("DP-1", &path).unwrap();
+        // Let the decoder thread start, then stop it and never start another
+        // playback session. The bounded reaper must join the finished thread.
+        std::thread::sleep(Duration::from_millis(30));
+        p.stop_path("DP-1", &path);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while p.retired_count() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            p.retired_count(),
+            0,
+            "retired decoder thread was not reaped"
+        );
+        assert!(!p.session_running("DP-1", &path));
+    }
+
+    #[test]
+    fn corrupt_media_reports_the_decoder_error() {
+        let p = NativePlayer::new();
+        let dir = std::env::temp_dir().join(format!("lugwall-bad-media-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bad = dir.join("bad.mp4");
+        std::fs::write(&bad, b"not a valid mp4 container at all").unwrap();
+        let path = bad.to_string_lossy().into_owned();
+        p.play("DP-1", &path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut error = None;
+        while Instant::now() < deadline && error.is_none() {
+            for event in p.poll("DP-1", &path) {
+                if let PlaybackEvent::Error(message) = event {
+                    error = Some(message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = error.expect("decoder open failure must be delivered");
+        assert!(!error.is_empty());
+        assert!(
+            error.to_lowercase().contains("mp4")
+                || error.to_lowercase().contains("media")
+                || error.to_lowercase().contains("format")
+                || error.to_lowercase().contains("open"),
+            "unexpected decoder error: {error}"
+        );
+        p.stop_path("DP-1", &path);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while p.retired_count() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(p.retired_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -94,14 +94,21 @@ a plan; it is the current boundary.
 ## Concurrency and multiple writers
 
 - **One palette is published at a time inside the daemon.** The worker, the
-  startup pass and `theme set` serialise on a publish lock, so `palette.json`,
-  the rendered files and the daemon's in-memory palette cannot describe
-  different wallpapers.
-- **The CLI can write while the daemon runs.** `lugwall palette generate` and
-  `lugwall template render` write `palette.json` and the template outputs from
-  the caller's process; the daemon's lock cannot cover a second process. The two
-  would overwrite each other with the last writer's palette (and may run a hook
-  twice). Use one or the other when a chain is in flight.
+  startup pass, the coalescing theme queue and `theme set` serialise on a
+  publish lock, so `palette.json`, the rendered files and the daemon's in-memory
+  palette cannot describe different wallpapers.
+- **The global palette follows the focused monitor.** Multiple monitors can show
+  different wallpapers, but `palette.json` and templates describe the focused
+  monitor's active wallpaper. Commits from unfocused outputs are ignored for
+  palette publication; moving focus enqueues that output's current target.
+  Theme notices are coalesced latest-wins and an obsolete palette generation is
+  skipped before publishing.
+- **The CLI can write while the daemon runs.** `lugwall palette generate` now
+  publishes `palette.json` and templates as one transaction, and `lugwall
+  template render` writes the template outputs from the caller's process; the
+  daemon's lock cannot cover a second process. The two can still overwrite each
+  other with the last writer's palette (and may run a hook twice). Use one or the
+  other when a chain is in flight.
 - **A slow hook delays the next chain.** Publishing is serialised, so a
   `post_hook` that runs to its 10 s timeout also delays a concurrent
   `wallpaper.set`/`theme.set`; the CLI's 60 s reply timeout is the point where it

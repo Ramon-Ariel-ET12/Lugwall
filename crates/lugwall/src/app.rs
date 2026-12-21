@@ -76,6 +76,8 @@ pub struct Published {
     pub json: PathBuf,
     pub components: Vec<Component>,
     pub outputs: Vec<PathBuf>,
+    pub written: Vec<PathBuf>,
+    pub changed: usize,
 }
 
 impl Published {
@@ -122,6 +124,8 @@ pub fn publish_to(json: &Path, config: &Config, palette: &Palette) -> Published 
                     detail: format!("{}: {e}", json.display()),
                 }],
                 outputs: Vec::new(),
+                written: Vec::new(),
+                changed: 0,
             };
         }
     };
@@ -136,6 +140,8 @@ pub fn publish_to(json: &Path, config: &Config, palette: &Palette) -> Published 
         json,
         components: applied.components,
         outputs: applied.outputs,
+        written: applied.written,
+        changed: applied.changed,
     }
 }
 

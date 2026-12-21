@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::decode::Decoded;
 use crate::media;
@@ -43,6 +44,10 @@ pub struct PrepResult {
     pub output_id: String,
     pub path: String,
     pub result: Result<PreparedMedia, String>,
+    /// When the worker began preparing and when it returned.
+    pub prep_started_at: Instant,
+    pub prep_finished_at: Instant,
+    pub prep_duration: Duration,
 }
 
 /// Media preparation implementation; injectable for deterministic tests.
@@ -195,7 +200,10 @@ impl PrepService {
                 let Some(job) = job else {
                     break;
                 };
+                let prep_started_at = Instant::now();
                 let result = preparer.prepare(&job);
+                let prep_finished_at = Instant::now();
+                let prep_duration = prep_finished_at.saturating_duration_since(prep_started_at);
                 // Shutdown clears queued jobs and drops the receiver; drop a
                 // late result without publishing or blocking on a full channel.
                 if queue.0.lock().map(|g| g.closed).unwrap_or(true) {
@@ -206,6 +214,9 @@ impl PrepService {
                     output_id: job.output_id,
                     path: job.path,
                     result,
+                    prep_started_at,
+                    prep_finished_at,
+                    prep_duration,
                 };
                 if result_tx.send(prepared).is_err() {
                     break;

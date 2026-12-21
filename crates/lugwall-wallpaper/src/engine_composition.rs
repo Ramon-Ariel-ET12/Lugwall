@@ -68,10 +68,92 @@ impl Engine {
         if progress >= 1.0 || t.duration.is_zero() {
             t.terminal_frame_rendered = true;
             t.next_due = now;
-        } else {
+        } else if t.started_at.is_some() {
             t.next_due = t.next_sample_deadline(now);
+        } else {
+            // Waiting for the first presentation; the visible clock has not
+            // started yet, so no animation deadline exists.
+            t.next_due = now;
         }
         Ok(())
+    }
+
+    /// Drop workspace transitions that became obsolete after a newer
+    /// latest-wins event reached the engine. Normally `supersede_workspace_requests`
+    /// already removed them; this also covers a transition that was in flight
+    /// inside presentation at that moment and got reinserted.
+    pub(crate) fn cancel_superseded_workspaces(
+        &self,
+        monitor: &str,
+        handle: &Arc<Mutex<OutputRuntime>>,
+    ) {
+        let (pending_removed, active_removed) = {
+            let mut out = locks::lock(handle);
+            let floor = out.workspace_floor;
+            if floor == 0 {
+                return;
+            }
+            let stale_pending: Vec<u64> = out
+                .pending
+                .iter()
+                .filter(|(seq, p)| **seq < floor && p.request.kind == RequestKind::Workspace)
+                .map(|(seq, _)| *seq)
+                .collect();
+            let pending_removed: Vec<PendingRequest> = stale_pending
+                .into_iter()
+                .filter_map(|seq| out.remove_pending(seq))
+                .collect();
+            let mut active_removed = Vec::new();
+            let mut keep = Vec::with_capacity(out.active.len());
+            for t in out.active.drain(..) {
+                if t.request_kind == RequestKind::Workspace && t.sequence_id < floor {
+                    active_removed.push(t);
+                } else {
+                    keep.push(t);
+                }
+            }
+            out.active = keep;
+            out.active.sort_by_key(|t| t.sequence_id);
+            if !active_removed.is_empty() {
+                out.latest_destination = out.completed_top.as_ref().map(|l| l.snapshot.metadata());
+            }
+            (pending_removed, active_removed)
+        };
+        for pending in pending_removed {
+            self.record_result(RequestResult {
+                sequence_id: pending.request.sequence_id,
+                output_id: monitor.to_string(),
+                workspace: pending.request.workspace.clone(),
+                workspace_id: pending.request.workspace_id,
+                path: pending.request.path.clone(),
+                state: RequestState::Prepared,
+                outcome: None,
+                error: None,
+                kind: pending.request.kind,
+            });
+        }
+        for t in active_removed {
+            self.record_result(RequestResult {
+                sequence_id: t.sequence_id,
+                output_id: monitor.to_string(),
+                workspace: t.destination.workspace.clone(),
+                workspace_id: t.destination.workspace_id,
+                path: t.destination.path.clone(),
+                state: RequestState::Completed,
+                outcome: Some(SetOutcome {
+                    monitor: t.output_id.clone(),
+                    workspace: t.destination.workspace.clone().unwrap_or_default(),
+                    path: PathBuf::from(&t.destination.path),
+                    animated: t.destination.animated,
+                    palette_path: t.destination.palette_path.clone(),
+                }),
+                error: None,
+                kind: t.request_kind,
+            });
+            let mut counters = locks::lock(&self.counters);
+            counters.completed_transitions += 1;
+            counters.released_transitions += 1;
+        }
     }
 
     pub(crate) fn advance_and_present(
@@ -81,6 +163,7 @@ impl Engine {
         now: Instant,
         report: &mut StepReport,
     ) {
+        let mut now = self.step_timestamp(now);
         let ready = self.backend.frame_ready(name);
         {
             let mut out = locks::lock(handle);
@@ -92,27 +175,103 @@ impl Engine {
         // newer opaque layer. One transition is removed at a time so no output
         // or global lock is held across renderer work.
         loop {
+            // A terminal frame that became occluded before it reached the
+            // backend must release immediately; otherwise a newer completed
+            // layer would strand it forever. Likewise an already-rendered
+            // layer occluded before its first presentation gets its own clock
+            // so it can finish without freezing resources.
+            let mut handled = false;
+            {
+                let mut out = locks::lock(handle);
+                let completed_seq = out
+                    .completed_top
+                    .as_ref()
+                    .map(|c| c.sequence_id)
+                    .unwrap_or(0);
+                for index in 0..out.active.len() {
+                    let (seq, state, terminal, started, has_front) = {
+                        let t = &out.active[index];
+                        (
+                            t.sequence_id,
+                            t.state,
+                            t.terminal_frame_rendered,
+                            t.started_at,
+                            t.front.is_some(),
+                        )
+                    };
+                    if !matches!(state, TransitionState::Created | TransitionState::Running) {
+                        continue;
+                    }
+                    let occluded = out.active.iter().any(|x| {
+                        x.sequence_id > seq
+                            && matches!(
+                                x.state,
+                                TransitionState::Created | TransitionState::Running
+                            )
+                    }) || completed_seq > seq;
+                    if terminal && occluded {
+                        let mut t = out.active.remove(index);
+                        t.state = TransitionState::Completed;
+                        drop(out);
+                        let stamp = self.step_timestamp(now);
+                        self.finish_occluded(t, handle, stamp, report);
+                        handled = true;
+                        break;
+                    }
+                    if started.is_none() && has_front && !terminal && occluded {
+                        let stamp = self.step_timestamp(now);
+                        let t = &mut out.active[index];
+                        if !t.duration.is_zero() {
+                            t.started_at = Some(stamp);
+                            t.state = TransitionState::Running;
+                            t.next_due = stamp + transition::frame_period();
+                            handled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if handled {
+                continue;
+            }
             let next = {
                 let mut out = locks::lock(handle);
                 let mut due = None;
                 for (index, t) in out.active.iter().enumerate() {
-                    if t.state != TransitionState::Running {
+                    if !matches!(t.state, TransitionState::Created | TransitionState::Running) {
                         continue;
                     }
-                    let progress = t.progress_at(now);
-                    let final_due = progress >= 1.0 || t.duration.is_zero();
-                    let due_now = if final_due {
-                        !t.terminal_frame_rendered
+                    let due_now = if t.started_at.is_none() {
+                        if t.duration.is_zero() {
+                            !t.terminal_frame_rendered
+                        } else {
+                            t.front.is_none() && !t.terminal_frame_rendered
+                        }
                     } else {
-                        now >= t.next_due
+                        let progress = t.progress_at(now);
+                        let final_due = progress >= 1.0;
+                        if final_due {
+                            !t.terminal_frame_rendered
+                        } else {
+                            now >= t.next_due
+                        }
                     };
                     if due_now {
+                        let progress = if t.started_at.is_none() && !t.duration.is_zero() {
+                            0.0
+                        } else {
+                            t.progress_at(now)
+                        };
+                        let final_due = t.duration.is_zero() || progress >= 1.0;
                         due = Some((index, progress, final_due));
                         break;
                     }
                 }
                 due.map(|(index, progress, final_due)| {
                     let t = out.active.remove(index);
+                    // Keep the transition visible to diagnostics while its
+                    // frame is rendered synchronously outside the lock.
+                    out.presenting = Some(t.diagnostics(now, self.epoch));
                     let old_frame = if t.source.animated {
                         out.live_frames
                             .get(&t.source.path)
@@ -135,6 +294,7 @@ impl Engine {
             let Some((mut t, old_frame, new_frame, progress, final_due)) = next else {
                 break;
             };
+            now = self.step_timestamp(now);
             t.source.frame = old_frame.clone();
             t.destination.frame = new_frame.clone();
 
@@ -170,10 +330,10 @@ impl Engine {
             let mut flow = 0u8; // 0 = reinserted, 1 = occluded completion
             {
                 let mut out = locks::lock(handle);
-                let higher_active = out
-                    .active
-                    .iter()
-                    .any(|x| x.state == TransitionState::Running && x.sequence_id > seq);
+                let higher_active = out.active.iter().any(|x| {
+                    x.sequence_id > seq
+                        && matches!(x.state, TransitionState::Created | TransitionState::Running)
+                });
                 let higher_completed = out
                     .completed_top
                     .as_ref()
@@ -185,12 +345,21 @@ impl Engine {
                     if terminal {
                         flow = 1;
                     } else {
+                        let t = pending.as_mut().expect("transition");
+                        if t.started_at.is_none() && !t.duration.is_zero() {
+                            let stamp = self.step_timestamp(now);
+                            t.started_at = Some(stamp);
+                            t.state = TransitionState::Running;
+                            t.next_due = stamp + transition::frame_period();
+                        }
+                        out.presenting = None;
                         out.active.push(pending.take().expect("transition"));
                         out.active.sort_by_key(|x| x.sequence_id);
                     }
                 } else {
                     pending.as_mut().expect("transition").composited_frames += 1;
                     locks::lock(&self.counters).composited_frames += 1;
+                    out.presenting = None;
                     out.active.push(pending.take().expect("transition"));
                     out.active.sort_by_key(|x| x.sequence_id);
                 }
@@ -198,7 +367,8 @@ impl Engine {
             if flow == 1 {
                 let mut t = pending.take().expect("transition");
                 t.state = TransitionState::Completed;
-                self.finish_occluded(t, handle, now, report);
+                let stamp = self.step_timestamp(now);
+                self.finish_occluded(t, handle, stamp, report);
             }
         }
 
@@ -235,14 +405,19 @@ impl Engine {
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| {
-                    t.state == TransitionState::Running && t.sequence_id > completed_seq
+                    matches!(t.state, TransitionState::Created | TransitionState::Running)
+                        && t.sequence_id > completed_seq
                 })
                 .max_by_key(|(_, t)| t.sequence_id)
                 .map(|(index, _)| index);
             if let Some(index) = visible_index {
                 let wants_present = {
                     let t = &out.active[index];
-                    t.terminal_frame_rendered || (t.front.is_some() && !t.front_presented)
+                    if t.duration.is_zero() {
+                        t.terminal_frame_rendered
+                    } else {
+                        t.terminal_frame_rendered || (t.front.is_some() && !t.front_presented)
+                    }
                 };
                 if wants_present {
                     let stalled = out.stall_since.is_some_and(|since| {
@@ -257,6 +432,7 @@ impl Engine {
                         if t.front.is_none() && t.destination.frame.is_none() {
                             Presentation::CompleteOnly { t: Box::new(t) }
                         } else {
+                            out.presenting = Some(t.diagnostics(now, self.epoch));
                             Presentation::Transition {
                                 t: Box::new(t),
                                 final_frame,
@@ -355,7 +531,6 @@ impl Engine {
                             counters.playback_frames_presented += 1;
                         }
                         drop(frame);
-                        self.player.frame_consumed(name, &path);
                     }
                     Err(RenderError::Backpressure(_)) => {
                         let mut out = locks::lock(handle);
@@ -363,15 +538,26 @@ impl Engine {
                         locks::lock(&self.counters).backpressure_retries += 1;
                     }
                     Err(e) => {
+                        let message = e.to_string();
                         {
                             let mut out = locks::lock(handle);
                             out.live_pending_present = false;
                             out.incomplete = true;
                             out.live_frames.remove(&path);
+                            if let Some(rt) = out.playback.get_mut(&path) {
+                                if rt.error.is_none() {
+                                    rt.error = Some(format!("presentation failed: {message}"));
+                                    rt.frames_dropped = rt.frames_dropped.saturating_add(1);
+                                    let mut counters = locks::lock(&self.counters);
+                                    counters.playback_errors += 1;
+                                    counters.playback_frames_dropped += 1;
+                                }
+                            }
                         }
                         drop(frame);
-                        self.player.frame_consumed(name, &path);
-                        debug_log(&format!("live playback presentation failed on {name}: {e}"));
+                        debug_log(&format!(
+                            "live playback presentation failed on {name}: {message}"
+                        ));
                     }
                 }
             }
@@ -438,9 +624,12 @@ impl Engine {
             }
             Presentation::CompleteOnly { mut t } => {
                 t.state = TransitionState::Completed;
-                self.finish_completed(*t, false, true, handle, now, report);
+                let stamp = self.step_timestamp(now);
+                self.finish_completed(*t, false, true, handle, stamp, report);
             }
             Presentation::Transition { mut t, final_frame } => {
+                // Refresh after the synchronous phase-1 build/render work.
+                now = self.step_timestamp(now);
                 let (w, h) = (t.width, t.height);
                 let frame = if final_frame {
                     t.front
@@ -458,21 +647,46 @@ impl Engine {
                         Some(frame) => Arc::clone(frame),
                         None => {
                             let mut out = locks::lock(handle);
+                            out.presenting = None;
                             out.active.push(*t);
                             out.active.sort_by_key(|x| x.sequence_id);
                             return;
                         }
                     }
                 };
+                let submitted_at = self.step_timestamp(now);
                 match self.backend.present_frame(name, &frame, w, h) {
                     Ok(()) => {
-                        t.note_presented(now);
+                        let presented_at = self.step_timestamp(now);
+                        t.note_presented(presented_at);
                         t.front_presented = true;
-                        t.last_reported_progress = t.progress_at(now);
+                        if t.first_submit_at.is_none() {
+                            t.first_submit_at = Some(submitted_at);
+                        }
+                        if t.first_presented_at.is_none() {
+                            t.first_presented_at = Some(presented_at);
+                        }
+                        if t.started_at.is_none() && !t.duration.is_zero() && !final_frame {
+                            // The visible animation clock starts only now, after
+                            // the first progress-0 frame reached the backend.
+                            t.started_at = Some(presented_at);
+                            t.state = TransitionState::Running;
+                            t.next_due = presented_at + transition::frame_period();
+                            t.last_reported_progress = 0.0;
+                        } else {
+                            if t.started_at.is_none() {
+                                t.started_at = Some(presented_at);
+                            }
+                            t.last_reported_progress = t.progress_at(presented_at);
+                            if !final_frame && !t.terminal_frame_rendered && t.started_at.is_some()
+                            {
+                                t.next_due = t.next_sample_deadline(presented_at);
+                            }
+                        }
                         if final_frame {
                             let mut t = *t;
                             t.state = TransitionState::Completed;
-                            self.finish_completed(t, true, true, handle, now, report);
+                            self.finish_completed(t, true, true, handle, presented_at, report);
                         } else {
                             let seq = t.sequence_id;
                             let dest_path = t.destination.path.clone();
@@ -482,6 +696,7 @@ impl Engine {
                             let dest_palette = t.destination.palette_path.clone();
                             {
                                 let mut out = locks::lock(handle);
+                                out.presenting = None;
                                 out.presented_frame = None;
                                 out.presented_path = Some(dest_path);
                                 out.presented_workspace = dest_ws;
@@ -517,6 +732,7 @@ impl Engine {
                         debug_log(&format!("{name}: presentation backpressure: {msg}"));
                         {
                             let mut out = locks::lock(handle);
+                            out.presenting = None;
                             out.retry_at = Some(now + FRAME_RETRY);
                             if out.stall_since.is_none() {
                                 out.stall_since = Some(now);
@@ -537,6 +753,23 @@ impl Engine {
                 }
             }
         }
+
+        // Return allocator pages once the whole engine is idle (no output has
+        // transitions, pending preparation or playback). Doing this per output
+        // ran malloc_trim at frame rate on mixed static/animated setups.
+        let all_idle = {
+            let outputs = locks::lock(&self.outputs);
+            outputs.values().all(|handle| {
+                let out = locks::lock(handle);
+                out.active.is_empty()
+                    && out.pending.is_empty()
+                    && out.playback.is_empty()
+                    && !out.needs_fallback_present
+            })
+        };
+        if all_idle {
+            release_idle_heap();
+        }
     }
 
     fn finish_occluded(
@@ -546,7 +779,7 @@ impl Engine {
         now: Instant,
         report: &mut StepReport,
     ) {
-        let update_fallback = {
+        let is_new_top = {
             let mut out = locks::lock(handle);
             let newer = out
                 .completed_top
@@ -561,9 +794,9 @@ impl Engine {
                 });
             }
             out.last_completed_sequence = out.last_completed_sequence.max(t.sequence_id);
+            out.presenting = None;
             newer
         };
-        let _ = update_fallback;
         self.record_transition_completed(&t, now, report);
         self.record_result(RequestResult {
             sequence_id: t.sequence_id,
@@ -587,6 +820,21 @@ impl Engine {
             output_id: t.output_id.clone(),
         });
         locks::lock(&self.counters).released_transitions += 1;
+        if is_new_top {
+            // A workspace request can complete occluded by a newer preview or
+            // transition; its commit must still reach palette synchronization.
+            report.events.push(EngineEvent::WallpaperCommitted {
+                sequence_id: t.sequence_id,
+                output_id: t.output_id.clone(),
+                workspace: t.destination.workspace.clone(),
+                workspace_id: t.destination.workspace_id,
+                path: t.destination.path.clone(),
+                palette_path: t.destination.palette_path.clone(),
+                animated: t.destination.animated,
+                presented: false,
+                kind: t.request_kind,
+            });
+        }
     }
 
     fn record_transition_completed(
@@ -596,8 +844,13 @@ impl Engine {
         report: &mut StepReport,
     ) {
         locks::lock(&self.counters).completed_transitions += 1;
+        let visible_elapsed = t
+            .started_at
+            .map(|start| now.saturating_duration_since(start).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let admitted_elapsed = now.saturating_duration_since(t.admitted_at).as_secs_f64() * 1000.0;
         debug_log(&format!(
-            "transition: completed seq={} output={} src_ws={:?} dst_ws={:?} dst={} rendered={} presented={} max_interval={:.1}ms elapsed={:.1}ms kind={:?}",
+            "transition: completed seq={} output={} src_ws={:?} dst_ws={:?} dst={} rendered={} presented={} max_interval={:.1}ms visible={:.1}ms admitted_elapsed={:.1}ms kind={:?}",
             t.sequence_id,
             t.output_id,
             t.source.workspace,
@@ -608,7 +861,8 @@ impl Engine {
             t.max_frame_interval
                 .map(|d| d.as_secs_f64() * 1000.0)
                 .unwrap_or(0.0),
-            now.saturating_duration_since(t.started_at).as_secs_f64() * 1000.0,
+            visible_elapsed,
+            admitted_elapsed,
             t.request_kind,
         ));
         report.events.push(EngineEvent::TransitionCompleted {
@@ -623,6 +877,11 @@ impl Engine {
             palette_path: t.destination.palette_path.clone(),
             animated: t.destination.animated,
             kind: t.request_kind,
+            admitted_at: t.admitted_at,
+            received_at: t.received_at,
+            prep_started_at: t.prep_started_at,
+            prep_finished_at: t.prep_finished_at,
+            prep_duration: t.prep_duration,
             started_at: t.started_at,
             completed_at: now,
             rendered_frames: t.rendered_frames,
@@ -673,6 +932,7 @@ impl Engine {
             out.incomplete = false;
             out.retry_at = None;
             out.stall_since = None;
+            out.presenting = None;
         }
         self.record_transition_completed(&t, now, report);
         self.record_result(RequestResult {
@@ -784,6 +1044,7 @@ impl Engine {
             kind: t.request_kind,
         });
         let mut out = locks::lock(handle);
+        out.presenting = None;
         out.incomplete = true;
         out.needs_fallback_present = out.completed_top.is_some();
         out.retry_at = Some(now);

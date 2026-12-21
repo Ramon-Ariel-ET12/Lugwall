@@ -714,6 +714,56 @@ impl SurfaceBackend for WaylandBackend {
         live.pump();
         live.frame_ready(monitor)
     }
+
+    fn output_pool_stats(&self, monitor: &str) -> crate::PoolStats {
+        let live = crate::locks::lock(&self.inner);
+        let Some(output) = live
+            .state
+            .outputs
+            .iter()
+            .find(|output| output.name.as_deref() == Some(monitor))
+        else {
+            return crate::PoolStats::default();
+        };
+        let shm_pool_bytes =
+            |pool: &ShmSlots| u64::from(pool.width) * u64::from(pool.height) * 4 * SLOTS as u64;
+        let live_shm_bytes = output.shm.as_ref().map(shm_pool_bytes).unwrap_or(0);
+        let retired_shm_bytes: u64 = output.retired_shm.iter().map(shm_pool_bytes).sum();
+        let graveyard_shm_bytes: u64 = live
+            .state
+            .graveyard_shm
+            .iter()
+            .filter(|(id, _)| *id == output.id)
+            .map(|(_, pool)| shm_pool_bytes(pool))
+            .sum();
+        #[cfg(feature = "gpu")]
+        let gpu_pool_bytes =
+            |slots: &GpuSlots| u64::from(slots.width) * u64::from(slots.height) * 4 * SLOTS as u64;
+        #[cfg(feature = "gpu")]
+        let live_gpu_bytes = output.gpu_slots.as_ref().map(gpu_pool_bytes).unwrap_or(0);
+        #[cfg(feature = "gpu")]
+        let retired_gpu_bytes: u64 = output.retired_gpu.iter().map(gpu_pool_bytes).sum();
+        #[cfg(feature = "gpu")]
+        let graveyard_gpu_bytes: u64 = live
+            .state
+            .graveyard_gpu
+            .iter()
+            .filter(|(id, _)| *id == output.id)
+            .map(|(_, slots)| gpu_pool_bytes(slots))
+            .sum();
+        #[cfg(not(feature = "gpu"))]
+        let (live_gpu_bytes, retired_gpu_bytes, graveyard_gpu_bytes) = (0, 0, 0);
+        crate::PoolStats {
+            live_shm_bytes,
+            retired_shm_bytes,
+            graveyard_shm_bytes,
+            live_gpu_bytes,
+            retired_gpu_bytes,
+            graveyard_gpu_bytes,
+            frame_callbacks_outstanding: usize::from(output.callback_pending),
+            callback_timed_out: output.callback_timed_out,
+        }
+    }
 }
 
 fn debug_log(msg: &str) {

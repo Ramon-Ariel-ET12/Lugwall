@@ -63,16 +63,21 @@ pub(crate) fn run_batch(inner: &Inner, job: &Job, seq: u64) -> Result<BatchRepor
             .set_wallpapers_batch_async(monitor, &applied, active_workspace.as_deref())
             .map_err(|e| e.to_string())?;
         match request {
-            Some(seq) => {
-                let result = wait_paint_prepared(inner, seq, false)?;
-                if result.state == RequestState::Failed {
+            Some(seq) => match wait_paint_prepared(inner, seq, false) {
+                Ok(result) if result.state != RequestState::Failed => result.outcome,
+                Ok(result) => {
                     let _ = inner.engine.restore_assignments(monitor, previous_map);
                     return Err(result
                         .error
                         .unwrap_or_else(|| "batch wallpaper preparation failed".to_string()));
                 }
-                result.outcome
-            }
+                Err(error) => {
+                    // A timeout/cancelled wait must not leave the new mapping
+                    // persisted while reporting the batch as failed.
+                    let _ = inner.engine.restore_assignments(monitor, previous_map);
+                    return Err(error);
+                }
+            },
             None => None,
         }
     };
@@ -129,6 +134,7 @@ pub(crate) fn run_batch(inner: &Inner, job: &Job, seq: u64) -> Result<BatchRepor
             &outcome.palette_path,
             Some(seq),
             wallpaper_stage,
+            None,
         );
         report.palette_ran = chain.palette_ran;
         report.palette_ok = chain.palette_ok;
@@ -200,9 +206,8 @@ pub(crate) fn run_chain(inner: &Inner, job: &Job, seq: u64) -> ChainReport {
             ..base
         };
     }
-    let request_seq = inner.engine.next_sequence_id();
     let request = PaintRequest {
-        sequence_id: request_seq,
+        sequence_id: 0,
         output_id: monitor.clone(),
         workspace: Some(workspace.clone()),
         workspace_id: workspace.parse::<i32>().ok(),
@@ -279,6 +284,7 @@ pub(crate) fn run_chain(inner: &Inner, job: &Job, seq: u64) -> ChainReport {
         &outcome.palette_path,
         Some(seq),
         wallpaper_stage,
+        None,
     )
 }
 
@@ -290,6 +296,7 @@ pub(crate) fn colors_then_templates(
     input: &Path,
     seq: Option<u64>,
     wallpaper_stage: StageOutcome,
+    still_current: Option<&dyn Fn() -> bool>,
 ) -> ChainReport {
     if inner.stopping.load(Ordering::SeqCst) {
         return ChainReport {
@@ -297,6 +304,9 @@ pub(crate) fn colors_then_templates(
             failed_detail: "daemon is stopping".into(),
             ..base
         };
+    }
+    if still_current.is_some_and(|current| !current()) {
+        return base;
     }
     let config = inner.config_snapshot();
     // See `Inner::publish_lock`: one palette is published at a time.
@@ -325,6 +335,12 @@ pub(crate) fn colors_then_templates(
             };
         }
     };
+    // A newer workspace may have committed while this palette was generated:
+    // drop the obsolete result before it can overwrite palette.json or the
+    // live in-memory palette. The queued newer notice will publish instead.
+    if still_current.is_some_and(|current| !current()) {
+        return base;
+    }
     let palette_stage = StageOutcome {
         ok: true,
         detail: format!("{} (cached: {})", palette.source.hex(), palette.from_cache),
@@ -380,6 +396,9 @@ pub(crate) fn colors_then_templates(
 /// dedicated theme worker thread. Identity and media path come from the
 /// transition's commit event, never from a later active-workspace lookup.
 pub(crate) fn sync_committed_theme(inner: &Inner, notice: ThemeNotice) {
+    if !inner.theme_is_current(&notice) || inner.theme_target_matches(&notice) {
+        return;
+    }
     let ws = notice.workspace.clone().unwrap_or_default();
     let base = ChainReport {
         monitor: notice.output_id.clone(),
@@ -403,13 +422,23 @@ pub(crate) fn sync_committed_theme(inner: &Inner, notice: ThemeNotice) {
     let t0 = Instant::now();
     let mut op = inner.hub.begin_operation();
     let seq = op.seq();
+    let current = || inner.theme_is_current(&notice);
     let report = colors_then_templates(
         inner,
         base,
         &notice.palette_path,
         Some(seq),
         wallpaper_stage,
+        Some(&current),
     );
+    if !report.palette_ran && report.failed_stage.is_empty() {
+        // Superseded before publishing; the newer notice is already queued.
+        op.finish();
+        return;
+    }
+    if report.palette_ran && report.palette_ok && report.theme_ok {
+        inner.mark_theme_target(&notice);
+    }
     debug_log(&format!(
         "ws {ws} palette+templates in {} ms (palette ok: {}, theme ok: {})",
         t0.elapsed().as_millis(),

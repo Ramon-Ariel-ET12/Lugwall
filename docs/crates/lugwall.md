@@ -33,16 +33,18 @@ hidden `__daemon` mode and pass through transport options. The hidden mode takes
 Exit codes: `0` success, `1` engine error, `2` usage error, `3` daemon
 unreachable. `--json` prints raw JSON results (events always print one
 notification per line and suppress the subscribe ack). Local `palette generate`
-export/render path shares the same `app::generate`/`app::render` code as the
-daemon; it writes `palette.json` then renders templates unless `--no-templates`.
+shares the same `app::generate`/`app::publish` code as the daemon; it publishes
+`palette.json` plus templates as one transaction unless `--no-templates` (JSON
+only).
 
 ## Pipeline (`pipeline.rs`)
 
 `Pipeline::new(config, state_path, hub, variant_override)` selects the graphics
 runtime via `backend::select_graphics`, opens `Arc<Engine>`, refreshes monitor
 sizes, applies transition/easing settings (no full-frame preloading), creates the
-poster dir, and starts three threads: the application worker, the paint thread
-(`paint_loop`) and the workspace theme-sync thread (`theme_loop`).
+poster dir, and starts four threads: the application worker, the paint thread
+(`paint_loop`), the coalescing workspace theme-sync thread (`theme_loop`) and
+the workspace switch thread (`switch_loop`).
 
 ### Jobs
 
@@ -62,30 +64,36 @@ Application worker loop:
   bounded by the startup timeout;
 - on `Job::Stop`/stopping, breaks; final sweep calls `stop_all_players()`.
 
-Workspace events bypass this queue: `Pipeline::request_switch` captures a
-`WorkspaceEvent` with monotonic sequence and timestamp immediately and submits
-it to the engine, so a slow palette/template chain or running animation never
-blocks event ingestion or reorders logical switches.
+Workspace events bypass this queue: `Pipeline::request_switch` enqueues a
+`Switch` in a bounded mailbox and the dedicated `switch_loop` thread resolves
+and submits a `WorkspaceEvent` (engine assigns the sequence atomically under
+`submit_lock`), then calls `Engine::supersede_workspace_requests` for
+latest-request-wins cancellation. A slow palette/template chain never blocks
+event ingestion and the watcher never forks `hyprctl`.
 
 Paint loop (`paint_loop`):
 
 - loops on `Engine::step_presentations(Instant::now())`; wakes on engine condvar
   notifications or the earliest `next_deadline`/re-assert due time;
-- forwards `WallpaperCommitted` events for workspace transitions to the theme
-  sync thread;
+- forwards `WallpaperCommitted` events for workspace and re-assert transitions
+  to the focused-monitor theme queue (occluded workspace commits are included);
 - schedules two deferred `Effect::Cut` re-asserts (`RequestKind::Reassert`)
   after `settle / 2` for workspace/startup transitions; re-asserts are deferred
   while any transition is pending/active on that output and are ordinary new
-  transitions that never cancel older ones;
+  transitions (newer workspace events may supersede workspace work, but
+  re-assert cuts themselves are not cancelled);
 - on stop, calls `abort_for_shutdown("daemon stopping")` so every pending/active
   transition reaches an explicit terminal state.
 
 Theme loop (`theme_loop`):
 
-- drains coalesced `ThemeCommand::Sync { output_id, workspace, path,
-  palette_path }` notices and runs `colors_then_templates` under `publish_lock`,
+- consumes `ThemeQueue` notices latest-wins (offering a newer notice replaces
+  any pending older one) and runs `colors_then_templates` under `publish_lock`,
   emitting `wallpaper.changed`, `palette.changed`, `theme.changed` for the final
-  destination. It never touches the paint thread or Wayland surfaces.
+  destination. Notices from an unfocused monitor are ignored; a focus change
+  enqueues the newly focused monitor's committed target. Before publishing, the
+  worker checks the notice is still current and skips obsolete generations. It
+  never touches the paint thread or Wayland surfaces.
 
 ### Set and batch
 
@@ -143,9 +151,15 @@ The pipeline emits via `EventOperation`:
 
 ### Animation and status helpers
 
-`set_animation(name, easing)` updates the engine's transition/easing at runtime;
-unknown names return an error (`wallpaper.transition` maps this to `-32602`).
-`transition()`/`easing()` read current names. `graphics_info()` overlays live
+`set_animation(name, easing, duration_ms)` validates all three values atomically
+and updates the engine, config snapshot and `applied_anim` for future
+transitions; active transitions keep the duration/easing sealed in their request.
+Unknown names/curves and durations outside 50..=2000 return an error
+(`wallpaper.transition` maps this to `-32602`). `transition()`, `easing()`,
+`transition_ms()` and `animation()` read the effective values. The daemon's
+`wallpaper.transition` RPC persists changed values with
+`Config::persist_wallpaper_animation`; if persistence fails it reverts the
+runtime change. `graphics_info()` overlays live
 `requested` backend from config onto engine runtime info. `monitors`,
 `workspaces_for`, `wallpaper_for`, `known_monitors`, `first_monitor`,
 `player_name`, `wallpaper_backend_name`, cache stats/clear, `preview`,

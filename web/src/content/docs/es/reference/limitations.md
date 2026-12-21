@@ -101,16 +101,22 @@ plan; es la frontera actual.
 
 ## Concurrencia y múltiples escritores
 
-- **Dentro del demonio se publica una paleta a la vez.** El trabajador, la pasada de
-  arranque y `theme set` se serializan en un bloqueo de publicación, así que
-  `palette.json`, los archivos renderizados y la paleta en memoria del demonio no
-  pueden describir fondos distintos.
+- **Dentro del demonio se publica una paleta a la vez.** El trabajador, la pasada
+  de arranque, la cola de tema que agrupa avisos y `theme set` se serializan en
+  un bloqueo de publicación, así que `palette.json`, los archivos renderizados y
+  la paleta en memoria del demonio no pueden describir fondos distintos.
+- **La paleta global sigue al monitor enfocado.** Varios monitores pueden mostrar
+  fondos distintos, pero `palette.json` y las plantillas describen el fondo activo
+  del monitor enfocado. Los commits de salidas no enfocadas se ignoran para la
+  publicación de paleta; mover el foco encola el objetivo actual de esa salida.
+  Los avisos de tema se agrupan al último y una generación obsoleta de paleta se
+  omite antes de publicar.
 - **La CLI puede escribir mientras el demonio se ejecuta.** `lugwall palette
-  generate` y `lugwall template render` escriben `palette.json` y las salidas de
-  plantillas desde el proceso de quien llama; el bloqueo del demonio no cubre un
-  segundo proceso. Los dos se sobrescribirían con la paleta del último escritor (y
-  podrían ejecutar un hook dos veces). Usa uno u otro cuando haya una cadena en
-  curso.
+  generate` ahora publica `palette.json` y las plantillas como una sola
+  transacción, y `lugwall template render` escribe las salidas de plantillas desde
+  el proceso de quien llama; el bloqueo del demonio no cubre un segundo proceso.
+  Los dos aún pueden sobrescribirse con la paleta del último escritor (y ejecutar
+  un hook dos veces). Usa uno u otro cuando haya una cadena en curso.
 - **Un hook lento retrasa la siguiente cadena.** La publicación está serializada,
   así que un `post_hook` que llega a su límite de 10 s también retrasa un
   `wallpaper.set`/`theme.set` concurrente; el tiempo de espera de respuesta de 60 s

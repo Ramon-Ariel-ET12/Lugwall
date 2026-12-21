@@ -108,11 +108,14 @@ preparación. Por salida, la activación sigue el orden de secuencia de los even
 incluso si la preparación asíncrona termina en otro orden. Una vez admitida,
 cada transición tiene instantáneas inmutables de origen/destino, su propio reloj
 de tiempo transcurrido y un ciclo explícito `Created → Running → Completed →
-Released`. Un evento nuevo nunca cancela, reinicia ni sobrescribe una transición
-activa; hasta 16 transiciones pueden ejecutarse a la vez en una salida, sujetas
-al presupuesto de bytes de fotogramas activos (96 MiB; cuatro simultáneas a
-1080p, una a 4K), con hasta 64 peticiones pendientes ordenadas y un presupuesto
-de medios preparados de 24 MiB.
+Released`. Los eventos de espacio son último-gana: un cambio nuevo sustituye las
+transiciones de espacio pendientes y en curso de esa salida (completándolas,
+liberándolas y soltando sus recursos), mientras los sets explícitos, vistas
+previas, arranque y reafirmaciones siguen siendo independientes. Hasta 16
+transiciones no sustituidas pueden ejecutarse a la vez en una salida, sujetas al
+presupuesto de bytes de fotogramas activos (96 MiB; cuatro simultáneas a 1080p,
+una a 4K), con hasta 64 peticiones pendientes ordenadas y un presupuesto de
+medios preparados de 24 MiB.
 
 **Por qué.** Los fallos reportados venían de acoplar el estado de animación a la
 petición de espacio más reciente: cambios rápidos se cancelaban entre sí, un hilo
@@ -186,13 +189,19 @@ de Lugwall (`mp4_demux.c`), otros contenedores cargan `libavformat` de forma
 perezosa y las bibliotecas se descargan al cerrarse el último decodificador. La
 reproducción usa un canal de encuentro marcado por tiempo más un acuse de
 fotograma consumido, de modo que como máximo un fotograma BGRA decodificado está
-vivo fuera del decodificador; los decodificadores nativos se suspenden mientras
-una transición cubre su capa o mientras una capa animada saliente prepara su
-reemplazo, liberando sus reservas de fotogramas. El demonio limita glibc a una
-arena y fija `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` en 256 KiB para que los
-búferes completos liberados se desmapeen en lugar de quedar retenidos en arenas
-por hilo; el binario de release usa optimización por tamaño (`opt-level = "s"`,
-LTO completa, `panic = "abort"`).
+vivo fuera del decodificador; los decodificadores siguen activos mientras el
+origen o destino de una transición activa referencia su ruta (así las
+transiciones animan con medios en vivo) y se detienen al liberarse la última
+referencia. Un hilo recolector acotado une los trabajadores detenidos, se evitan
+sesiones duplicadas por `(monitor, ruta)` y las transiciones terminales ocluidas
+antes de presentarse se liberan de inmediato en vez de retener su presupuesto de
+fotogramas. El demonio limita glibc a una arena y fija
+`M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` en 256 KiB para que los búferes completos
+liberados se desmapeen en lugar de quedar retenidos en arenas por hilo; al
+cerrarse el último decodificador FFmpeg el shim descarta páginas de archivo
+limpias de bibliotecas acompañantes NODELETE (como libstdc++/libglib) y recorta
+el heap inactivo, sin ocultar mapeos al cálculo de PSS/USS. El binario de release
+usa optimización por tamaño (`opt-level = "s"`, LTO completa, `panic = "abort"`).
 
 **Por qué.** Los límites solo por conteo multiplicados por fotogramas 4K, el
 almacenamiento incondicional de fotogramas completos, las bibliotecas FFmpeg
@@ -204,16 +213,23 @@ también pagaban FFmpeg y Vulkan aunque no hubiera fondos animados ni
 transiciones activas.
 
 **Consecuencia.** Presupuestos medidos en Hyprland/RADV: un demonio nuevo en
-`auto`/CPU con fondo fijo se estabiliza en 6,7–7,1 MiB RSS (pico ≈22 MiB
-durante la decodificación inicial); la reproducción continua de MP4 se mantiene
-en 62,7–63,5 MiB RSS/pico durante bucles repetidos (objetivo <70 MiB), con las
-bibliotecas FFmpeg descargadas al pararse el último decodificador. A 1080p hasta
-cuatro transiciones animan a la vez; a 4K los presupuestos admiten una cada vez
-mientras las peticiones en cola siguen ordenadas y toda transición iniciada
-completa. La ruta de respaldo GPU limpia todos los fotogramas GPU accesibles y
-el estado de presentación antes de cambiar a CPU, y `status.runtime` expone los
-diagnósticos de bytes. `live/` acota los grupos de búferes retirados y de
-cementerio, restaura una ranura tras un fallo de escritura SHM y mantiene como
+`auto`/CPU con fondo fijo se estabiliza en ≈6,5–7,1 MiB RSS (pico ≈22 MiB
+durante la decodificación inicial); tras visitar animación, volver a fondo fijo
+y quedar inactivo baja a ≈7,7–9,1 MiB RSS con PSS/USS ≈5–6,3 MiB (objetivo
+<10 MiB). La reproducción continua de MP4 a 1080p se mantiene en ≈55–63 MiB RSS
+(objetivo <70 MiB), con las bibliotecas FFmpeg descargadas al pararse el último
+decodificador. Una ráfaga entre varias rutas animadas distintas puede alcanzar
+temporalmente mientras conviven sus referencias de decodificadores y
+transiciones, y vuelve por debajo de 10 MiB al liberarse; los eventos nuevos de
+espacio además sustituyen las transiciones de espacio obsoletas para que dejen
+de consumir CPU/GPU pronto. A 1080p hasta cuatro transiciones no sustituidas
+pueden animar a la vez; a 4K los presupuestos admiten una cada vez mientras las
+peticiones en cola siguen ordenadas y toda transición iniciada completa o se
+sustituye explícitamente. La ruta de respaldo GPU
+limpia todos los fotogramas GPU accesibles y el estado de presentación antes de
+cambiar a CPU, y `status.runtime` expone diagnósticos de bytes, reproducción por
+sesión y tiempos por transición. `live/` acota los grupos de búferes retirados y
+de cementerio, restaura una ranura tras un fallo de escritura SHM y mantiene como
 máximo una llamada de fotograma pendiente por salida.
 
 ## Las llamadas de fotograma son de la salida, no de la transición
@@ -277,10 +293,12 @@ FFmpeg; ninguna biblioteca FFmpeg se enlaza en el ejecutable y las bibliotecas s
 descargan al cerrarse el último decodificador. El ABI de FFmpeg queda aislado
 tras `ffmpeg_shim.c` con manejadores opacos y salida BGRA empaquetada. Cada
 sesión marca la decodificación al ritmo de su línea temporal, envía por un
-`sync_channel(0)` de encuentro, espera un acuse `frame_consumed` y puede
-suspenderse/reanudarse según las transiciones cubran o revelen la capa,
-manteniendo un solo fotograma BGRA vivo a la vez. Los fotogramas tardíos se
-descartan en lugar de retrasar relojes. `status.player` informa `native`; solo se
+`sync_channel(0)` de encuentro, espera un acuse `frame_consumed` y sigue activa
+mientras transiciones activas referencian su ruta, deteniéndose al liberarse la
+última referencia, con un solo fotograma BGRA vivo a la vez. Los errores del
+decodificador y de presentación permanecen visibles en registros y diagnósticos;
+los trabajadores detenidos se unen mediante un recolector acotado. Los
+fotogramas tardíos se descartan en lugar de retrasar relojes. `status.player` informa `native`; solo se
 reproducen fotogramas de vídeo (sin audio), las transiciones aplican el efecto
 configurado también a medios animados, y el muestreo directo de vídeo de
 `lugwall palette generate` conserva su ruta opcional con el ejecutable `ffmpeg`.

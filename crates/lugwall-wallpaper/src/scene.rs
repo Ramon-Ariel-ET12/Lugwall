@@ -137,7 +137,11 @@ pub enum EngineEvent {
         direction: Direction,
         duration_ms: u64,
         kind: RequestKind,
-        started_at: Instant,
+        admitted_at: Instant,
+        received_at: Option<Instant>,
+        prep_started_at: Option<Instant>,
+        prep_finished_at: Option<Instant>,
+        prep_duration: Option<std::time::Duration>,
     },
     TransitionCompleted {
         sequence_id: u64,
@@ -151,7 +155,12 @@ pub enum EngineEvent {
         palette_path: PathBuf,
         animated: bool,
         kind: RequestKind,
-        started_at: Instant,
+        admitted_at: Instant,
+        received_at: Option<Instant>,
+        prep_started_at: Option<Instant>,
+        prep_finished_at: Option<Instant>,
+        prep_duration: Option<std::time::Duration>,
+        started_at: Option<Instant>,
         completed_at: Instant,
         rendered_frames: u32,
         composited_frames: u32,
@@ -244,6 +253,15 @@ pub struct TransitionDiagnostics {
     #[serde(skip)]
     pub started_at: Option<Instant>,
     pub started_at_ms: u64,
+    pub admitted_at_ms: u64,
+    pub received_at_ms: u64,
+    pub prep_started_at_ms: u64,
+    pub prep_finished_at_ms: u64,
+    pub prep_duration_ms: f64,
+    pub event_to_first_visible_ms: f64,
+    pub admission_to_first_submit_ms: f64,
+    pub first_submit_to_present_ms: f64,
+    pub visible_duration_ms: f64,
     pub duration_ms: u64,
     pub current_progress: f64,
     pub lifecycle_state: TransitionState,
@@ -280,6 +298,21 @@ pub struct OutputDiagnostics {
     pub presentation_backpressure: bool,
     pub playing_path: Option<String>,
     pub playback_paths: Vec<String>,
+    pub playback_sessions: Vec<PlaybackSessionDiagnostics>,
+    pub active_decoder_sessions: usize,
+    /// Animated paths whose latest live frame is still owned by the engine
+    /// (waiting for presentation or referenced by an active transition).
+    pub live_frame_paths: Vec<String>,
+    pub live_frame_bytes: usize,
+    /// Wayland backend pool ownership for this output (zero for headless/test).
+    pub live_shm_pool_bytes: u64,
+    pub retired_shm_pool_bytes: u64,
+    pub graveyard_shm_pool_bytes: u64,
+    pub live_gpu_pool_bytes: u64,
+    pub retired_gpu_pool_bytes: u64,
+    pub graveyard_gpu_pool_bytes: u64,
+    pub frame_callbacks_outstanding: usize,
+    pub callback_timed_out: bool,
     pub playback_frames_decoded: u64,
     pub playback_frames_presented: u64,
     pub playback_frames_dropped: u64,
@@ -291,6 +324,23 @@ pub struct OutputDiagnostics {
     pub pending_prep_reserved_bytes: usize,
     pub playback_pending_frames: usize,
     pub playback_pending_bytes: usize,
+}
+
+/// Diagnostic view of one native playback session/path.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PlaybackSessionDiagnostics {
+    pub path: String,
+    pub started: bool,
+    pub decoder_running: bool,
+    pub frames_decoded: u64,
+    pub frames_presented: u64,
+    pub frames_dropped: u64,
+    pub pending_frames: usize,
+    pub pending_bytes: usize,
+    pub last_frame_pts_us: Option<i64>,
+    pub origin_ms: u64,
+    pub next_due_ms: u64,
+    pub error: Option<String>,
 }
 
 /// Complete engine runtime diagnostics.
@@ -352,7 +402,19 @@ pub(crate) struct ActiveTransition {
     pub direction: Direction,
     pub easing: Easing,
     pub duration: std::time::Duration,
-    pub started_at: Instant,
+    /// When the transition resources were admitted/built.
+    pub admitted_at: Instant,
+    /// Visible animation clock. `None` until the first frame is successfully
+    /// presented (or, for a layer that is already occluded by a newer opaque
+    /// transition, when its first rendered frame becomes occluded). Never set
+    /// from queueing, preparation or construction time.
+    pub started_at: Option<Instant>,
+    pub received_at: Option<Instant>,
+    pub prep_started_at: Option<Instant>,
+    pub prep_finished_at: Option<Instant>,
+    pub prep_duration: Option<std::time::Duration>,
+    pub first_submit_at: Option<Instant>,
+    pub first_presented_at: Option<Instant>,
     pub state: TransitionState,
     pub width: u32,
     pub height: u32,
@@ -392,7 +454,10 @@ impl ActiveTransition {
         if self.duration.is_zero() {
             return 1.0;
         }
-        let elapsed = now.saturating_duration_since(self.started_at);
+        let Some(started_at) = self.started_at else {
+            return 0.0;
+        };
+        let elapsed = now.saturating_duration_since(started_at);
         (elapsed.as_secs_f64() / self.duration.as_secs_f64()).clamp(0.0, 1.0)
     }
 
@@ -401,14 +466,17 @@ impl ActiveTransition {
         if duration.is_zero() {
             return now;
         }
-        let elapsed = now.saturating_duration_since(self.started_at);
+        let Some(started_at) = self.started_at else {
+            return now;
+        };
+        let elapsed = now.saturating_duration_since(started_at);
         if elapsed >= duration {
-            return self.started_at + duration;
+            return started_at + duration;
         }
         let period = crate::transition::frame_period();
         let next_slot = (elapsed.as_nanos() / period.as_nanos().max(1)) as u64 + 1;
-        let due = self.started_at + period * (next_slot as u32).min(100_000);
-        due.min(self.started_at + duration)
+        let due = started_at + period * (next_slot as u32).min(100_000);
+        due.min(started_at + duration)
     }
 
     /// Pure time-based progress; lifecycle transitions are applied by the
@@ -432,9 +500,32 @@ impl ActiveTransition {
     }
 
     pub fn diagnostics(&self, now: Instant, epoch: Instant) -> TransitionDiagnostics {
-        let elapsed = now.saturating_duration_since(epoch).as_millis() as u64;
-        let started_ms = self.started_at.saturating_duration_since(epoch).as_millis() as u64;
-        let _ = elapsed;
+        let rel_ms = |at: Instant| at.saturating_duration_since(epoch).as_millis() as u64;
+        let started_ms = self.started_at.map(rel_ms).unwrap_or(0);
+        let prep_duration_ms = self
+            .prep_duration
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let event_to_first_visible_ms = match (self.received_at, self.first_presented_at) {
+            (Some(received), Some(presented)) => {
+                presented.saturating_duration_since(received).as_secs_f64() * 1000.0
+            }
+            _ => 0.0,
+        };
+        let admission_to_first_submit_ms = self
+            .first_submit_at
+            .map(|at| at.saturating_duration_since(self.admitted_at).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let first_submit_to_present_ms = match (self.first_submit_at, self.first_presented_at) {
+            (Some(submit), Some(presented)) => {
+                presented.saturating_duration_since(submit).as_secs_f64() * 1000.0
+            }
+            _ => 0.0,
+        };
+        let visible_duration_ms = self
+            .started_at
+            .map(|start| now.saturating_duration_since(start).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         TransitionDiagnostics {
             sequence_id: self.sequence_id,
             output_id: self.output_id.clone(),
@@ -444,8 +535,17 @@ impl ActiveTransition {
             destination_workspace_id: self.destination.workspace_id,
             source_wallpaper: self.source.path.clone(),
             destination_wallpaper: self.destination.path.clone(),
-            started_at: Some(self.started_at),
+            started_at: self.started_at,
             started_at_ms: started_ms,
+            admitted_at_ms: rel_ms(self.admitted_at),
+            received_at_ms: self.received_at.map(rel_ms).unwrap_or(0),
+            prep_started_at_ms: self.prep_started_at.map(rel_ms).unwrap_or(0),
+            prep_finished_at_ms: self.prep_finished_at.map(rel_ms).unwrap_or(0),
+            prep_duration_ms,
+            event_to_first_visible_ms,
+            admission_to_first_submit_ms,
+            first_submit_to_present_ms,
+            visible_duration_ms,
             duration_ms: self.duration.as_millis() as u64,
             current_progress: self.progress_at(now),
             lifecycle_state: self.state,

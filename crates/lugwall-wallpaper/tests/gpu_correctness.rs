@@ -206,6 +206,91 @@ fn transition_metrics_cpu_vs_gpu() {
     }
 }
 
+/// Every effect must follow the selected easing curve and match the CPU
+/// reference in explicit GPU mode, including exact terminal frames.
+#[test]
+fn transition_easing_parity_all_effects_cpu_vs_gpu() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    let renderer = GpuRenderer::new(gpu);
+    let (w, h) = (128, 72);
+    let old = pattern(w, h, 17);
+    let new = pattern(w, h, 113);
+    let old_gpu = renderer
+        .cover_fit(
+            &Decoded {
+                width: w,
+                height: h,
+                rgba: old.clone(),
+            },
+            w,
+            h,
+        )
+        .unwrap();
+    let new_gpu = renderer
+        .cover_fit(
+            &Decoded {
+                width: w,
+                height: h,
+                rgba: new.clone(),
+            },
+            w,
+            h,
+        )
+        .unwrap();
+    for effect in [
+        Effect::Slide,
+        Effect::Fade,
+        Effect::Zoom,
+        Effect::Blur,
+        Effect::Wipe,
+        Effect::Circle,
+        Effect::Split,
+        Effect::Cut,
+    ] {
+        for easing in [
+            Easing::Linear,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+        ] {
+            let mut cpu_tr =
+                CpuTransition::new(&old, &new, w, h, effect, Direction::Forward, easing);
+            let mut gpu_tr = renderer
+                .transition(&old_gpu, &new_gpu, w, h, effect, Direction::Forward, easing)
+                .unwrap();
+            cpu_tr.prepare();
+            gpu_tr.prepare().unwrap();
+            for progress in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let mut cpu_out = vec![0u8; old.len()];
+                cpu_tr.render(&mut cpu_out, progress);
+                let mut gpu_out = renderer.create_target(w, h).unwrap();
+                gpu_tr
+                    .render(&mut gpu_out, &old_gpu, &new_gpu, progress)
+                    .unwrap();
+                let gpu_bytes = renderer.frame_bytes(&gpu_out).unwrap();
+                let m = metrics(&cpu_out, &gpu_bytes);
+                assert!(
+                    m.max <= 1 && m.mae < 0.05 && m.psnr > 60.0,
+                    "{effect:?}/{easing:?} p={progress}: max={} mae={:.4} psnr={:.2}",
+                    m.max,
+                    m.mae,
+                    m.psnr
+                );
+                if progress == 0.0 && !effect.is_instant() {
+                    assert_eq!(gpu_bytes, old, "{effect:?}/{easing:?} must start at old");
+                }
+                if progress == 1.0 || effect.is_instant() {
+                    assert_eq!(gpu_bytes, new, "{effect:?}/{easing:?} terminal mismatch");
+                }
+                if !effect.is_instant() && progress > 0.0 && progress < 1.0 {
+                    assert_ne!(gpu_bytes, old, "{effect:?}/{easing:?} p={progress} is old");
+                    assert_ne!(gpu_bytes, new, "{effect:?}/{easing:?} p={progress} is new");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn alpha_channel_is_preserved_and_matches_cpu() {
     let Some(gpu) = gpu_or_skip() else { return };

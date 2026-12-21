@@ -22,19 +22,24 @@ pub(crate) fn palette_generate(config_override: Option<&Path>, args: &GenerateAr
             return Err(EXIT_ENGINE);
         }
     };
-    let json_path = paths::palette_json_path();
-    if let Err(e) = palette.export(&json_path) {
-        eprintln!("lugwall: cannot export {}: {e}", json_path.display());
-        return Err(EXIT_ENGINE);
-    }
-    let applied = if args.no_templates {
-        None
-    } else {
-        Some(app::render(&config, &palette))
-    };
     let mut summary = palette_summary(&palette);
-    if let Some(applied) = &applied {
-        summary["templates"] = applied_json(applied);
+    if args.no_templates {
+        let json_path = paths::palette_json_path();
+        if let Err(e) = palette.export(&json_path) {
+            eprintln!("lugwall: cannot export {}: {e}", json_path.display());
+            return Err(EXIT_ENGINE);
+        }
+    } else {
+        // One transaction publishes palette.json together with the templates
+        // (matching the daemon path) instead of two independent writes.
+        let published = app::publish(&config, &palette);
+        summary["templates"] = json!({
+            "components": published.components.iter().map(|c|
+                json!({"name": c.name, "ok": c.ok, "detail": c.detail})).collect::<Vec<_>>(),
+            "outputs": published.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "changed": published.changed,
+            "written": published.written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        });
     }
     Ok(("palette.generate", summary))
 }
@@ -183,8 +188,19 @@ pub(crate) fn render_human(method: &str, value: &Value) -> String {
                 .and_then(|e| e.get("wallpaper_backend"))
                 .and_then(Value::as_str)
                 .unwrap_or("?");
+            let animation = value.get("animation");
+            let animation_line = animation
+                .map(|a| {
+                    format!(
+                        "\nanimation: {} / {} / {}ms",
+                        a.get("transition").and_then(Value::as_str).unwrap_or("?"),
+                        a.get("easing").and_then(Value::as_str).unwrap_or("?"),
+                        a.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+                    )
+                })
+                .unwrap_or_default();
             format!(
-                "lugwall {} · daemon up {}s · degraded: {}\nwallpaper: {wallpaper_state} ({wallpaper_backend})\ngraphics: {renderer}{device} · presentation: {presentation}\ncolor: {}\ntheme: {}\nlast pipeline seq: {}",
+                "lugwall {} · daemon up {}s · degraded: {}\nwallpaper: {wallpaper_state} ({wallpaper_backend}){animation_line}\ngraphics: {renderer}{device} · presentation: {presentation}\ncolor: {}\ntheme: {}\nlast pipeline seq: {}",
                 value.get("version").and_then(Value::as_str).unwrap_or("?"),
                 up,
                 value.get("degraded").and_then(Value::as_bool).unwrap_or(false),
@@ -196,6 +212,15 @@ pub(crate) fn render_human(method: &str, value: &Value) -> String {
         crate::ipc::methods::WALLPAPER_SET => pretty_set(value),
         crate::ipc::methods::WALLPAPER_GET => pretty_entries(value),
         crate::ipc::methods::WALLPAPER_LIST => pretty_monitors(value),
+        crate::ipc::methods::WALLPAPER_TRANSITION => format!(
+            "transition={} easing={} duration={}ms",
+            value.get("transition").and_then(Value::as_str).unwrap_or("?"),
+            value.get("easing").and_then(Value::as_str).unwrap_or("?"),
+            value
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ),
         crate::ipc::methods::THEME_GET => {
             let variant = value.get("variant").and_then(Value::as_str).unwrap_or("?");
             match value.get("override").and_then(Value::as_str) {

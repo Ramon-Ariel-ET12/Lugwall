@@ -126,11 +126,27 @@ fn frame_ready_gating_preserves_time_progress_and_resumes() {
     let before = backend.count();
     advance(&eng, t0, 20, 180, 20, &mut events);
     assert_eq!(backend.count(), before, "blocked output must not present");
-    let progress = eng.active_transitions("DP-1")[0].current_progress;
-    assert!((progress - 0.9).abs() < 0.03, "progress {progress}");
+    let blocked = &eng.active_transitions("DP-1")[0];
+    assert_eq!(
+        blocked.current_progress, 0.0,
+        "waiting for the first frame callback must not shorten the animation"
+    );
+    assert_eq!(blocked.lifecycle_state, TransitionState::Created);
     assert!(!eng.diagnostics().outputs["DP-1"].frame_callback_ready);
     backend.set_blocked(false);
-    advance(&eng, t0, 200, 260, 20, &mut events);
+    step_at(&eng, t0, 200, &mut events);
+    let started = &eng.active_transitions("DP-1")[0];
+    assert_eq!(started.current_progress, 0.0);
+    assert_eq!(started.lifecycle_state, TransitionState::Running);
+    assert_eq!(started.presented_frames, 1);
+    // Once started, an unavailable callback does not reset the clock; frames
+    // catch up with current time when the surface becomes ready again.
+    backend.set_blocked(true);
+    advance(&eng, t0, 220, 380, 20, &mut events);
+    let progress = eng.active_transitions("DP-1")[0].current_progress;
+    assert!((progress - 0.9).abs() < 0.03, "progress {progress}");
+    backend.set_blocked(false);
+    advance(&eng, t0, 400, 460, 20, &mut events);
     assert!(eng.active_transitions("DP-1").is_empty());
     assert_eq!(eng.diagnostics().counters.failed_transitions, 0);
     assert_eq!(final_rgb(&backend, "DP-1"), [40, 40, 200]);
@@ -181,7 +197,7 @@ fn final_frame_backpressure_is_retried_and_completes() {
     let backend = Arc::new(FailFinalBackend {
         inner: RecordingBackend::default(),
         calls: AtomicUsize::new(0),
-        fail_call: 2, // first is a transition frame; second is the final frame
+        fail_call: 3, // initial frame, intermediate frame, then the final frame
     });
     let preparer = PrefilledPreparer::with([
         (

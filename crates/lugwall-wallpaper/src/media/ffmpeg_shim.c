@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <malloc.h>
+#include <sys/mman.h>
+#endif
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -129,6 +133,16 @@ static void load_core_locked(void) {
     api.h_avswscale =
         try_open(swscale_names, sizeof(swscale_names) / sizeof(swscale_names[0]));
     if (!api.h_avutil || !api.h_avcodec || !api.h_avswscale) {
+        if (api.h_avswscale) {
+            dlclose(api.h_avswscale);
+        }
+        if (api.h_avcodec) {
+            dlclose(api.h_avcodec);
+        }
+        if (api.h_avutil) {
+            dlclose(api.h_avutil);
+        }
+        memset(&api, 0, sizeof(api));
         snprintf(core_error, sizeof(core_error),
                  "native multimedia requires FFmpeg runtime libraries "
                  "(libavcodec, libavutil, libswscale)");
@@ -190,6 +204,140 @@ static void load_format_locked(void) {
 #undef LOAD
 #undef LOAD_FMT
 
+#ifdef __linux__
+/*
+ * Some distributions mark libstdc++/libglib dependencies of FFmpeg with
+ * DF_1_NODELETE, so dlclose() removes avcodec/avutil/swscale but leaves those
+ * companion libraries mapped. Snapshot the daemon baseline before the first
+ * media open, then drop clean file-backed pages of libraries that only media
+ * playback introduced. Dirty relocation/state pages are never touched; the
+ * mappings remain valid and fault their clean code/rodata back in on demand.
+ * This is resident-memory reclamation, not hiding mappings from accounting.
+ */
+#define LW_BASELINE_MAX 512
+static char *baseline_paths[LW_BASELINE_MAX];
+static int baseline_count = 0;
+static int baseline_captured = 0;
+
+static int path_in_baseline(const char *path) {
+    for (int i = 0; i < baseline_count; ++i) {
+        if (strcmp(baseline_paths[i], path) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void capture_baseline_locked(void) {
+    if (baseline_captured) {
+        return;
+    }
+    baseline_captured = 1;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) {
+        return;
+    }
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char *slash = strchr(line, '/');
+        if (!slash) {
+            continue;
+        }
+        char *nl = strchr(slash, '\n');
+        if (nl) {
+            *nl = 0;
+        }
+        if (path_in_baseline(slash) || baseline_count >= LW_BASELINE_MAX) {
+            continue;
+        }
+        char *copy = strdup(slash);
+        if (copy) {
+            baseline_paths[baseline_count++] = copy;
+        }
+    }
+    fclose(f);
+}
+
+typedef struct {
+    unsigned long start;
+    unsigned long end;
+    char perms[8];
+    char name[512];
+    unsigned long private_dirty;
+    unsigned long shared_dirty;
+    unsigned long anonymous;
+    int active;
+} LwSmapsMapping;
+
+static void release_mapping_if_clean(LwSmapsMapping *m) {
+    if (!m->active || m->end <= m->start || m->name[0] != '/') {
+        return;
+    }
+    if (path_in_baseline(m->name)) {
+        return;
+    }
+    if (!(strstr(m->perms, "r-xp") || strstr(m->perms, "r--p"))) {
+        return;
+    }
+    if (m->private_dirty != 0 || m->shared_dirty != 0 || m->anonymous != 0) {
+        return;
+    }
+    (void)madvise((void *)m->start, m->end - m->start, MADV_DONTNEED);
+}
+
+static void release_unused_mappings_locked(void) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) {
+        return;
+    }
+    LwSmapsMapping current;
+    memset(&current, 0, sizeof(current));
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long start = 0, end = 0;
+        char perms[8] = {0};
+        int is_header = (line[0] >= '0' && line[0] <= '9') ||
+                        (line[0] >= 'a' && line[0] <= 'f');
+        if (is_header && sscanf(line, "%lx-%lx %7s", &start, &end, perms) == 3) {
+            release_mapping_if_clean(&current);
+            memset(&current, 0, sizeof(current));
+            current.start = start;
+            current.end = end;
+            snprintf(current.perms, sizeof(current.perms), "%s", perms);
+            char *slash = strchr(line, '/');
+            if (slash) {
+                char *nl = strchr(slash, '\n');
+                if (nl) {
+                    *nl = 0;
+                }
+                snprintf(current.name, sizeof(current.name), "%s", slash);
+            }
+            current.active = 1;
+            continue;
+        }
+        if (!current.active) {
+            continue;
+        }
+        unsigned long value = 0;
+        if (sscanf(line, "Private_Dirty: %lu", &value) == 1) {
+            current.private_dirty = value;
+        } else if (sscanf(line, "Shared_Dirty: %lu", &value) == 1) {
+            current.shared_dirty = value;
+        } else if (sscanf(line, "Anonymous: %lu", &value) == 1) {
+            current.anonymous = value;
+        }
+    }
+    release_mapping_if_clean(&current);
+    fclose(f);
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
+}
+#else
+static void capture_baseline_locked(void) {}
+static void release_unused_mappings_locked(void) {}
+#endif
+
 static void copy_error(char *err, size_t err_len, const char *msg) {
     if (!err || err_len == 0) {
         return;
@@ -202,6 +350,7 @@ static void copy_error(char *err, size_t err_len, const char *msg) {
 
 static int ensure_core_locked(char *err, size_t err_len) {
     if (!core_ready) {
+        capture_baseline_locked();
         load_core_locked();
     }
     if (core_ready) {
@@ -222,27 +371,35 @@ static int ensure_format_locked(char *err, size_t err_len) {
     return -1;
 }
 
-static void unload_libraries_locked(void) {
+static int unload_libraries_locked(void) {
+    int unloaded = 0;
+    if (fmt.h_avformat) {
+        dlclose(fmt.h_avformat);
+        unloaded = 1;
+    }
     if (format_ready) {
-        if (fmt.h_avformat) {
-            dlclose(fmt.h_avformat);
-        }
-        memset(&fmt, 0, sizeof(fmt));
         format_ready = 0;
+        unloaded = 1;
+    }
+    memset(&fmt, 0, sizeof(fmt));
+    if (api.h_avswscale) {
+        dlclose(api.h_avswscale);
+        unloaded = 1;
+    }
+    if (api.h_avcodec) {
+        dlclose(api.h_avcodec);
+        unloaded = 1;
+    }
+    if (api.h_avutil) {
+        dlclose(api.h_avutil);
+        unloaded = 1;
     }
     if (core_ready) {
-        if (api.h_avswscale) {
-            dlclose(api.h_avswscale);
-        }
-        if (api.h_avcodec) {
-            dlclose(api.h_avcodec);
-        }
-        if (api.h_avutil) {
-            dlclose(api.h_avutil);
-        }
-        memset(&api, 0, sizeof(api));
         core_ready = 0;
+        unloaded = 1;
     }
+    memset(&api, 0, sizeof(api));
+    return unloaded;
 }
 
 struct LwMedia {
@@ -745,7 +902,9 @@ void lw_media_close(LwMedia *media) {
         // Release FFmpeg and its transitive shared libraries as soon as the
         // last decoder closes, so a static/idle daemon does not keep paying
         // the animated playback memory cost.
-        unload_libraries_locked();
+        if (unload_libraries_locked()) {
+            release_unused_mappings_locked();
+        }
     }
     pthread_mutex_unlock(&lib_mutex);
 }
@@ -765,7 +924,9 @@ LwMedia *lw_media_open(const char *path, char *err, size_t err_len) {
     if (!media) {
         media_open_count--;
         if (media_open_count == 0) {
-            unload_libraries_locked();
+            if (unload_libraries_locked()) {
+                release_unused_mappings_locked();
+            }
         }
     }
     pthread_mutex_unlock(&lib_mutex);
