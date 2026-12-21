@@ -186,7 +186,7 @@ say "building $PKG_NAME package from the repository PKGBUILD (not installing yet
     cd "$pkgbuild_dir"
     makepkg --noconfirm --force
 )
-pkgfile=$(find "$build_root" -maxdepth 1 -type f -name "$PKG_NAME-*.pkg.tar.*" | sort | head -n 1)
+pkgfile=$(find "$build_root" -type f -name "$PKG_NAME-*.pkg.tar.*" | sort | head -n 1)
 [ -n "$pkgfile" ] && [ -f "$pkgfile" ] || die "makepkg did not produce a $PKG_NAME package"
 built_pkg=$(pacman -Qp "$pkgfile" | awk '{print $1}')
 built_version=$(pacman -Qp "$pkgfile" | awk '{print $2}')
