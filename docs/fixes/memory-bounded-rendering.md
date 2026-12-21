@@ -99,7 +99,7 @@ cycles, 15 s switching loop):
 |---|---|---|
 | Static fresh daemon (`auto`/CPU) | 68.6 MiB steady / 68.6 MiB peak (CPU-linked build) | **6.7–7.1 MiB steady** / ≈22 MiB initial-decode peak (target < 10 MiB) |
 | Continuous 1080p MP4, `auto`/CPU | 146–467 MiB RSS / 504–646 MiB peak | **62.7–63.5 MiB steady and peak** over a 15 s looping run (target < 70 MiB), 422/422 frames decoded/presented, 0 errors |
-| Media switch-away/stop, `auto`/CPU | 400+ MiB retained | Playback 63.2 MiB; peak **63.4 MiB** during media scenario; stops to ≈15–18 MiB and unloads FFmpeg decoder libraries |
+| Media switch-away/stop, `auto`/CPU | 400+ MiB retained | Playback 63.2 MiB; peak **63.4 MiB** during media scenario; stops to ≈15–27 MiB depending on palette work and unloads FFmpeg decoder libraries |
 | Full suite, explicit GPU | 570 MiB steady / 572 MiB peak | ≈51 MiB idle, **121 MiB peak** during rapid transitions/media, 0 failed transitions |
 | Full suite, CPU (`auto`/`backend=cpu`) | 517 MiB steady / 646 MiB peak | ≈6.8 MiB idle, **130 MiB peak** during rapid transition stress, 0 failed transitions |
 

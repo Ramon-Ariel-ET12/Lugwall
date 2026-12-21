@@ -162,8 +162,9 @@ an isolated fresh daemon after startup/settle:
   15 s playback run that loops twice (target < 70 MiB); 422 frames decoded, 422
   presented, 0 errors, zero `mpvpaper`/`ffmpeg` children, `threads ≈ 9`.
 - **CPU playback then stop:** FFmpeg libraries unload when the last decoder
-  closes; the daemon drops from ≈63 MiB to ≈15–18 MiB (some shared driver/glibc
-  pages remain mapped); fresh static startup is 6.7–7.1 MiB.
+  closes; the daemon drops from ≈63 MiB to ≈15–27 MiB depending on palette/template
+  work (some transitive shared-library/allocator pages stay mapped), and a fresh
+  static startup is 6.7–7.1 MiB.
 - **Full suite:** peak RSS dropped from 572 MiB (GPU) / 646 MiB (CPU) to
   121 MiB (explicit GPU) / 130 MiB (CPU) during rapid-transition stress, with
   stress-settled CPU at ≈47 MiB while the final queue drains and no failed
