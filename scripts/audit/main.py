@@ -41,8 +41,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--rapid-interval-ms",
         type=float,
-        default=0.0,
-        help="delay between rapid workspace focus calls; 0 (default) sends the stress burst in one compositor batch",
+        default=180.0,
+        help="delay between rapid workspace focus calls; 0 sends the stress burst in one compositor batch",
     )
     parser.add_argument("--sample-interval", type=float, default=0.05)
     parser.add_argument("--no-readme", action="store_true", help="do not update README.md")
