@@ -1,8 +1,9 @@
 //! Public request, event and diagnostic types for the transition engine.
 //!
-//! Transitions are immutable-input, independent lifecycles. Every request has
-//! a sequence id capturing the original workspace event; admission is ordered
-//! by sequence, while animation clocks run concurrently.
+//! Workspace request ordering determines each request's immutable source and
+//! destination snapshots. Animation lifecycles are independent: concurrent
+//! transitions progress from their own clocks and may complete or be evicted
+//! without resetting another active transition.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,13 +15,15 @@ use crate::render::Frame;
 use crate::transition::{Direction, Easing, Effect};
 
 /// Lifecycle of a transition. `Failed` is terminal and reserved for
-/// unrecoverable renderer/presentation failures and output removal/shutdown.
+/// unrecoverable renderer/presentation failures and output removal/shutdown;
+/// `Discarded` is terminal and records eviction by the concurrency guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionState {
     Created,
     Running,
     Completed,
+    Discarded,
     Failed,
     Released,
 }
@@ -91,12 +94,13 @@ pub struct SetOutcome {
 pub enum RequestState {
     Prepared,
     Completed,
+    Discarded,
     Failed,
 }
 
 /// Result attached to a request sequence. `Prepared` carries the media outcome
-/// as soon as the request is admitted; `Completed`/`Failed` refine it once the
-/// transition reaches its terminal state.
+/// as soon as the request is admitted; `Completed`/`Discarded`/`Failed` refine
+/// it once the transition reaches its terminal state.
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestResult {
     pub sequence_id: u64,
@@ -177,6 +181,16 @@ pub enum EngineEvent {
         destination_path: String,
         error: String,
     },
+    /// The concurrency guard discarded the oldest active transition to make
+    /// room for a newer prepared transition. Its resources were released.
+    TransitionDiscarded {
+        sequence_id: u64,
+        output_id: String,
+        destination_workspace: Option<String>,
+        destination_workspace_id: Option<i32>,
+        destination_path: String,
+        reason: String,
+    },
     TransitionReleased {
         sequence_id: u64,
         output_id: String,
@@ -218,6 +232,7 @@ pub struct StepReport {
 pub struct EngineCounters {
     pub started_transitions: u64,
     pub completed_transitions: u64,
+    pub discarded_transitions: u64,
     pub failed_transitions: u64,
     pub released_transitions: u64,
     pub prepared_requests: u64,

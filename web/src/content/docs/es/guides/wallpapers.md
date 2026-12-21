@@ -127,6 +127,32 @@ sustituido por la instantánea previa del compositor. Los repintados duplicados
 por eventos de un destino ya mostrado se omiten.
 :::
 
+### Transiciones concurrentes
+
+Cada cambio de espacio aceptado inicia su propia transición en cuanto sus medios
+están listos. Los cambios de espacio no cancelan transiciones anteriores y una
+transición nueva nunca reinicia, congela ni modifica el progreso de otra ya en
+curso. Las transiciones no esperan en una cola FIFO de animación.
+
+Por defecto hay como máximo **10 transiciones activas** globalmente. Cuando una
+transición recién preparada superaría el límite, se descarta la transición activa
+más antigua y la nueva empieza de inmediato; las demás transiciones activas
+conservan su progreso y terminan normalmente. Una transición descartada libera
+inmediatamente sus fotogramas, objetivos de render y estado de reproducción sin
+referencias. No existe una cola de transiciones sin límite.
+
+Varias transiciones activas en un monitor se componen de forma determinista: el
+destino aceptado más reciente es la capa opaca visible, las transiciones antiguas
+siguen avanzando de forma independiente pero nunca sobrescriben un destino más
+nuevo, y se presenta un único fotograma coherente por llamada de fotograma
+disponible del compositor. El fondo final del espacio y la paleta del monitor
+enfocado convergen al destino aceptado más reciente.
+
+`status.runtime.counters` registra `started_transitions`,
+`completed_transitions`, `discarded_transitions`, `failed_transitions`,
+`released_transitions` y `max_concurrent_transitions`; las transiciones activas
+se listan por salida en `status.runtime.outputs.<output>.active_transitions`.
+
 ## Aceleración por hardware
 
 ```toml

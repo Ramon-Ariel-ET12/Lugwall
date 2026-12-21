@@ -141,6 +141,22 @@ class ReportTests(unittest.TestCase):
             "scenarios": [
                 {"name": "static", "status": "failed", "metrics": {"steady_idle": {"rss_peak_kb": 20000, "samples": 2}}},
                 {"name": "dynamic", "status": "passed", "metrics": {"playback": {"rss_peak_kb": 50000, "samples": 2}}},
+                {
+                    "name": "mixed",
+                    "status": "passed",
+                    "metrics": {
+                        "rapid": {"rss_peak_kb": 40000, "samples": 2},
+                        "rapid_counters": {
+                            "requests": 14,
+                            "max_active": 10,
+                            "concurrency_limit": 10,
+                            "completed_delta": 10,
+                            "discarded_delta": 4,
+                            "released_delta": 14,
+                            "failed_delta": 0,
+                        },
+                    },
+                },
             ],
             "failures": ["static/steady_idle_rss_limit: too big"],
             "skipped_subscenarios": [],
@@ -154,6 +170,9 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Latest result: FAIL", markdown)
         self.assertIn("19.53 MiB", markdown)
         self.assertIn("too big", markdown)
+        self.assertIn("max active 10", markdown)
+        self.assertIn("discarded +4", markdown)
+        self.assertIn("Transition stress", markdown)
 
 
 if __name__ == "__main__":

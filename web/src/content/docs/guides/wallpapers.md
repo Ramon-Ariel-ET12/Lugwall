@@ -120,6 +120,31 @@ pre-switch snapshot. Duplicate event-driven repaints of a target already showing
 are skipped.
 :::
 
+### Concurrent transitions
+
+Every accepted workspace change starts its own transition as soon as its media
+is ready. Workspace changes do not cancel earlier transitions, and a new
+transition never restarts, resets or freezes the progress of one already
+running. Transitions do not wait in a FIFO animation queue.
+
+At most **10 transitions** are active globally by default. When a newly prepared
+transition would exceed the limit, the oldest active transition is discarded and
+the new one starts immediately; other active transitions keep their progress and
+finish normally. A discarded transition releases its frames, render targets and
+unreferenced playback state immediately. There is no unbounded transition queue.
+
+Multiple active transitions for one monitor are composed deterministically:
+the newest accepted destination is the opaque visible layer, older transitions
+still advance independently but never overwrite a newer destination, and one
+coherent frame is presented per available compositor frame callback. The final
+workspace wallpaper and focused-monitor palette converge on the newest accepted
+destination.
+
+`status.runtime.counters` tracks `started_transitions`,
+`completed_transitions`, `discarded_transitions`, `failed_transitions`,
+`released_transitions` and `max_concurrent_transitions`; active transitions are
+listed per output under `status.runtime.outputs.<output>.active_transitions`.
+
 ## Hardware acceleration
 
 ```toml

@@ -30,16 +30,18 @@ The full documentation is published at
 
 The release documentation site lives in `web/`; every page is under
 `web/src/content/docs/` (English) and `web/src/content/docs/es/` (Spanish).
-Source-code documentation for contributors is in `docs/`. The site is built with
+Feature documentation for contributors is in `docs/`. The site is built with
 Astro/Starlight and Bun; see [Build the documentation](#build-the-documentation).
 
 ## Status
 
 Working end to end: per-monitor and per-workspace wallpapers with animated
-playback, palette extraction (image, GIF and video first frames), the JSON palette
-export, content-addressed caching, the template engine with hooks, the template
-catalog (system defaults, user copies, seeding, restore, fallback), the daemon
-with its IPC and events, and the CLI.
+playback, concurrent transitions bounded by a global default limit of 10 active
+animations (the oldest active transition is discarded immediately at the limit),
+palette extraction (image, GIF and video first frames), the JSON palette export,
+content-addressed caching, the template engine with hooks, the template catalog
+(system defaults, user copies, seeding, restore, fallback), the daemon with its
+IPC and events, and the CLI.
 
 Known boundaries are documented in [Limitations](https://ramon-ariel-et12.github.io/Lugwall/reference/limitations/):
 live pixels need Hyprland with the `live` feature; animated GIF/video wallpapers
@@ -64,7 +66,7 @@ crates/
 assets/templates/      the default template examples (installed system-wide)
 web/                   Astro Starlight release documentation site (this site)
   src/content/docs/    documentation pages (Markdown and MDX, EN and ES)
-docs/                  source-code documentation for contributors (Markdown)
+docs/                  feature documentation for contributors (Markdown)
 ```
 
 ## Install on Arch Linux

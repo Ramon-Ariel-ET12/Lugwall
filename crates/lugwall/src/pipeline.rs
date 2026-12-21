@@ -898,18 +898,9 @@ impl Inner {
             self.engine.transition_ms(),
             self.engine.easing(),
         ) {
-            Ok(Some(sequence_id)) => {
+            Ok(Some(_)) => {
                 let mut last = lugwall_wallpaper::locks::lock(&self.last_event_target);
                 last.insert(monitor.clone(), (workspace_id, path));
-                drop(last);
-                let superseded = self
-                    .engine
-                    .supersede_workspace_requests(&monitor, sequence_id);
-                if superseded > 0 {
-                    debug_log(&format!(
-                        "switch ws {workspace_id} superseded {superseded} older workspace transition(s)"
-                    ));
-                }
             }
             Ok(None) => {}
             Err(e) => debug_log(&format!("switch ws {workspace_id} rejected: {e}")),

@@ -18,7 +18,7 @@ impl Engine {
             let _ = self.step_presentations(now);
             if let Some(result) = self.request_result(sequence_id) {
                 match result.state {
-                    RequestState::Failed => {
+                    RequestState::Failed | RequestState::Discarded => {
                         return Err(EngineError::Preparation(
                             result.error.unwrap_or_else(|| "paint failed".into()),
                         ))
@@ -48,7 +48,7 @@ impl Engine {
     }
 
     pub(crate) fn outcome_from_result(result: RequestResult) -> Result<SetOutcome, EngineError> {
-        if result.state == RequestState::Failed {
+        if matches!(result.state, RequestState::Failed | RequestState::Discarded) {
             return Err(EngineError::Preparation(
                 result.error.unwrap_or_else(|| "paint failed".into()),
             ));

@@ -62,6 +62,28 @@ class WorkspaceController:
             f"hyprctl could not focus workspace {workspace}: {'; '.join(errors)}"
         )
 
+    def focus_burst(self, workspaces: list[int]) -> None:
+        """Focus a rapid sequence of workspaces in one compositor batch.
+
+        Using one `hyprctl --batch` invocation removes per-call process latency
+        so the daemon receives more than 10 workspace events faster than a
+        typical transition duration, exercising concurrent transitions and
+        oldest-active eviction rather than sparse sequential switches.
+        """
+        if not workspaces:
+            return
+        commands = [
+            f"dispatch hl.dsp.focus({{ workspace = {workspace}, on_current_monitor = true }})"
+            for workspace in workspaces
+        ]
+        text = _hyprctl(["--batch", "; ".join(commands)])
+        lowered = text.lower()
+        if "error" in lowered or "invalid" in lowered:
+            raise WorkspaceError(
+                f"hyprctl batch focus failed for {workspaces}: {text}"
+            )
+        self.current_workspace = workspaces[-1]
+
     def active_workspace(self) -> int:
         text = _hyprctl(["activeworkspace", "-j"])
         try:

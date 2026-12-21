@@ -126,10 +126,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"decoder frames +{dynamic_metrics.get('playback_counters', {}).get('presented_delta', '?')} |"
     )
     rapid = mixed_metrics.get("rapid", {})
+    rapid_counters = mixed_metrics.get("rapid_counters", {})
     lines.append(
         f"| C. Mixed | {mixed.get('status', 'missing')} | "
         f"rapid peak {_mib(rapid.get('rss_peak_kb'))}, rapid CPU peak {_pct(rapid.get('cpu_peak_percent'))}, "
-        f"rapid GPU peak {_pct(rapid.get('gpu_util_peak_percent'))} |"
+        f"rapid GPU peak {_pct(rapid.get('gpu_util_peak_percent'))}, "
+        f"max active {rapid_counters.get('max_active', '?')}, "
+        f"discarded +{rapid_counters.get('discarded_delta', 0)} |"
     )
     lines.append(
         f"| D. Idle | {idle.get('status', 'missing')} | "
@@ -166,6 +169,16 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append("### Mixed workload")
     lines.append(_metric_line("Rapid mixed switching", rapid))
+    if rapid_counters:
+        lines.append(
+            f"- **Transition stress**: {rapid_counters.get('requests', '?')} workspace requests, "
+            f"max active {rapid_counters.get('max_active', '?')} "
+            f"(limit {rapid_counters.get('concurrency_limit', 10)}), "
+            f"completed +{rapid_counters.get('completed_delta', 0)}, "
+            f"discarded +{rapid_counters.get('discarded_delta', 0)}, "
+            f"released +{rapid_counters.get('released_delta', 0)}, "
+            f"failed +{rapid_counters.get('failed_delta', 0)}."
+        )
     lines.append(_metric_line("After rapid switching (static cleanup)", mixed_metrics.get("after_rapid", {})))
     lines.append("")
     lines.append("### Idle behavior")

@@ -80,9 +80,10 @@ exit 0
 }
 
 /// Rapid compositor workspace switches through the real daemon/watcher:
-/// 4 -> 3 -> 4 -> 5 -> 6 -> 7 -> 4 must finish on workspace 4, coalesce
-/// superseded workspace transitions (latest request wins) and synchronize the
-/// palette/theme for the final destination.
+/// 4 -> 3 -> 4 -> 5 -> 6 -> 7 -> 4 must finish on workspace 4. Every accepted
+/// workspace change starts its own transition independently (below the global
+/// concurrency limit), none cancels another, and the palette/theme converges on
+/// the final destination.
 #[test]
 fn rapid_workspace_events_finish_on_the_last_workspace() {
     let script = r#"#!/bin/sh
@@ -266,6 +267,7 @@ exit 0
         counters["released_transitions"], counters["completed_transitions"],
         "{status}"
     );
+    assert_eq!(counters["discarded_transitions"], json!(0), "{status}");
     assert!(
         counters["started_transitions"].as_u64().unwrap() > baseline_started,
         "{status}"

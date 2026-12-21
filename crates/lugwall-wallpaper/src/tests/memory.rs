@@ -50,14 +50,14 @@ fn repeated_present_reprepares_and_releases_frames() {
 }
 
 #[test]
-fn active_transition_budget_queues_and_completes_all() {
+fn active_frames_are_freed_after_global_cap_eviction() {
     let dir = temp_dir("active-budget");
     let backend = Arc::new(RecordingBackend::default());
-    let count = 7i32;
+    let count = MAX_ACTIVE_TRANSITIONS + 4;
     let mut entries = Vec::new();
     let mut images = Vec::new();
     let mut files = Vec::new();
-    for ws in 1..=count {
+    for ws in 1..=count as i32 {
         let rgb = [((ws * 17) % 230) as u8, ((ws * 31) % 230) as u8, 90];
         let p = dir.join(format!("ws{ws}.png"));
         png(&p, 32, 24, rgb);
@@ -71,45 +71,51 @@ fn active_transition_budget_queues_and_completes_all() {
         null_player(),
         Arc::new(PrefilledPreparer::with(images)),
     );
-    eng.set_output_size("DP-1", 1920, 1080);
+    eng.set_output_size("DP-1", 32, 24);
     assign(&eng, "DP-1", &entries);
     eng.seed_shown("DP-1", 1, &files[0].to_string_lossy());
     let t0 = Instant::now();
     let mut events = Vec::new();
-    for ws in 2..=count {
+    for ws in 2..=count as i32 {
         submit_ws(
             &eng,
             (ws - 1) as u64,
             "DP-1",
             ws,
             Effect::Slide,
-            80,
+            200,
             Easing::Linear,
         );
     }
     step_at(&eng, t0, 0, &mut events);
     let diag = eng.diagnostics();
-    assert!(diag.counters.max_concurrent_transitions <= MAX_ACTIVE_TRANSITIONS_PER_OUTPUT);
-    assert!(
-        diag.outputs["DP-1"].active_frame_bytes <= MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT,
-        "active reservation exceeded: {}",
-        diag.outputs["DP-1"].active_frame_bytes
+    assert_eq!(
+        diag.counters.max_concurrent_transitions,
+        MAX_ACTIVE_TRANSITIONS
     );
-    assert!(
-        diag.outputs["DP-1"].pending_transitions > 0,
-        "large frames must queue instead of all starting"
+    assert_eq!(
+        diag.outputs["DP-1"].active_transitions.len(),
+        MAX_ACTIVE_TRANSITIONS
     );
-    assert!(diag.counters.max_concurrent_transitions < MAX_ACTIVE_TRANSITIONS_PER_OUTPUT);
-    advance(&eng, t0, 10, 1200, 10, &mut events);
+    assert_eq!(diag.outputs["DP-1"].pending_transitions, 0);
+    assert_eq!(diag.counters.discarded_transitions, 3);
+    assert!(diag.outputs["DP-1"].active_frame_bytes > 0);
+    advance(&eng, t0, 10, 500, 10, &mut events);
     let diag = eng.diagnostics();
     assert_eq!(diag.counters.failed_transitions, 0);
     assert_eq!(diag.counters.started_transitions, count as u64 - 1);
-    assert_eq!(diag.counters.completed_transitions, count as u64 - 1);
+    assert_eq!(
+        diag.counters.completed_transitions,
+        MAX_ACTIVE_TRANSITIONS as u64
+    );
+    assert_eq!(diag.counters.discarded_transitions, 3);
     assert_eq!(diag.counters.released_transitions, count as u64 - 1);
     assert!(diag
         .outputs
         .values()
         .all(|o| o.active_transitions.is_empty() && o.pending_transitions == 0));
+    assert_eq!(diag.outputs["DP-1"].active_frame_bytes, 0);
+    assert_eq!(diag.outputs["DP-1"].active_render_targets, 0);
     let last_rgb = [((count * 17) % 230) as u8, ((count * 31) % 230) as u8, 90];
     assert_eq!(final_rgb(&backend, "DP-1"), last_rgb);
     let _ = std::fs::remove_dir_all(&dir);

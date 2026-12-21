@@ -247,7 +247,7 @@ pub(crate) fn run_preview(
         )
         .map_err(|e| e.to_string())?;
     let result = wait_paint_prepared(inner, seq, true)?;
-    if result.state == RequestState::Failed {
+    if matches!(result.state, RequestState::Failed | RequestState::Discarded) {
         return Err(result.error.unwrap_or_else(|| "preview failed".to_string()));
     }
     Ok(())
@@ -559,9 +559,15 @@ pub(crate) fn paint_loop(inner: Arc<Inner>, engine: Arc<Engine>) {
                     output_id,
                     workspace_id,
                     ..
+                }
+                | EngineEvent::TransitionDiscarded {
+                    output_id,
+                    destination_workspace_id: workspace_id,
+                    ..
                 } => {
-                    // A failed target must be retryable when the user returns
-                    // to that workspace instead of being suppressed forever.
+                    // A failed or discarded target must be retryable when the
+                    // user returns to that workspace instead of being
+                    // suppressed forever.
                     let mut last = lugwall_wallpaper::locks::lock(&inner.last_event_target);
                     if last
                         .get(&output_id)

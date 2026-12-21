@@ -64,7 +64,11 @@ pub(crate) fn run_batch(inner: &Inner, job: &Job, seq: u64) -> Result<BatchRepor
             .map_err(|e| e.to_string())?;
         match request {
             Some(seq) => match wait_paint_prepared(inner, seq, false) {
-                Ok(result) if result.state != RequestState::Failed => result.outcome,
+                Ok(result)
+                    if !matches!(result.state, RequestState::Failed | RequestState::Discarded) =>
+                {
+                    result.outcome
+                }
                 Ok(result) => {
                     let _ = inner.engine.restore_assignments(monitor, previous_map);
                     return Err(result
@@ -222,7 +226,7 @@ pub(crate) fn run_chain(inner: &Inner, job: &Job, seq: u64) -> ChainReport {
     };
     let outcome = match inner.engine.submit_request(request) {
         Ok(seq) => wait_paint_prepared(inner, seq, false).and_then(|result| {
-            if result.state == RequestState::Failed {
+            if matches!(result.state, RequestState::Failed | RequestState::Discarded) {
                 Err(result
                     .error
                     .unwrap_or_else(|| "wallpaper paint failed".to_string()))

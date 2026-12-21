@@ -308,17 +308,12 @@ impl Engine {
                 consider(retry);
             }
             if !out.pending.is_empty() {
-                let head_admissible = out
+                let head_ready = out
                     .pending
                     .values()
                     .next()
-                    .map(|p| match p.prepared.as_ref() {
-                        Some(Ok(_)) => self.pending_head_fits_budget(&out),
-                        Some(Err(_)) => true,
-                        None => false,
-                    })
-                    .unwrap_or(false);
-                if head_admissible && out.active.len() < MAX_ACTIVE_TRANSITIONS_PER_OUTPUT {
+                    .is_some_and(|p| p.prepared.is_some());
+                if head_ready {
                     consider(now);
                 }
             }

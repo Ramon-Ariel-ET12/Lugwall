@@ -1255,13 +1255,14 @@ fn test_h_stress_keeps_lifecycle_bounded_and_final_correct() {
     assert_eq!(diag.counters.failed_transitions, 0);
     assert_eq!(
         diag.counters.started_transitions,
-        diag.counters.completed_transitions
+        diag.counters.completed_transitions + diag.counters.discarded_transitions
     );
     assert_eq!(
         diag.counters.released_transitions,
-        diag.counters.completed_transitions
+        diag.counters.completed_transitions + diag.counters.discarded_transitions
     );
-    assert!(diag.counters.max_concurrent_transitions <= MAX_ACTIVE_TRANSITIONS_PER_OUTPUT);
+    assert!(diag.counters.max_concurrent_transitions <= MAX_ACTIVE_TRANSITIONS);
+    assert!(diag.counters.discarded_transitions > 0);
     assert!(diag.counters.backpressure_retries > 0);
     assert!(diag
         .outputs
@@ -1274,6 +1275,85 @@ fn test_h_stress_keeps_lifecycle_bounded_and_final_correct() {
         let last = backend.last(monitor).unwrap();
         assert_eq!(&last.pixels[0..4], &expected.rgba[0..4]);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_cap_discards_oldest_active_across_multiple_outputs() {
+    let dir = temp_dir("global-cap-multi");
+    let backend = Arc::new(RecordingBackend::default());
+    let mut images = Vec::new();
+    let mut entries = Vec::new();
+    let mut files = Vec::new();
+    for ws in 1..=8i32 {
+        let rgb = [20 + ws as u8 * 15, 220 - ws as u8 * 20, 100];
+        let p = dir.join(format!("ws{ws}.png"));
+        png(&p, 16, 12, rgb);
+        images.push((p.to_string_lossy().into_owned(), decoded(16, 12, rgb)));
+        entries.push((ws, p.clone()));
+        files.push(p);
+    }
+    let eng = engine_with(
+        &dir,
+        backend.clone(),
+        null_player(),
+        Arc::new(PrefilledPreparer::with(images)),
+    );
+    for monitor in ["DP-1", "DP-2"] {
+        eng.set_output_size(monitor, 16, 12);
+        assign(&eng, monitor, &entries);
+        eng.seed_shown(monitor, 1, &files[0].to_string_lossy());
+    }
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+    let mut seq = 0u64;
+    for step in 0..7i32 {
+        let ws = step + 2;
+        for monitor in ["DP-1", "DP-2"] {
+            seq += 1;
+            submit_ws(&eng, seq, monitor, ws, Effect::Slide, 500, Easing::Linear);
+        }
+    }
+    step_at(&eng, t0, 0, &mut events);
+    let diag = eng.diagnostics();
+    let active: usize = diag
+        .outputs
+        .values()
+        .map(|o| o.active_transitions.len())
+        .sum();
+    assert_eq!(active, MAX_ACTIVE_TRANSITIONS);
+    assert_eq!(
+        diag.counters.max_concurrent_transitions,
+        MAX_ACTIVE_TRANSITIONS
+    );
+    assert_eq!(diag.counters.started_transitions, 14);
+    assert_eq!(diag.counters.discarded_transitions, 4);
+    assert_eq!(diag.counters.released_transitions, 4);
+    assert_eq!(diag.counters.completed_transitions, 0);
+    assert!(diag.outputs.values().all(|o| o.pending_transitions == 0));
+    for seq in 1..=4 {
+        assert_eq!(
+            eng.request_result(seq).unwrap().state,
+            RequestState::Discarded
+        );
+    }
+    advance(&eng, t0, 10, 700, 10, &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert_eq!(diag.counters.completed_transitions, 10);
+    assert_eq!(diag.counters.discarded_transitions, 4);
+    assert_eq!(diag.counters.released_transitions, 14);
+    assert_eq!(
+        diag.counters.started_transitions,
+        diag.counters.completed_transitions + diag.counters.discarded_transitions
+    );
+    assert!(diag
+        .outputs
+        .values()
+        .all(|o| o.active_transitions.is_empty()));
+    let last_rgb = [20 + 8 * 15, 220 - 8 * 20, 100];
+    assert_eq!(final_rgb(&backend, "DP-1"), last_rgb);
+    assert_eq!(final_rgb(&backend, "DP-2"), last_rgb);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

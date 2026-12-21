@@ -160,29 +160,194 @@ impl Engine {
             .ok_or_else(|| "preparer returned no image".to_string())
     }
 
-    fn request_reservation(&self, request: &PaintRequest, media: &PreparedMedia) -> usize {
-        let (w, h) = self.active_dimensions(request, media);
-        let instant =
-            request.effect.is_instant() || !self.backend.available() || request.duration_ms == 0;
-        active_frame_reservation(w, h, request.effect, instant)
+    /// Number of transitions currently active across every output.
+    fn active_transition_count(&self) -> usize {
+        let handles: Vec<Arc<Mutex<OutputRuntime>>> = {
+            let outputs = locks::lock(&self.outputs);
+            outputs.values().cloned().collect()
+        };
+        handles
+            .iter()
+            .map(|handle| {
+                let out = locks::lock(handle);
+                out.active
+                    .iter()
+                    .filter(|t| {
+                        matches!(t.state, TransitionState::Created | TransitionState::Running)
+                    })
+                    .count()
+            })
+            .sum()
     }
 
-    /// True when the ordered head pending request fits the active frame byte
-    /// budget (or can always start when the output is idle).
-    pub(crate) fn pending_head_fits_budget(&self, out: &OutputRuntime) -> bool {
-        let Some(pending) = out.pending.values().next() else {
+    /// Discard the oldest active transition across all outputs so a newly
+    /// prepared transition can start immediately without a FIFO wait queue.
+    /// All frames, renderer state and playback references owned by the
+    /// discarded transition are dropped before this returns.
+    fn discard_oldest_active(&self, report: &mut StepReport) -> bool {
+        let oldest: Option<(String, Arc<Mutex<OutputRuntime>>, u64)> = {
+            let handles: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
+                let outputs = locks::lock(&self.outputs);
+                let mut list: Vec<(String, Arc<Mutex<OutputRuntime>>)> = outputs
+                    .iter()
+                    .map(|(name, handle)| (name.clone(), Arc::clone(handle)))
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0));
+                list
+            };
+            let mut oldest: Option<(String, Arc<Mutex<OutputRuntime>>, u64)> = None;
+            for (name, handle) in handles {
+                let out = locks::lock(&handle);
+                let candidate = out
+                    .active
+                    .iter()
+                    .filter(|t| {
+                        matches!(t.state, TransitionState::Created | TransitionState::Running)
+                    })
+                    .map(|t| t.sequence_id)
+                    .min();
+                if let Some(seq) = candidate {
+                    if oldest
+                        .as_ref()
+                        .map(|(_, _, seen)| seq < *seen)
+                        .unwrap_or(true)
+                    {
+                        oldest = Some((name, Arc::clone(&handle), seq));
+                    }
+                }
+            }
+            oldest
+        };
+        let Some((name, handle, sequence_id)) = oldest else {
             return false;
         };
-        let media = match &pending.prepared {
-            None => return false,
-            Some(Err(_)) => return true,
-            Some(Ok(media)) => media,
+        let discarded = {
+            let mut out = locks::lock(&handle);
+            let Some(index) = out.active.iter().position(|t| t.sequence_id == sequence_id) else {
+                return false;
+            };
+            let t = out.active.remove(index);
+            if out
+                .presenting
+                .as_ref()
+                .is_some_and(|p| p.sequence_id == sequence_id)
+            {
+                out.presenting = None;
+            }
+            let newer_active = out.active.iter().any(|x| {
+                x.sequence_id > t.sequence_id
+                    && matches!(x.state, TransitionState::Created | TransitionState::Running)
+            });
+            let newer_completed = out
+                .completed_top
+                .as_ref()
+                .is_some_and(|c| c.sequence_id > t.sequence_id);
+            let was_presented =
+                t.presented_frames > 0 || t.started_at.is_some() || t.front_presented;
+            let mut fallback = false;
+            if t.request_kind != RequestKind::Preview {
+                let is_new_top = out
+                    .completed_top
+                    .as_ref()
+                    .map(|c| t.sequence_id > c.sequence_id)
+                    .unwrap_or(true);
+                if !newer_completed && is_new_top {
+                    // The workspace/assignment target was accepted; discarding
+                    // its animation must still leave that destination on screen.
+                    out.completed_top = Some(CompletedLayer {
+                        sequence_id: t.sequence_id,
+                        snapshot: t.destination.metadata(),
+                        kind: t.request_kind,
+                    });
+                    if !newer_active {
+                        fallback = true;
+                    }
+                } else if !newer_active && was_presented && out.completed_top.is_some() {
+                    fallback = true;
+                }
+            } else if !newer_active {
+                if out.completed_top.is_some() && (was_presented || t.front.is_some()) {
+                    fallback = true;
+                } else if out.completed_top.is_none() && was_presented {
+                    out.incomplete = true;
+                }
+            }
+            out.latest_destination = out
+                .active
+                .iter()
+                .max_by_key(|x| x.sequence_id)
+                .map(|x| x.destination.metadata())
+                .or_else(|| out.completed_top.as_ref().map(|c| c.snapshot.metadata()));
+            if fallback {
+                out.needs_fallback_present = true;
+            }
+            if t.request_kind == RequestKind::Preview {
+                // A discarded preview must not become the source snapshot for
+                // the next real transition on this output.
+                out.requested_workspace = out
+                    .completed_top
+                    .as_ref()
+                    .and_then(|c| c.snapshot.workspace.clone());
+            }
+            t
         };
-        if out.active.is_empty() {
-            return true;
+        let reason = format!(
+            "discarded to make room for a newer transition (active limit {MAX_ACTIVE_TRANSITIONS})"
+        );
+        debug_log(&format!(
+            "transition: discarded seq={} output={} dst_ws={:?} dst={} reason={reason} kind={:?}",
+            discarded.sequence_id,
+            discarded.output_id,
+            discarded.destination.workspace,
+            discarded.destination.path,
+            discarded.request_kind,
+        ));
+        self.record_result(RequestResult {
+            sequence_id: discarded.sequence_id,
+            output_id: name.clone(),
+            workspace: discarded.destination.workspace.clone(),
+            workspace_id: discarded.destination.workspace_id,
+            path: discarded.destination.path.clone(),
+            state: RequestState::Discarded,
+            outcome: None,
+            error: Some(reason.clone()),
+            kind: discarded.request_kind,
+        });
+        report.events.push(EngineEvent::TransitionDiscarded {
+            sequence_id: discarded.sequence_id,
+            output_id: name.clone(),
+            destination_workspace: discarded.destination.workspace.clone(),
+            destination_workspace_id: discarded.destination.workspace_id,
+            destination_path: discarded.destination.path.clone(),
+            reason: reason.clone(),
+        });
+        report.events.push(EngineEvent::TransitionReleased {
+            sequence_id: discarded.sequence_id,
+            output_id: name,
+        });
+        {
+            let mut counters = locks::lock(&self.counters);
+            counters.discarded_transitions += 1;
+            counters.released_transitions += 1;
         }
-        let reserve = self.request_reservation(&pending.request, media);
-        out.active_reserved_bytes().saturating_add(reserve) <= MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT
+        // Dropping the ActiveTransition here releases its immutable source and
+        // destination frames, front buffer, scratch/recycle targets and
+        // renderer job immediately. The following reconcile_playback pass stops
+        // decoder sessions that lost their last reference.
+        drop(discarded);
+        true
+    }
+
+    /// Enforce the global active-transition limit before admitting a prepared
+    /// request. At the limit the oldest active transition is evicted; the other
+    /// active transitions are untouched and keep their existing progress.
+    fn ensure_active_transition_capacity(&self, report: &mut StepReport) {
+        let limit = MAX_ACTIVE_TRANSITIONS.max(1);
+        while self.active_transition_count() >= limit {
+            if !self.discard_oldest_active(report) {
+                break;
+            }
+        }
     }
 
     /// Advance every active transition on every output and present one
@@ -211,7 +376,6 @@ impl Engine {
             // earlier output does not age clocks on the next one.
             now = self.step_timestamp(now);
             let _ = self.schedule_pending_preps(&handle);
-            self.cancel_superseded_workspaces(&name, &handle);
             self.admit_ready(&name, &handle, now, &mut report);
             self.reconcile_playback(&name, &handle);
             self.poll_playback(&name, &handle, now);
@@ -251,16 +415,10 @@ impl Engine {
                 let Some(head) = out.pending.values().next() else {
                     break;
                 };
-                if out.active.len() >= MAX_ACTIVE_TRANSITIONS_PER_OUTPUT {
-                    break;
-                }
-                if head.prepared.is_none() {
-                    break;
-                }
-                if !self.pending_head_fits_budget(&out) {
-                    break;
-                }
-                true
+                // Only media preparation gates admission. Once prepared there
+                // is no FIFO behind active transitions: the concurrency guard
+                // evicts the oldest active transition if necessary.
+                head.prepared.is_some()
             };
             if !ready {
                 break;
@@ -341,6 +499,7 @@ impl Engine {
                 prep_duration: active.prep_duration,
             };
             let destination_snapshot = active.destination.metadata();
+            self.ensure_active_transition_capacity(report);
             {
                 let mut out = locks::lock(handle);
                 out.active.push(active);
@@ -353,10 +512,10 @@ impl Engine {
                 out.active_peak = out.active_peak.max(out.active.len());
             }
             {
+                let active_count = self.active_transition_count();
                 let mut counters = locks::lock(&self.counters);
                 counters.started_transitions += 1;
                 counters.prepared_requests += 1;
-                let active_count = locks::lock(handle).active.len();
                 counters.max_concurrent_transitions =
                     counters.max_concurrent_transitions.max(active_count);
             }
@@ -463,14 +622,31 @@ impl Engine {
             source_palette,
         ) = {
             let out = locks::lock(handle);
+            // Prefer a cover-fitted frame already owned by a live transition
+            // that targeted this source; rapid switching then shares the Arc
+            // instead of re-decoding the outgoing still on the paint thread.
+            let active_destination_frame = |path: &str, workspace: Option<&str>| {
+                out.active
+                    .iter()
+                    .filter(|t| {
+                        matches!(t.state, TransitionState::Created | TransitionState::Running)
+                            && t.destination.path == path
+                            && t.destination.workspace.as_deref() == workspace
+                    })
+                    .max_by_key(|t| t.sequence_id)
+                    .and_then(|t| t.destination.frame.clone())
+            };
             if let Some(snapshot) = &out.latest_destination {
+                let active_hint =
+                    active_destination_frame(&snapshot.path, snapshot.workspace.as_deref());
                 let frame = if snapshot.animated {
                     out.live_frames
                         .get(&snapshot.path)
                         .cloned()
                         .or_else(|| snapshot.frame.clone())
+                        .or(active_hint)
                 } else {
-                    snapshot.frame.clone()
+                    snapshot.frame.clone().or(active_hint)
                 };
                 (
                     frame,
@@ -481,21 +657,38 @@ impl Engine {
                     snapshot.palette_path.clone(),
                 )
             } else {
+                let path = out
+                    .last_activated_path
+                    .clone()
+                    .or_else(|| out.presented_path.clone())
+                    .unwrap_or_default();
+                let workspace = out
+                    .last_activated_workspace
+                    .clone()
+                    .or_else(|| out.presented_workspace.clone());
+                let active_hint = active_destination_frame(&path, workspace.as_deref());
                 (
-                    out.presented_frame.clone(),
-                    out.last_activated_workspace
-                        .clone()
-                        .or_else(|| out.presented_workspace.clone()),
+                    out.presented_frame.clone().or(active_hint),
+                    workspace,
                     out.last_activated_workspace_id
                         .or(out.presented_workspace_id),
-                    out.last_activated_path
-                        .clone()
-                        .or_else(|| out.presented_path.clone())
-                        .unwrap_or_default(),
+                    path,
                     out.presented_animated,
                     out.presented_palette_path.clone(),
                 )
             }
+        };
+        let destination_frame_hint = {
+            let out = locks::lock(handle);
+            out.active
+                .iter()
+                .filter(|t| {
+                    matches!(t.state, TransitionState::Created | TransitionState::Running)
+                        && t.destination.path == request.path
+                        && t.destination.workspace == request.workspace
+                })
+                .max_by_key(|t| t.sequence_id)
+                .and_then(|t| t.destination.frame.clone())
         };
         let (w, h) = self.active_dimensions(request, &media);
         decode::checked_frame_bytes(w, h)?;
@@ -521,8 +714,15 @@ impl Engine {
         if !skip_initial_frame && dest_image.is_none() && !media.animated {
             dest_image = Some(self.image_for_media(request, &media)?);
         }
+        let reused_destination = destination_frame_hint
+            .filter(|frame| frame.matches_size(w, h) && frame_matches_kind(frame, renderer.kind()));
         let mut dest_frame: Option<Arc<Frame>> = if skip_initial_frame {
             None
+        } else if let Some(frame) = reused_destination {
+            // Consecutive switches to the same wallpaper can share the immutable
+            // cover-fitted destination instead of resizing it again on the
+            // presentation owner.
+            Some(frame)
         } else {
             Some(match dest_image.as_ref() {
                 Some(image) => match self.frame_for(

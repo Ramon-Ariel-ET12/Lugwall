@@ -102,33 +102,31 @@ snapshot with a monotonic sequence id, output, captured workspace id and
 preparation identity. Per output, activation follows event sequence order even
 when asynchronous preparation finishes out of order. Once admitted, every
 transition has immutable source/destination snapshots, its own elapsed clock and
-an explicit `Created → Running → Completed → Released` lifecycle. Workspace
-events are latest-request-wins: a newer workspace switch supersedes older
-pending and running workspace transitions on that output (completing/releasing
-them and dropping their resources), while explicit sets, previews, startup and
-re-assert cuts remain independent. Up to 16 non-superseded transitions can run
-concurrently on one output, subject to the active-frame byte budget (96 MiB;
-four concurrent at 1080p, one at 4K), with up to 64 ordered pending requests and
-a 24 MiB prepared-media budget.
+an explicit `Created → Running → Completed|Discarded|Failed → Released`
+lifecycle. Workspace changes never cancel previously started transitions. At
+most 10 active transitions exist globally by default; when a newly prepared
+transition would exceed the limit, the oldest active transition is discarded
+immediately and the new one starts. Media preparation is separately bounded
+(64 in-flight requests per output, 48 MiB prepared-media budget).
 
 **Why.** The reported failures came from coupling animation state to the newest
 workspace request: rapid switches cancelled each other, a blocked paint thread
 serialized unrelated work, and a late active-workspace query could replace the
-identity of a `4 → 3 → 4` event burst. Ordered admission plus independent
-lifecycles keeps the logical event order correct while letting animations
-overlap. Preparation failures carry the original identity and never paint
-another workspace's media.
+identity of a `4 → 3 → 4` event burst. Ordered request resolution plus
+independent concurrent lifecycles keeps the logical event order correct while
+letting animations overlap. Preparation failures carry the original identity and
+never paint another workspace's media.
 
-**Consequence.** Every started transition reaches a terminal state. Multiple
-animations advance every tick without waiting for one another; a full active set
-or exhausted frame byte budget queues prepared requests in order and pending
-overflow is an explicit counted overload error, not an unbounded queue.
+**Consequence.** Every started transition reaches a terminal state; at rest
+started equals completed + discarded + failed and released equals that terminal
+total. Multiple animations advance every tick without waiting for one another;
+there is no FIFO animation scheduler or unbounded transition queue. The guard
+releases discarded resources immediately and preserves survivors' clocks.
 Preparation uses a bounded worker pool; probing, first-frame decode and native
-poster generation never run on the paint thread, and pending preparation jobs are
-scheduled within the media byte budget. The daemon has a dedicated paint thread and a separate theme-sync thread
-so palette/template work cannot stall animation, and the watcher submits events
-directly to the engine. Post-switch cut re-asserts are deferred until the output
-has no active animation.
+poster generation never run on the paint thread. The daemon has a dedicated
+paint thread and a separate theme-sync thread so palette/template work cannot
+stall animation, and the watcher submits events directly to the engine.
+Post-switch cut re-asserts are deferred until the output has no active animation.
 
 ## One output compositor with immutable opaque layers
 
@@ -168,11 +166,11 @@ frame intervals.
 the `preloaded`/`frame_cache` caches are gone, completed snapshots retain
 metadata only, stills decode through the `image` crate without FFmpeg, and
 animated media keeps a small ≤160 px palette thumbnail in the palette chain while
-the full poster remains the pixel fallback. Active transitions reserve frames
-against `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 96 MiB` (destination frame, private
-targets and blur intermediates) and reuse one full-resolution target after each
-presentation; pending preparation holds at most
-`MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 24 MiB`. The CPU resampler is a
+the full poster remains the pixel fallback. Active transition buffers are
+bounded by the global concurrency guard (10 active transitions by default,
+oldest discarded immediately at the limit) and each transition reuses one
+full-resolution target after presentation; pending preparation holds at most
+`MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 48 MiB`. The CPU resampler is a
 streaming row pass with one output allocation instead of a full-size float
 intermediate. FFmpeg is never linked into the executable: the C shim `dlopen`s
 it on first native decode, MP4/MOV/M4V use Lugwall's own sample-table demuxer
@@ -207,11 +205,10 @@ Continuous 1080p MP4 playback stays at ≈55–63 MiB RSS (target < 70 MiB), wit
 FFmpeg libraries unloaded after the last decoder stops. A rapid burst spanning
 several distinct animated paths can temporarily peak while their decoder and
 transition references coexist, then returns below 10 MiB once the references
-release; newer workspace events also supersede obsolete workspace transitions so
-they stop consuming CPU/GPU promptly. At 1080p up to four non-superseded
-transitions can animate simultaneously; at 4K the budgets admit one at a time
-while queued requests remain ordered and every started transition still
-completes or is explicitly superseded. The GPU fallback path clears all reachable GPU frames and
+release; the global concurrency guard discards the oldest active transition
+when more than 10 are requested, releasing its frames and decoder references
+immediately while surviving transitions keep their progress. The GPU fallback
+path clears all reachable GPU frames and
 presentation state before switching to CPU, and `status.runtime` exposes byte,
 per-session playback and per-transition timing diagnostics. `live/` bounds
 retired and graveyard buffer pools, restores a slot on a failed SHM write, and

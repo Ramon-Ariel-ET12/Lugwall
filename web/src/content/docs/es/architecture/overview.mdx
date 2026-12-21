@@ -30,12 +30,12 @@ instantáneas inmutables etiquetadas con secuencia; por salida, las peticiones s
 admiten en orden de evento aunque la preparación asíncrona de medios termine en
 otro orden. Las transiciones iniciadas tienen relojes independientes por tiempo
 transcurrido, instantáneas inmutables de origen/destino y ciclos explícitos
-`Created → Running → Completed → Released`. Los eventos de espacio son
-último-gana: un cambio nuevo sustituye las transiciones de espacio pendientes o
-en curso de esa salida (liberando sus recursos), mientras los sets explícitos,
-vistas previas, arranque y reafirmaciones conservan ciclos independientes. El
-trabajo general está acotado a 16 activas y un presupuesto de 96 MiB de
-fotogramas activos, 64 pendientes y 24 MiB de medios preparados. Un compositor determinista por
+`Created → Running → Completed|Discarded|Failed → Released`. Los cambios de
+espacio nunca cancelan transiciones ya iniciadas y las transiciones nunca esperan
+en una cola FIFO de animación. Una guarda global de concurrencia permite 10
+transiciones activas por defecto: en el límite se descarta de inmediato la más
+antigua y empieza la nueva. La preparación de medios se acota aparte (64
+peticiones en curso por salida y 48 MiB de medios preparados). Un compositor determinista por
 salida ordena capas opacas de pantalla completa por secuencia, presenta un único
 fotograma coherente por llamada de fotograma disponible y mantiene autoritativo
 el destino completado más reciente para que una finalización antigua tardía no
@@ -43,7 +43,7 @@ lo sobrescriba. Cada transición pendiente renderiza sus propios fotogramas de
 forma independiente, incluidas las capas ocluidas; todas generan su fotograma
 terminal antes de liberarse, y los diagnósticos distinguen fotogramas
 renderizados, compuestos y ocluidos. La preparación corre fuera del hilo de
-pintado en un grupo de trabajadores acotado (dos trabajadores y preparación
+pintado en un grupo de trabajadores acotado (cuatro trabajadores y preparación
 pendiente presupuestada por bytes; los fotogramas completos nunca se guardan
 entre peticiones). Las imágenes fijas se decodifican con el crate `image`; los
 fondos GIF/vídeo se decodifican nativamente con FFmpeg cargado perezosamente
@@ -114,12 +114,12 @@ presentación del motor, mientras un trabajador separado atiende trabajos RPC y
 cadenas de paleta/plantillas y un hilo de sincronización de tema actualiza los
 colores del último espacio confirmado del monitor enfocado. Un hilo de cambios
 dedicado vacía el buzón del observador y envía peticiones de espacio con
-asignación atómica de secuencia; los eventos nuevos sustituyen las transiciones
-de espacio anteriores (último-gana). Los avisos de tema se agrupan al último y
-una generación obsoleta de paleta nunca se publica; `palette.json` global sigue
-al monitor enfocado. Las peticiones explícitas concurrentes `wallpaper.set` se
-agrupan en cola y un renderizado lento de paleta o un hook nunca bloquea los
-fotogramas de animación.
+asignación atómica de secuencia; las transiciones de espacio concurrentes se
+ejecutan bajo la guarda global de concurrencia. Los avisos de tema se agrupan al
+último y una generación obsoleta de paleta nunca se publica; `palette.json`
+global sigue al monitor enfocado. Las peticiones explícitas concurrentes
+`wallpaper.set` se agrupan en cola y un renderizado lento de paleta o un hook
+nunca bloquea los fotogramas de animación.
 
 ## Ciclo de vida del demonio
 

@@ -5,12 +5,14 @@
 //! transition lifecycles, native animated playback, the
 //! Hyprland workspace watcher, and presentation behind [`SurfaceBackend`].
 //!
-//! Transitions are admitted in request-sequence order, own immutable source and
-//! destination snapshots and independent elapsed-time clocks, and are advanced
-//! and composed by a single presentation owner per output. The core engine is
-//! synchronous and time-injected ([`Engine::step_presentations`]); the daemon
-//! drives it from its dedicated paint thread, and tests drive it with a virtual
-//! clock.
+//! Workspace requests are resolved in request-sequence order into immutable
+//! source/destination snapshots. Active transitions progress concurrently from
+//! independent elapsed-time clocks, and the renderer composes them under a
+//! global concurrency guard (default limit [`MAX_ACTIVE_TRANSITIONS`]): at the
+//! limit the oldest active transition is discarded immediately instead of being
+//! queued. The core engine is synchronous and time-injected
+//! ([`Engine::step_presentations`]); the daemon drives it from its dedicated
+//! paint thread, and tests drive it with a virtual clock.
 
 pub mod assign;
 pub mod backend;
@@ -64,27 +66,24 @@ use crate::render::{CpuRenderer, Frame, FrameRenderer, GraphicsInfo, RenderError
 use crate::scene::{ActiveTransition, WallpaperSnapshot};
 use crate::transition::{Direction, Easing, Effect};
 
-/// Maximum concurrently animating transitions on one output. Started
-/// transitions are never cancelled to make room; extra prepared requests wait
-/// in the ordered admission queue until an active slot is released.
-pub const MAX_ACTIVE_TRANSITIONS_PER_OUTPUT: usize = 16;
-/// Byte budget for frames reserved by active transitions on one output
-/// (destination frame, render targets and blur intermediates). The count cap
-/// above still applies; at 1080p this admits four simultaneous transitions,
-/// at 4K one, instead of allowing 16 full-frame targets.
-pub const MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT: usize = 96 * 1024 * 1024;
+/// Maximum number of concurrently active transitions across all outputs.
+/// When a new prepared transition would exceed this limit, the oldest active
+/// transition is discarded immediately (never queued behind a FIFO scheduler).
+/// Change this single value if profiling justifies a different default.
+pub const MAX_ACTIVE_TRANSITIONS: usize = 10;
 /// Maximum decoded bytes retained by prepared-but-unadmitted requests on one
-/// output. Requests beyond the budget stay in the ordered queue and are
-/// decoded when an earlier request is admitted/released. Keeping this small
-/// prevents rapid workspace bursts from pinning many source frames.
-const MAX_PENDING_PREPARED_BYTES_PER_OUTPUT: usize = 24 * 1024 * 1024;
-/// Maximum prepared/preparing requests queued behind the active transitions of
-/// one output. Overflow is explicit backpressure (reported and counted), never
-/// silent replacement of a running transition.
+/// output. Requests beyond the budget remain in media preparation until an
+/// earlier result is admitted or released. Keeping this bounded prevents rapid
+/// workspace bursts from pinning unbounded source frames before admission while
+/// still allowing workers to fill the global transition concurrency guard.
+const MAX_PENDING_PREPARED_BYTES_PER_OUTPUT: usize = 48 * 1024 * 1024;
+/// Maximum media-preparation requests in flight per output. Overflow is
+/// explicit backpressure (reported and counted), never an unbounded queue.
 pub const MAX_PENDING_REQUESTS_PER_OUTPUT: usize = 64;
-/// Number of background media preparation workers. Two workers keep the
-/// async decode pipeline responsive while bounding per-thread decode arenas.
-pub const PREP_WORKERS: usize = 2;
+/// Number of background media preparation workers. Four workers keep rapid
+/// workspace transitions supplied without blocking the presentation owner,
+/// while the bounded pending byte budget still caps decoded frame retention.
+pub const PREP_WORKERS: usize = 4;
 /// Bounded preparation job queue.
 pub const PREP_QUEUE_CAP: usize = 128;
 /// A visible transition that cannot present a frame for this long is failed
@@ -324,9 +323,6 @@ struct OutputRuntime {
     presented_animated: bool,
     presented_palette_path: PathBuf,
     last_received_sequence: u64,
-    /// Highest workspace request admitted through the latest-wins daemon path;
-    /// older workspace transitions are superseded rather than rendered hidden.
-    workspace_floor: u64,
     last_activated_sequence: u64,
     last_completed_sequence: u64,
     last_activated_workspace: Option<String>,
@@ -367,7 +363,6 @@ impl OutputRuntime {
             presented_animated: false,
             presented_palette_path: PathBuf::new(),
             last_received_sequence: 0,
-            workspace_floor: 0,
             last_activated_sequence: 0,
             last_completed_sequence: 0,
             last_activated_workspace: None,
@@ -701,9 +696,9 @@ impl Engine {
         locks::lock(&self.results).get(&sequence_id).cloned()
     }
 
-    /// Wait for a request to reach Prepared or Failed (pipeline worker) or
-    /// Completed/Failed (terminal waiters). The daemon paint thread must be
-    /// stepping the engine concurrently.
+    /// Wait for a request to reach Prepared or a terminal state (pipeline
+    /// worker) or a terminal state (terminal waiters). The daemon paint thread
+    /// must be stepping the engine concurrently.
     pub fn wait_for_request(
         &self,
         sequence_id: u64,
@@ -713,6 +708,7 @@ impl Engine {
         let deadline = Instant::now() + timeout;
         let satisfies = |result: &RequestResult| {
             result.state == RequestState::Failed
+                || result.state == RequestState::Discarded
                 || (!terminal && result.state == RequestState::Prepared)
                 || (terminal && result.state == RequestState::Completed)
         };
@@ -882,9 +878,9 @@ fn direction_for(from: Option<i32>, to: i32) -> Direction {
     transition::direction_for(from, to)
 }
 
-/// Reserve the display frames a transition can hold while active: its own
-/// destination snapshot plus render target(s). A blur transition also keeps a
-/// full-size blurred old frame. Instant cuts share the cached destination.
+/// Estimate the display frames a transition can hold while active for
+/// diagnostics: its own destination snapshot plus render target(s). A blur
+/// transition also keeps a full-size blurred old frame.
 pub(crate) fn active_frame_reservation(
     width: u32,
     height: u32,

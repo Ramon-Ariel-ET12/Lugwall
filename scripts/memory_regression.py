@@ -1147,7 +1147,9 @@ cache = false
             self.check(
                 counters.get("started_transitions", 0)
                 == counters.get("completed_transitions", 0)
-                == counters.get("released_transitions", 0),
+                + counters.get("discarded_transitions", 0)
+                and counters.get("released_transitions", 0)
+                == counters.get("started_transitions", 0),
                 f"rapid burst leaked transition lifecycles: {counters}",
             )
             self.check(

@@ -312,11 +312,13 @@ class AuditRunner:
         dynamic = self.dynamic
         static_workspaces = config.static_assignments
 
+        baseline_seq = int((self.client.status().get("last_pipeline") or {}).get("seq", 0))
         phase = "dynamic_initial_load"
         self.recorder.phase(phase)
         self.workspace.focus(dynamic.workspace_number)
         status, out = wait_presented(self.client, monitor, dynamic, timeout=20.0)
         session = wait_playback_progress(self.client, monitor, dynamic, timeout=15.0)
+        self._wait_theme_settled(dynamic, baseline_seq, timeout=20.0)
         load_summary = summarize(self._phase_samples(phase))
         self.recorder.phase("between")
         result.metrics["initial_load"] = load_summary
@@ -526,19 +528,30 @@ class AuditRunner:
                 result.notes.append(
                     "dynamic->dynamic switch skipped: only one animated wallpaper is configured for this monitor."
                 )
-            # Rapid mixed burst, ending on a static workspace.
+            # Rapid mixed burst larger than the global concurrency limit,
+            # ending on a static workspace. Events alternate between distinct
+            # workspaces so the compositor emits one event per request.
             before = self.daemon.status()
             before_counters = (before.get("runtime") or {}).get("counters") or {}
             baseline_seq = int((before.get("last_pipeline") or {}).get("seq", 0))
             self.recorder.phase("mixed_rapid")
-            burst = [dyn, other_static, dyn, base, other_static, base]
-            for assignment in burst:
-                self.workspace.focus(assignment.workspace_number)
-                time.sleep(float(self.args.rapid_interval_ms) / 1000.0)
-            status, out = wait_presented(self.client, monitor, base, timeout=20.0)
+            cycle = [dyn, other_static, base]
+            burst = [cycle[index % len(cycle)] for index in range(14)]
+            if burst[-1].workspace_number != base.workspace_number:
+                burst[-1] = base
+            interval_ms = float(self.args.rapid_interval_ms)
+            if interval_ms <= 0:
+                self.workspace.focus_burst([a.workspace_number for a in burst])
+            else:
+                for assignment in burst:
+                    self.workspace.focus(assignment.workspace_number)
+                    time.sleep(interval_ms / 1000.0)
+            wait_presented(self.client, monitor, base, timeout=20.0)
             self._wait_theme_settled(base, baseline_seq, timeout=20.0)
             time.sleep(0.2)
             self.recorder.phase("between")
+            status = self.daemon.status()
+            out = output_diagnostics(status, monitor)
             rapid_summary = summarize(self._phase_samples("mixed_rapid"))
             transitions["rapid"] = rapid_summary
             result.metrics["rapid"] = rapid_summary
@@ -551,17 +564,35 @@ class AuditRunner:
                 int(after_counters.get("failed_transitions", 0)),
                 int(after_counters.get("failed_requests", 0)),
             )
+            deltas = {
+                "started": int(after_counters.get("started_transitions", 0))
+                - int(before_counters.get("started_transitions", 0)),
+                "completed": int(after_counters.get("completed_transitions", 0))
+                - int(before_counters.get("completed_transitions", 0)),
+                "discarded": int(after_counters.get("discarded_transitions", 0))
+                - int(before_counters.get("discarded_transitions", 0)),
+                "released": int(after_counters.get("released_transitions", 0))
+                - int(before_counters.get("released_transitions", 0)),
+                "failed": failed_after[0] - failed_before[0],
+            }
+            max_active = (status.get("runtime") or {}).get("counters", {}).get(
+                "max_concurrent_transitions"
+            )
             result.metrics["rapid_counters"] = {
+                "requests": len(burst),
                 "before": {"failed_transitions": failed_before[0], "failed_requests": failed_before[1]},
                 "after": {"failed_transitions": failed_after[0], "failed_requests": failed_after[1]},
-                "started_delta": int(after_counters.get("started_transitions", 0))
-                - int(before_counters.get("started_transitions", 0)),
-                "completed_delta": int(after_counters.get("completed_transitions", 0))
-                - int(before_counters.get("completed_transitions", 0)),
-                "released_delta": int(after_counters.get("released_transitions", 0))
-                - int(before_counters.get("released_transitions", 0)),
-                "max_active": (status.get("runtime") or {}).get("counters", {}).get("max_concurrent_transitions"),
+                "started_delta": deltas["started"],
+                "completed_delta": deltas["completed"],
+                "discarded_delta": deltas["discarded"],
+                "released_delta": deltas["released"],
+                "failed_delta": deltas["failed"],
+                "max_active": max_active,
+                "concurrency_limit": 10,
             }
+            result.notes.append(
+                "Rapid mixed stress submits more than the global limit of 10 active transitions; the oldest active transition is discarded so survivors keep progressing independently."
+            )
             self.check(
                 result,
                 out.get("presented_workspace") == base.workspace
@@ -583,13 +614,27 @@ class AuditRunner:
             )
             self.check(
                 result,
-                after_counters.get("started_transitions") == after_counters.get("completed_transitions")
-                and after_counters.get("completed_transitions") == after_counters.get("released_transitions"),
+                deltas["started"] == deltas["completed"] + deltas["discarded"]
+                and deltas["released"] == deltas["started"]
+                and deltas["failed"] == 0,
                 "rapid_lifecycles_closed",
                 "transition lifecycles did not all close: "
-                f"{after_counters.get('started_transitions')}/"
-                f"{after_counters.get('completed_transitions')}/"
-                f"{after_counters.get('released_transitions')}",
+                f"started=+{deltas['started']} completed=+{deltas['completed']} "
+                f"discarded=+{deltas['discarded']} released=+{deltas['released']} "
+                f"failed=+{deltas['failed']}",
+            )
+            self.check(
+                result,
+                max_active is not None and int(max_active) <= 10,
+                "rapid_concurrency_bounded",
+                f"transition concurrency exceeded the global limit: max_active={max_active}",
+            )
+            self.check(
+                result,
+                deltas["discarded"] > 0 and max_active == 10,
+                "rapid_eviction_observed",
+                "rapid stress did not exercise the global transition limit: "
+                f"requests={len(burst)} max_active={max_active} discarded=+{deltas['discarded']}",
             )
             # Rapid burst cleanup back to static.
             cleanup = self._phase_window("mixed_after_rapid", min(3.0, max(1.0, float(self.args.idle_seconds) / 4)))

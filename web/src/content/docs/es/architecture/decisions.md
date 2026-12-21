@@ -107,35 +107,33 @@ inmutable con secuencia monótona, salida, id de espacio capturado e identidad d
 preparación. Por salida, la activación sigue el orden de secuencia de los eventos
 incluso si la preparación asíncrona termina en otro orden. Una vez admitida,
 cada transición tiene instantáneas inmutables de origen/destino, su propio reloj
-de tiempo transcurrido y un ciclo explícito `Created → Running → Completed →
-Released`. Los eventos de espacio son último-gana: un cambio nuevo sustituye las
-transiciones de espacio pendientes y en curso de esa salida (completándolas,
-liberándolas y soltando sus recursos), mientras los sets explícitos, vistas
-previas, arranque y reafirmaciones siguen siendo independientes. Hasta 16
-transiciones no sustituidas pueden ejecutarse a la vez en una salida, sujetas al
-presupuesto de bytes de fotogramas activos (96 MiB; cuatro simultáneas a 1080p,
-una a 4K), con hasta 64 peticiones pendientes ordenadas y un presupuesto de
-medios preparados de 24 MiB.
+de tiempo transcurrido y un ciclo explícito `Created → Running →
+Completed|Discarded|Failed → Released`. Los cambios de espacio nunca cancelan
+transiciones ya iniciadas. Como máximo hay 10 transiciones activas globalmente
+por defecto; cuando una transición recién preparada superaría el límite, se
+descarta de inmediato la transición activa más antigua y empieza la nueva. La
+preparación de medios se acota aparte (64 peticiones en curso por salida y 24
+MiB de medios preparados).
 
 **Por qué.** Los fallos reportados venían de acoplar el estado de animación a la
 petición de espacio más reciente: cambios rápidos se cancelaban entre sí, un hilo
 de pintado bloqueado serializaba trabajo ajeno y una consulta tardía del espacio
-activo podía sustituir la identidad de una ráfaga `4 → 3 → 4`. La admisión
-ordenada y ciclos independientes mantienen correcto el orden lógico mientras las
-animaciones se solapan. Los fallos de preparación conservan su identidad original
-y nunca pintan medios de otro espacio.
+activo podía sustituir la identidad de una ráfaga `4 → 3 → 4`. La resolución
+ordenada de peticiones y ciclos concurrentes independientes mantienen correcto
+el orden lógico mientras las animaciones se solapan. Los fallos de preparación
+conservan su identidad original y nunca pintan medios de otro espacio.
 
-**Consecuencia.** Toda transición iniciada alcanza un estado terminal. Varias
-animaciones avanzan cada tick sin esperarse; un conjunto activo lleno o un
-presupuesto de bytes agotado encola peticiones preparadas en orden y el exceso de
-pendientes es un error explícito y contado de sobrecarga, no una cola sin límite.
-La preparación usa un grupo de trabajadores acotado; sondear, decodificar el
-primer fotograma y generar pósteres nativos nunca corre en el hilo de pintado, y
-los trabajos de preparación pendientes se programan dentro del presupuesto de
-medios. El demonio tiene un hilo de pintado
-dedicado y otro de sincronización de tema, y el observador envía eventos directo
-al motor. Las reafirmaciones de corte se difieren hasta que la salida no tiene
-animaciones activas.
+**Consecuencia.** Toda transición iniciada alcanza un estado terminal; en
+reposo, iniciadas es igual a completadas + descartadas + fallidas y liberadas es
+igual a ese total terminal. Varias animaciones avanzan cada tick sin esperarse;
+no hay planificador FIFO de animación ni cola de transiciones sin límite. La
+guarda libera de inmediato los recursos descartados y conserva los relojes de las
+transiciones supervivientes. La preparación usa un grupo de trabajadores acotado;
+sondear, decodificar el primer fotograma y generar pósteres nativos nunca corre
+en el hilo de pintado. El demonio tiene un hilo de pintado dedicado y otro de
+sincronización de tema, y el observador envía eventos directo al motor. Las
+reafirmaciones de corte se difieren hasta que la salida no tiene animaciones
+activas.
 
 ## Un compositor de salida con capas opacas inmutables
 
@@ -176,11 +174,12 @@ entre peticiones: las cachés `preloaded`/`frame_cache` desaparecen, las
 instantáneas completadas conservan solo metadatos, las imágenes fijas se
 decodifican con el crate `image` sin cargar FFmpeg y los medios animados guardan
 una miniatura de paleta de ≤160 px en la cadena de paleta mientras el póster
-completo sigue siendo el respaldo de píxeles. Las transiciones activas reservan
-fotogramas contra `MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT = 96 MiB` (fotograma de
-destino, objetivos privados e intermedios de desenfoque) y reutilizan un solo
-objetivo a resolución completa tras cada presentación; la preparación pendiente
-retiene como máximo `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 24 MiB`. El
+completo sigue siendo el respaldo de píxeles. Los búferes de transiciones activas
+se acotan con la guarda global de concurrencia (10 transiciones activas por
+defecto; en el límite se descarta de inmediato la más antigua) y cada transición
+reutiliza un solo objetivo a resolución completa tras cada presentación; la
+preparación pendiente retiene como máximo `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT =
+48 MiB`. El
 remuestreador CPU es un pase por filas en streaming con una sola asignación de
 salida en lugar de un intermedio flotante de tamaño completo. FFmpeg nunca se
 enlaza en el ejecutable: el shim C lo abre con `dlopen` en la primera
@@ -220,12 +219,10 @@ y quedar inactivo baja a ≈7,7–9,1 MiB RSS con PSS/USS ≈5–6,3 MiB (objeti
 (objetivo <70 MiB), con las bibliotecas FFmpeg descargadas al pararse el último
 decodificador. Una ráfaga entre varias rutas animadas distintas puede alcanzar
 temporalmente mientras conviven sus referencias de decodificadores y
-transiciones, y vuelve por debajo de 10 MiB al liberarse; los eventos nuevos de
-espacio además sustituyen las transiciones de espacio obsoletas para que dejen
-de consumir CPU/GPU pronto. A 1080p hasta cuatro transiciones no sustituidas
-pueden animar a la vez; a 4K los presupuestos admiten una cada vez mientras las
-peticiones en cola siguen ordenadas y toda transición iniciada completa o se
-sustituye explícitamente. La ruta de respaldo GPU
+transiciones, y vuelve por debajo de 10 MiB al liberarse; cuando se piden más de
+10 transiciones activas, la guarda global de concurrencia descarta la más
+antigua, liberando de inmediato sus fotogramas y referencias de decodificador
+mientras las supervivientes conservan su progreso. La ruta de respaldo GPU
 limpia todos los fotogramas GPU accesibles y el estado de presentación antes de
 cambiar a CPU, y `status.runtime` expone diagnósticos de bytes, reproducción por
 sesión y tiempos por transición. `live/` acota los grupos de búferes retirados y

@@ -103,6 +103,7 @@ motor de transiciones concurrente:
   "counters": {
     "started_transitions": 12,
     "completed_transitions": 12,
+    "discarded_transitions": 0,
     "failed_transitions": 0,
     "released_transitions": 12,
     "prepared_requests": 12,
@@ -110,7 +111,7 @@ motor de transiciones concurrente:
     "stale_events": 0,
     "unmapped_events": 0,
     "overload_events": 0,
-    "max_concurrent_transitions": 4,
+    "max_concurrent_transitions": 10,
     "max_pending_requests": 4,
     "composited_frames": 84,
     "occluded_frames": 42,
@@ -234,22 +235,24 @@ externo. Cada transición activa expone su identidad inmutable (secuencia,
 salida, espacio y rutas de origen/destino), inicio/admisión (el reloj visible no
 se inicia hasta que el backend acepta el primer fotograma de progreso 0),
 duración, progreso, estado de ciclo de vida (`created`, `running`, `completed`,
-`released` o `failed` excepcional), efecto/suavizado/dirección, conteos de
+`discarded`, `released` o `failed` excepcional), efecto/suavizado/dirección, conteos de
 fotogramas renderizados/compuestos/ocluidos/presentados, estado del fotograma
 terminal, próxima fecha, intervalos y tiempos (`prep_duration_ms`,
 `event_to_first_visible_ms`, `admission_to_first_submit_ms`,
 `first_submit_to_present_ms`, `visible_duration_ms`). Las transiciones ocluidas
 renderizan sus propios fotogramas sin presentarlos.
-`started_transitions`/`completed_transitions`/`released_transitions` quedan
-equilibrados al asentarse una salida; un evento de espacio nuevo sustituye las
-transiciones de espacio pendientes o en curso (completándolas/liberándolas) sin
-contar fallos, mientras los sets explícitos, vistas previas, arranque y
-reafirmaciones conservan ciclos independientes.
+`started_transitions` es igual a la suma de `completed_transitions`,
+`discarded_transitions` y `failed_transitions` cuando todo el trabajo se asienta;
+`released_transitions` es igual a ese total terminal. Los cambios de espacio
+nunca cancelan transiciones ya iniciadas; por defecto se ejecutan hasta 10
+transiciones activas globalmente y superar el límite descarta de inmediato la
+transición activa más antigua para que empiece la nueva. Las transiciones
+descartadas liberan sus recursos sin contar como completadas ni fallidas.
 
 Los eventos de espacio reciben identificadores de secuencia monótonos de forma
 atómica al enviarse y se admiten en ese orden por salida aunque la preparación
-termine en otro orden. Una ráfaga `4 → 3 → 4` termina con el fondo del espacio 4
-consumiendo recursos solo la última transición de espacio;
+termine en otro orden. Una ráfaga `4 → 3 → 4` ejecuta transiciones concurrentes
+bajo la guarda de concurrencia y termina con el fondo del espacio 4;
 `wallpaper.changed`/`palette.changed` se publican para el destino confirmado más
 reciente del monitor enfocado, nunca para una finalización antigua tardía ni para
 sobrescrituras de un monitor no enfocado.

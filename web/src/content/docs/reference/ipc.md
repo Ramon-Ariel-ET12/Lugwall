@@ -101,6 +101,7 @@ engine:
   "counters": {
     "started_transitions": 12,
     "completed_transitions": 12,
+    "discarded_transitions": 0,
     "failed_transitions": 0,
     "released_transitions": 12,
     "prepared_requests": 12,
@@ -108,7 +109,7 @@ engine:
     "stale_events": 0,
     "unmapped_events": 0,
     "overload_events": 0,
-    "max_concurrent_transitions": 4,
+    "max_concurrent_transitions": 10,
     "max_pending_requests": 4,
     "composited_frames": 84,
     "occluded_frames": 42,
@@ -232,25 +233,27 @@ spawned. Every active transition exposes its immutable identity (sequence,
 output, source/destination workspace and paths), admitted/start time (the
 visible clock is unset until the first progress-0 frame is accepted by the
 backend), duration, progress, lifecycle state (`created`, `running`, `completed`,
-`released`, or exceptional `failed`), effect/easing/direction,
+`discarded`, `released`, or exceptional `failed`), effect/easing/direction,
 rendered/composited/occluded/presented frame counts, terminal-frame state, next
  due time, frame-interval diagnostics and timing fields (`prep_duration_ms`,
 `event_to_first_visible_ms`, `admission_to_first_submit_ms`,
 `first_submit_to_present_ms`, `visible_duration_ms`). Occluded transitions render
 their own frames without presenting them. Counters let clients distinguish
-preparation failures, overloaded pending queues and GPU fallbacks from active
-animation progress. `started_transitions`/`completed_transitions`/
-`released_transitions` balance once an output settles; a newer workspace event
-supersedes older pending/running workspace transitions (completing/releasing them)
-without counting failures, while explicit sets, previews, startup and re-assert
-cuts keep independent lifecycles.
+preparation failures, overloaded preparation and GPU fallbacks from active
+animation progress. `started_transitions` equals the sum of
+`completed_transitions`, `discarded_transitions` and `failed_transitions` once
+all work settles; `released_transitions` equals that terminal total. Workspace
+changes never cancel previously started transitions; up to 10 active
+transitions run globally by default, and exceeding the limit discards the oldest
+active transition immediately so the new one can start. Discarded transitions
+release their resources without counting as completed or failed.
 
 Workspace events are assigned monotonic sequence ids atomically at submission and
 admitted in that order per output even when preparation finishes out of order.
-A `4 → 3 → 4` burst settles on workspace 4's wallpaper with only the latest
-workspace transition consuming resources; `wallpaper.changed`/`palette.changed`
-are published for the newest committed destination of the focused monitor, never
-for an older late completion or an unfocused monitor overwrite.
+A `4 → 3 → 4` burst runs concurrent transitions under the concurrency guard and
+settles on workspace 4's wallpaper; `wallpaper.changed`/`palette.changed` are
+published for the newest committed destination of the focused monitor, never for
+an older late completion or an unfocused monitor overwrite.
 
 `wallpaper.set` with `wallpaper_only` paints and assigns without generating a
 palette or rendering templates, and publishes no `palette.changed` /

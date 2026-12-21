@@ -10,6 +10,117 @@ fn drive_real(eng: &Engine, duration: Duration, events: &mut Vec<EngineEvent>) {
 }
 
 #[test]
+fn static_static_static_dynamic_dynamic_dynamic_dynamic_static_transitions_overlap() {
+    let dir = temp_dir("media-matrix");
+    let backend = Arc::new(RecordingBackend::default());
+    let still = dir.join("one.png");
+    let still2 = dir.join("two.png");
+    let gif = dir.join("three.gif");
+    let video = dir.join("four.mp4");
+    png(&still, 32, 24, [180, 40, 40]);
+    png(&still2, 32, 24, [40, 180, 40]);
+    std::fs::write(&gif, b"gif").unwrap();
+    std::fs::write(&video, b"mp4").unwrap();
+    let preparer = PrefilledPreparer::with([
+        (
+            still.to_string_lossy().into_owned(),
+            decoded(32, 24, [180, 40, 40]),
+        ),
+        (
+            still2.to_string_lossy().into_owned(),
+            decoded(32, 24, [40, 180, 40]),
+        ),
+        (
+            gif.to_string_lossy().into_owned(),
+            decoded(32, 24, [40, 40, 180]),
+        ),
+        (
+            video.to_string_lossy().into_owned(),
+            decoded(32, 24, [200, 150, 30]),
+        ),
+    ]);
+    let player = Arc::new(NullPlayer {
+        present: true,
+        ..Default::default()
+    });
+    let eng = engine_with(&dir, backend.clone(), player.clone(), Arc::new(preparer));
+    eng.set_output_size("DP-1", 32, 24);
+    assign(
+        &eng,
+        "DP-1",
+        &[(1, &still), (2, &still2), (3, &gif), (4, &video)],
+    );
+    eng.seed_shown("DP-1", 1, &still.to_string_lossy());
+    let t0 = Instant::now();
+    let mut events = Vec::new();
+
+    // static->static, static->dynamic and dynamic->dynamic start while the
+    // earlier transitions are still running; none resets another.
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 300, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 300, Easing::Linear);
+    step_at(&eng, t0, 50, &mut events);
+    advance(&eng, t0, 60, 100, 10, &mut events);
+    let before = eng
+        .active_transitions("DP-1")
+        .into_iter()
+        .find(|t| t.sequence_id == 1)
+        .unwrap();
+    submit_ws(&eng, 3, "DP-1", 4, Effect::Slide, 300, Easing::Linear);
+    step_at(&eng, t0, 100, &mut events);
+    let active = eng.active_transitions("DP-1");
+    assert_eq!(active.len(), 3, "all media transitions must overlap");
+    let first = active.iter().find(|t| t.sequence_id == 1).unwrap();
+    assert_eq!(first.started_at_ms, before.started_at_ms);
+    assert_eq!(first.current_progress, before.current_progress);
+    let calls = player.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|(_, p)| p.ends_with("three.gif")));
+    assert!(calls.iter().any(|(_, p)| p.ends_with("four.mp4")));
+
+    advance(&eng, t0, 110, 600, 10, &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert_eq!(diag.counters.completed_transitions, 3);
+    assert_eq!(diag.counters.discarded_transitions, 0);
+    assert_eq!(diag.counters.released_transitions, 3);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    assert_eq!(final_rgb(&backend, "DP-1"), [200, 150, 30]);
+    assert_eq!(
+        diag.outputs["DP-1"].playback_paths,
+        vec![video.to_string_lossy().into_owned()]
+    );
+
+    // dynamic->static: the outgoing decoder stays referenced through the
+    // transition and stops once the static destination completes.
+    submit_ws(&eng, 4, "DP-1", 1, Effect::Slide, 150, Easing::Linear);
+    step_at(&eng, t0, 610, &mut events);
+    step_at(&eng, t0, 700, &mut events);
+    assert!(eng.diagnostics().outputs["DP-1"]
+        .playback_paths
+        .contains(&video.to_string_lossy().into_owned()));
+    assert!(!player
+        .stops
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.ends_with("four.mp4")));
+    step_at(&eng, t0, 760, &mut events);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.counters.failed_transitions, 0);
+    assert_eq!(diag.counters.completed_transitions, 4);
+    assert!(eng.active_transitions("DP-1").is_empty());
+    assert!(diag.outputs["DP-1"].playback_paths.is_empty());
+    assert!(player
+        .stops
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.ends_with("four.mp4")));
+    assert_eq!(final_rgb(&backend, "DP-1"), [180, 40, 40]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn native_gif_and_video_play_and_transition_through_common_pipeline() {
     let dir = temp_dir("native-media");
     let backend = Arc::new(RecordingBackend::default());

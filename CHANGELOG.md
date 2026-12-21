@@ -68,33 +68,42 @@ Version 0.2.3 is in the tree but not tagged yet.
   transitions with live media, rapid switching with animated media,
   multi-monitor concurrent playback and decoder reference lifetime; the existing
   A–H deterministic concurrency suite remains green.
-- Concurrent wallpaper transition engine: per-output ordered admission,
-  multiple independently advancing transitions on the same output (bounded at
-  16 active and 64 pending), immutable source/destination snapshots, elapsed-time
-  clocks and explicit `Created → Running → Completed → Released` lifecycles
-  (`Failed` only for shutdown, output removal, renderer failure or a 5 s stall).
-  A deterministic newest-opaque-layer compositor presents one coherent frame per
-  output and prevents older transitions from overwriting newer destinations.
+- Concurrent wallpaper transition engine: ordered workspace request
+  resolution, independent elapsed-time clocks and immutable source/destination
+  snapshots, with a global concurrency guard of 10 active transitions by default
+  (the oldest active transition is discarded immediately at the limit, never
+  queued behind a FIFO scheduler). Lifecycles are explicit
+  `Created → Running → Completed|Discarded|Failed → Released` (`Failed` only for
+  shutdown, output removal, renderer failure or a 5 s stall; `Discarded` for
+  concurrency-guard eviction). A deterministic newest-opaque-layer compositor
+  presents one coherent frame per output and prevents older transitions from
+  overwriting newer destinations.
 - Additive `status.runtime` diagnostics: per-output sequence counters,
   active/pending counts, presented workspace/wallpaper/sequence, frame-callback
   readiness, playback paths/frame counters, active render-target count and byte
   diagnostics, lifecycle counters and per-transition
   progress/identity/frame-interval data.
-- Bounded asynchronous media preparation (`PrepService`, two workers, queue cap
+- Bounded asynchronous media preparation (`PrepService`, four workers, queue cap
   128, bounded result channel) with identity-tagged results and byte-budgeted
-  pending admission (24 MiB) off the paint thread. Full-resolution frames are not
-  cached between requests: completed snapshots retain metadata only, active
-  transitions reserve frames against 96 MiB per output, and each transition
-  reuses one full-resolution render target after presentation.
+  pending preparation (48 MiB) off the paint thread. Full-resolution frames are
+  not cached between requests: completed snapshots retain metadata only, active
+  transition buffers are bounded by the 10-transition global guard, and each
+  transition reuses one full-resolution render target after presentation.
+  Consecutive switches to the same source or destination share immutable
+  cover-fitted frames instead of re-copying them.
 - Per-output Wayland frame-callback pacing with a 50 ms fallback and non-blocking
   SHM/DMA-BUF slot acquisition with explicit 2 ms retry scheduling; native media
   lifecycle is independent from transitions, with decoder sessions kept while an
   active transition references the media path and workers reaped off the paint
   thread.
-- Mandatory deterministic concurrency tests A–H (4→3→4, rapid traversal,
+- Mandatory deterministic concurrency tests: 4→3→4, rapid traversal,
   independent clocks, reverse preparation completion, repeated alternation,
-  mixed media, multi-monitor isolation, stress with backpressure) and an
-  end-to-end rapid-workspace daemon test.
+  overlapping static/dynamic/dynamic-to-dynamic transitions, multi-monitor
+  isolation, global cap eviction of the oldest active transition, survivor
+  progress preservation, stress with backpressure and an end-to-end
+  rapid-workspace daemon test. The production audit rapid mixed burst also
+  submits more than 10 requests and reports max active, completed, discarded,
+  released and failed transition counts.
 
 - `wallpaper.set_batch` IPC method for a single monitor's workspace slot set:
   validates the monitor, unique workspaces and every path up front, persists all
@@ -160,13 +169,21 @@ Version 0.2.3 is in the tree but not tagged yet.
 
 ### Changed
 
-- Workspace switches are latest-request-wins: a newer workspace event now
-  supersedes older pending/running workspace transitions on that output
-  (releasing their frames and counting them completed/released), while explicit
-  sets, previews, startup and re-assert cuts keep independent lifecycles.
-  Sequence allocation and pending insertion are serialized inside the engine,
-  removing stale-sequence drops between concurrent submitters, and the Hyprland
-  watcher only enqueues switches onto a dedicated processing thread.
+- Workspace switches no longer cancel previously started transitions or wait
+  in a FIFO animation queue: every accepted workspace change starts its own
+  concurrent transition as soon as media is ready, and survivors keep their
+  independent progress when a new transition starts. A global resource guard
+  keeps at most 10 active transitions by default; at the limit it discards the
+  oldest active transition immediately, releases its frames/renderer/playback
+  references, and starts the new one. Active/completed/discarded/released/failed
+  counters are exposed in `status.runtime.counters`. Sequence allocation and
+  pending insertion remain serialized, and the Hyprland watcher enqueues
+  switches onto its dedicated processing thread.
+- `/docs` is reorganized around feature contracts (transitions, wallpapers,
+  playback, palette/themes, daemon/clients, configuration, performance and
+  validation) instead of implementation structure and historical fix records;
+  internal refactors no longer require documentation edits, while observable
+  behavior changes update the matching feature page.
 - The global palette/templates now follow the focused monitor's active
   wallpaper deterministically: background commits from unfocused outputs are
   ignored until focus moves there, theme notices are coalesced latest-wins in a
