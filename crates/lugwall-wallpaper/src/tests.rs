@@ -124,8 +124,6 @@ impl Preparer for GatedPreparer {
 #[derive(Debug, Clone)]
 struct Presentation {
     monitor: String,
-    width: u32,
-    height: u32,
     pixels: Vec<u8>,
 }
 
@@ -180,11 +178,9 @@ impl SurfaceBackend for RecordingBackend {
     fn frame_ready(&self, _monitor: &str) -> bool {
         !self.blocked.load(Ordering::SeqCst)
     }
-    fn show(&self, monitor: &str, frame: &[u8], width: u32, height: u32) {
+    fn show(&self, monitor: &str, frame: &[u8], _width: u32, _height: u32) {
         self.frames.lock().unwrap().push(Presentation {
             monitor: monitor.to_string(),
-            width,
-            height,
             pixels: frame.to_vec(),
         });
     }
@@ -192,8 +188,8 @@ impl SurfaceBackend for RecordingBackend {
         &self,
         monitor: &str,
         frame: &Frame,
-        width: u32,
-        height: u32,
+        _width: u32,
+        _height: u32,
     ) -> Result<(), RenderError> {
         let delay = self.present_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -208,8 +204,6 @@ impl SurfaceBackend for RecordingBackend {
             Frame::Cpu(bytes) => {
                 self.frames.lock().unwrap().push(Presentation {
                     monitor: monitor.to_string(),
-                    width,
-                    height,
                     pixels: bytes.as_ref().clone(),
                 });
                 Ok(())
@@ -221,8 +215,6 @@ impl SurfaceBackend for RecordingBackend {
                     .map_err(|e| RenderError::Present(e.to_string()))?;
                 self.frames.lock().unwrap().push(Presentation {
                     monitor: monitor.to_string(),
-                    width,
-                    height,
                     pixels: bytes,
                 });
                 Ok(())
@@ -276,9 +268,8 @@ fn wait_prepared(engine: &Engine, output: &str, sequence_id: u64) {
             .map(|h| {
                 let out = locks::lock(&h);
                 out.pending
-                    .get(&sequence_id)
-                    .map(|p| p.prepared.is_some())
-                    .unwrap_or(true)
+                    .as_ref()
+                    .is_none_or(|p| p.request.sequence_id != sequence_id || p.prepared.is_some())
             })
             .unwrap_or(true);
         if ready {
@@ -340,20 +331,6 @@ fn final_rgb(backend: &RecordingBackend, monitor: &str) -> [u8; 3] {
     let p = backend.last(monitor).expect("a presented frame");
     // Engine order is B,G,R,A.
     [p.pixels[2], p.pixels[1], p.pixels[0]]
-}
-
-fn count_started_for(events: &[EngineEvent], output: &str) -> Vec<u64> {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            EngineEvent::TransitionStarted {
-                sequence_id,
-                output_id,
-                ..
-            } if output_id == output => Some(*sequence_id),
-            _ => None,
-        })
-        .collect()
 }
 
 mod concurrency;

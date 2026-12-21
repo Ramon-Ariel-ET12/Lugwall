@@ -8,15 +8,14 @@ impl Engine {
         let (referenced, existing, completed_path) = {
             let out = locks::lock(handle);
             let mut referenced = BTreeSet::<String>::new();
-            for t in &out.active {
-                if !matches!(t.state, TransitionState::Created | TransitionState::Running) {
-                    continue;
-                }
-                if t.source.animated && !t.source.path.is_empty() {
-                    referenced.insert(t.source.path.clone());
-                }
-                if t.destination.animated && !t.destination.path.is_empty() {
-                    referenced.insert(t.destination.path.clone());
+            if let Some(t) = &out.active {
+                if matches!(t.state, TransitionState::Created | TransitionState::Running) {
+                    if t.source.animated && !t.source.path.is_empty() {
+                        referenced.insert(t.source.path.clone());
+                    }
+                    if t.destination.animated && !t.destination.path.is_empty() {
+                        referenced.insert(t.destination.path.clone());
+                    }
                 }
             }
             if let Some(layer) = &out.completed_top {
@@ -261,7 +260,7 @@ impl Engine {
             {
                 let mut out = locks::lock(handle);
                 out.live_frames.insert(path.clone(), Arc::clone(&frame));
-                for t in &mut out.active {
+                if let Some(t) = out.active.as_mut() {
                     if t.source.animated && t.source.path == path {
                         t.source.frame = Some(Arc::clone(&frame));
                     }
@@ -307,63 +306,49 @@ impl Engine {
             if let Some(retry) = out.retry_at {
                 consider(retry);
             }
-            if !out.pending.is_empty() {
-                let head_ready = out
-                    .pending
-                    .values()
-                    .next()
-                    .is_some_and(|p| p.prepared.is_some());
-                if head_ready {
-                    consider(now);
-                }
+            if out
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.prepared.is_some())
+                && out.active.is_none()
+            {
+                consider(now);
             }
             let completed_seq = out
                 .completed_top
                 .as_ref()
                 .map(|c| c.sequence_id)
                 .unwrap_or(0);
-            let top_active_seq = out
-                .active
-                .iter()
-                .filter(|t| matches!(t.state, TransitionState::Created | TransitionState::Running))
-                .map(|t| t.sequence_id)
-                .max();
-            let visible_seq = top_active_seq.filter(|s| *s > completed_seq);
-            for t in &out.active {
-                if !matches!(t.state, TransitionState::Created | TransitionState::Running) {
-                    continue;
-                }
-                let occluded = out.active.iter().any(|x| {
-                    x.sequence_id > t.sequence_id
-                        && matches!(x.state, TransitionState::Created | TransitionState::Running)
-                }) || completed_seq > t.sequence_id;
-                if t.terminal_frame_rendered && occluded {
-                    consider(now);
-                }
-                if let Some(start) = t.started_at {
-                    let end = start + t.duration;
-                    let progress = t.progress_at(now);
-                    let final_due = progress >= 1.0 || t.duration.is_zero();
-                    let wants_present = Some(t.sequence_id) == visible_seq
-                        && (t.terminal_frame_rendered || (t.front.is_some() && !t.front_presented));
-                    if final_due && !t.terminal_frame_rendered {
-                        consider(now);
-                    } else if !final_due {
-                        consider(t.next_due.max(now));
-                    } else if end > now && !t.terminal_frame_rendered {
-                        consider(end);
-                    }
-                    if wants_present && out.retry_at.is_none() {
-                        consider(now);
-                    }
-                } else {
-                    if t.front.is_none() || (!t.duration.is_zero() && occluded) {
-                        consider(now);
-                    }
-                    let wants_present = Some(t.sequence_id) == visible_seq
-                        && (t.terminal_frame_rendered || (t.front.is_some() && !t.front_presented));
-                    if wants_present && out.retry_at.is_none() {
-                        consider(now);
+            if let Some(t) = &out.active {
+                if matches!(t.state, TransitionState::Created | TransitionState::Running) {
+                    let visible = t.sequence_id > completed_seq;
+                    if let Some(start) = t.started_at {
+                        let end = start + t.duration;
+                        let progress = t.progress_at(now);
+                        let final_due = progress >= 1.0 || t.duration.is_zero();
+                        let wants_present = visible
+                            && (t.terminal_frame_rendered
+                                || (t.front.is_some() && !t.front_presented));
+                        if final_due && !t.terminal_frame_rendered {
+                            consider(now);
+                        } else if !final_due {
+                            consider(t.next_due.max(now));
+                        } else if end > now && !t.terminal_frame_rendered {
+                            consider(end);
+                        }
+                        if wants_present && out.retry_at.is_none() {
+                            consider(now);
+                        }
+                    } else {
+                        if t.front.is_none() {
+                            consider(now);
+                        }
+                        let wants_present = visible
+                            && (t.terminal_frame_rendered
+                                || (t.front.is_some() && !t.front_presented));
+                        if wants_present && out.retry_at.is_none() {
+                            consider(now);
+                        }
                     }
                 }
             }
@@ -391,11 +376,11 @@ impl Engine {
         };
         for (name, handle) in handles {
             let out = locks::lock(&handle);
-            prep_in_flight += out
-                .pending
-                .values()
-                .filter(|p| p.prepared.is_none())
-                .count();
+            prep_in_flight += usize::from(
+                out.pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.prepared.is_none()),
+            );
             let mut active_transitions = out
                 .active
                 .iter()
@@ -465,7 +450,7 @@ impl Engine {
                 OutputDiagnostics {
                     output_id: out.output_id.clone(),
                     active_transitions,
-                    pending_transitions: out.pending.len(),
+                    pending_transitions: usize::from(out.pending.is_some()),
                     last_received_sequence: out.last_received_sequence,
                     last_activated_sequence: out.last_activated_sequence,
                     last_completed_sequence: out.last_completed_sequence,
@@ -495,15 +480,11 @@ impl Engine {
                     playback_frames_dropped,
                     playback_errors,
                     active_peak: out.active_peak,
-                    active_render_targets: out
-                        .active
-                        .iter()
-                        .map(|t| {
-                            usize::from(t.front.is_some())
-                                + usize::from(t.scratch.is_some())
-                                + usize::from(t.recycle.is_some())
-                        })
-                        .sum(),
+                    active_render_targets: out.active.as_ref().map_or(0, |t| {
+                        usize::from(t.front.is_some())
+                            + usize::from(t.scratch.is_some())
+                            + usize::from(t.recycle.is_some())
+                    }),
                     active_frame_bytes: out.active_reserved_bytes(),
                     pending_prepared_bytes: out.pending_prepared_bytes,
                     pending_prep_reserved_bytes: out.pending_prep_scheduled_bytes,

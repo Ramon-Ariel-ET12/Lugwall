@@ -63,9 +63,49 @@ impl Engine {
         self.submit_request(request)
     }
 
-    /// Queue one paint request. Media preparation starts immediately on a
-    /// bounded worker; admission happens in sequence order inside
-    /// [`Engine::step_presentations`].
+    /// Record one superseded active transition as discarded, releasing all its
+    /// frames/renderer state immediately after the caller drops it.
+    pub(crate) fn record_discarded_transition(
+        &self,
+        t: &ActiveTransition,
+        reason: &str,
+        events: &mut Vec<EngineEvent>,
+    ) {
+        debug_log(&format!(
+            "transition: discarded seq={} output={} dst_ws={:?} dst={} reason={reason} kind={:?}",
+            t.sequence_id, t.output_id, t.destination.workspace, t.destination.path, t.request_kind,
+        ));
+        self.record_result(RequestResult {
+            sequence_id: t.sequence_id,
+            output_id: t.output_id.clone(),
+            workspace: t.destination.workspace.clone(),
+            workspace_id: t.destination.workspace_id,
+            path: t.destination.path.clone(),
+            state: RequestState::Discarded,
+            outcome: None,
+            error: Some(reason.to_string()),
+            kind: t.request_kind,
+        });
+        events.push(EngineEvent::TransitionDiscarded {
+            sequence_id: t.sequence_id,
+            output_id: t.output_id.clone(),
+            destination_workspace: t.destination.workspace.clone(),
+            destination_workspace_id: t.destination.workspace_id,
+            destination_path: t.destination.path.clone(),
+            reason: reason.to_string(),
+        });
+        events.push(EngineEvent::TransitionReleased {
+            sequence_id: t.sequence_id,
+            output_id: t.output_id.clone(),
+        });
+        let mut counters = locks::lock(&self.counters);
+        counters.discarded_transitions += 1;
+        counters.released_transitions += 1;
+    }
+
+    /// Queue one paint request. Latest-request-wins per output: any older
+    /// pending request or active transition on the same output is discarded
+    /// immediately so only one transition ever computes/render frames there.
     pub fn submit_request(&self, mut request: PaintRequest) -> Result<u64, EngineError> {
         if self.is_stopping() {
             return Err(EngineError::Stopping);
@@ -84,9 +124,8 @@ impl Engine {
         if is_animated(&request.path) && !self.player.available() {
             return Err(EngineError::Player(player::PlayerError::Missing));
         }
-        // Allocate and insert under one lock: allocating a sequence and then
-        // inserting it later let a fast concurrent submitter take a higher
-        // sequence first, turning the earlier request into a stale regression.
+        // Allocate and insert under one lock so concurrent submitters cannot
+        // regress the per-output sequence.
         let _submit = locks::lock(&self.submit_lock);
         request.sequence_id = self.reserve_sequence(request.sequence_id);
         if request.workspace_id.is_none() {
@@ -95,16 +134,14 @@ impl Engine {
                 .as_deref()
                 .and_then(|ws| ws.parse::<i32>().ok());
         }
-        // Per-output ordered admission: in addition to the global monotonic
-        // sequence, reject regressions for this output.
         let handle = self.output_handle(&request.output_id);
         let sequence_id = request.sequence_id;
         let output_id = request.output_id.clone();
         let received_at = request.received_at.unwrap_or_else(Instant::now);
-        // Every request prepares its media asynchronously; there is no
-        // persistent full-frame cache to short-circuit or retain. A decoder
-        // for an outgoing animated layer stays alive until no active transition
-        // or completed top layer references it (reconcile_playback stops it).
+
+        let old_pending: Option<PendingRequest>;
+        let mut discarded: Option<ActiveTransition> = None;
+        let mut dropped_presenting = false;
         {
             let mut out = locks::lock(&handle);
             if sequence_id <= out.last_received_sequence {
@@ -118,42 +155,125 @@ impl Engine {
                         .unwrap_or(0),
                 });
             }
-            if out.pending.len() >= MAX_PENDING_REQUESTS_PER_OUTPUT {
-                drop(out);
-                locks::lock(&self.counters).overload_events += 1;
-                return Err(EngineError::Overloaded(format!(
-                    "pending request limit {MAX_PENDING_REQUESTS_PER_OUTPUT} reached on {output_id}"
-                )));
+
+            // A newer request replaces not-yet-started preparation instead of
+            // queuing behind it.
+            old_pending = out.take_pending();
+
+            if let Some(t) = out.active.take() {
+                if t.request_kind == RequestKind::Preview {
+                    // A preview is never committed or used as the next source.
+                    out.latest_destination =
+                        out.completed_top.as_ref().map(|c| c.snapshot.metadata());
+                    if (t.presented_frames > 0 || t.front_presented || t.started_at.is_some())
+                        && out.completed_top.is_some()
+                    {
+                        out.needs_fallback_present = true;
+                    }
+                    out.requested_workspace = out
+                        .completed_top
+                        .as_ref()
+                        .and_then(|c| c.snapshot.workspace.clone());
+                } else {
+                    // Keep the accepted destination (and its already fitted
+                    // frame when available) as the source of the replacement
+                    // transition, so rapid switches do not re-decode history.
+                    let frame = if t.front_presented {
+                        t.front
+                            .clone()
+                            .or_else(|| t.destination.frame.clone())
+                            .or_else(|| t.source.frame.clone())
+                    } else {
+                        t.destination
+                            .frame
+                            .clone()
+                            .or_else(|| t.front.clone())
+                            .or_else(|| t.source.frame.clone())
+                    };
+                    let mut snapshot = t.destination.metadata();
+                    snapshot.frame = frame;
+                    out.latest_destination = Some(t.destination.metadata());
+                    out.superseded_source = Some(SupersededSource {
+                        sequence_id: t.sequence_id,
+                        snapshot,
+                        kind: t.request_kind,
+                    });
+                }
+                out.presenting = None;
+                out.retry_at = None;
+                out.stall_since = None;
+                discarded = Some(t);
+            } else if let Some(presenting) = out.presenting.clone() {
+                // The paint thread has an older transition taken out for
+                // synchronous render/presentation. Remember its destination as
+                // source; the paint thread drops it when it sees the newer
+                // sequence.
+                dropped_presenting = true;
+                if presenting.request_kind != RequestKind::Preview
+                    && out.superseded_source.is_none()
+                {
+                    if let Some(snapshot) = out.latest_destination.clone() {
+                        out.superseded_source = Some(SupersededSource {
+                            sequence_id: presenting.sequence_id,
+                            snapshot,
+                            kind: presenting.request_kind,
+                        });
+                    }
+                }
             }
+
             out.last_received_sequence = sequence_id;
             if request.kind == RequestKind::Workspace || request.kind == RequestKind::Set {
                 out.requested_workspace = request.workspace.clone();
             }
-            let pending_count = out.pending.len() + 1;
-            out.pending.insert(
-                sequence_id,
-                PendingRequest {
-                    request: request.clone(),
-                    prepared: None,
-                    prep_scheduled: false,
-                    prep_bytes: 0,
-                    prepared_bytes: 0,
-                    deferred_hint: 0,
-                    received_at,
-                    prep_started_at: None,
-                    prep_finished_at: None,
-                    prep_duration: None,
-                },
-            );
-            drop(out);
+            out.pending = Some(PendingRequest {
+                request: request.clone(),
+                prepared: None,
+                prep_scheduled: false,
+                prep_bytes: 0,
+                prepared_bytes: 0,
+                received_at,
+                prep_started_at: None,
+                prep_finished_at: None,
+                prep_duration: None,
+            });
+            out.pending_prepared_bytes = 0;
+            out.pending_prep_scheduled_bytes = 0;
             let mut counters = locks::lock(&self.counters);
-            counters.max_pending_requests = counters.max_pending_requests.max(pending_count);
+            counters.max_pending_requests = counters.max_pending_requests.max(1);
         }
+
+        let mut queued_events = Vec::new();
+        if let Some(old) = old_pending {
+            // Pending requests never started a transition; release any decoded
+            // media and unblock waiters with an explicit discarded result.
+            let state = RequestState::Discarded;
+            self.record_result(RequestResult {
+                sequence_id: old.request.sequence_id,
+                output_id: old.request.output_id.clone(),
+                workspace: old.request.workspace.clone(),
+                workspace_id: old.request.workspace_id,
+                path: old.request.path.clone(),
+                state,
+                outcome: None,
+                error: Some("superseded by newer request".into()),
+                kind: old.request.kind,
+            });
+        }
+        if let Some(t) = discarded {
+            self.record_discarded_transition(&t, "superseded by newer request", &mut queued_events);
+        }
+        if !queued_events.is_empty() || dropped_presenting {
+            locks::lock(&self.queued_events).extend(queued_events);
+        }
+
         if let Err((failed_seq, err)) = self.schedule_pending_preps(&handle) {
             if failed_seq == sequence_id {
                 if let Some(handle) = self.get_output_handle(&output_id) {
                     let mut out = locks::lock(&handle);
-                    out.remove_pending(sequence_id);
+                    out.take_pending();
+                    out.pending_prepared_bytes = 0;
+                    out.pending_prep_scheduled_bytes = 0;
                 }
                 locks::lock(&self.counters).overload_events += 1;
                 return Err(EngineError::Overloaded(err));

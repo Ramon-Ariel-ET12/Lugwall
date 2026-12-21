@@ -67,8 +67,8 @@ class WorkspaceController:
 
         Using one `hyprctl --batch` invocation removes per-call process latency
         so the daemon receives more than 10 workspace events faster than a
-        typical transition duration, exercising concurrent transitions and
-        oldest-active eviction rather than sparse sequential switches.
+        typical transition duration, exercising latest-request-wins supersession
+        rather than sparse sequential switches.
         """
         if not workspaces:
             return

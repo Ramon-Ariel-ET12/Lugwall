@@ -66,8 +66,10 @@ impl Engine {
         for (name, handle) in removed {
             let (pending, active, playing, output_id) = {
                 let mut out = locks::lock(&handle);
-                let pending = out.clear_pending();
-                let active: Vec<ActiveTransition> = std::mem::take(&mut out.active);
+                let pending = out.take_pending();
+                let active: Option<ActiveTransition> = out.active.take();
+                out.presenting = None;
+                out.superseded_source = None;
                 out.incomplete = true;
                 out.live_frames.clear();
                 out.live_pending_present = false;
@@ -80,7 +82,7 @@ impl Engine {
                     out.output_id.clone(),
                 )
             };
-            for p in pending {
+            if let Some(p) = pending {
                 locks::lock(&self.counters).failed_requests += 1;
                 self.record_result(RequestResult {
                     sequence_id: p.request.sequence_id,
@@ -94,7 +96,7 @@ impl Engine {
                     kind: p.request.kind,
                 });
             }
-            for t in active {
+            if let Some(t) = active {
                 locks::lock(&self.counters).failed_transitions += 1;
                 locks::lock(&self.counters).released_transitions += 1;
                 self.record_result(RequestResult {

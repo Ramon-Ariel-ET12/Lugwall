@@ -17,7 +17,7 @@ contract in `lugwall-core`.
 |---|---|
 | `lugwall-core` | The `config.toml` structures, XDG locations, shared render contract (`Effect`, `Easing`, `Direction`, `TransitionSpec`, frame limits), media hints and `MediaKind`. No engine logic. |
 | `lugwall-cpu` | CPU pixel backend: cover-fit scaling and per-effect transition rendering (`Transition`). `lugwall-wallpaper` adapts it as `FrameRenderer::Cpu`. |
-| `lugwall-wallpaper` | Per-monitor and per-workspace assignments, native FFmpeg media probing/first frames/posters, bounded native decoder sessions (GIF/video loops, immutable timestamped frames), asynchronous preparation, concurrent transition composition, the Hyprland workspace watcher, and presentation behind `SurfaceBackend` (live layer-shell with `wl_shm` and DMA-BUF paths, or `NullBackend` when there is no compositor). |
+| `lugwall-wallpaper` | Per-monitor and per-workspace assignments, native FFmpeg media probing/first frames/posters, bounded native decoder sessions (GIF/video loops, immutable timestamped frames), asynchronous preparation, latest-wins transitions, the Hyprland workspace watcher, and presentation behind `SurfaceBackend` (live layer-shell with `wl_shm` and DMA-BUF paths, or `NullBackend` when there is no compositor). |
 | `lugwall-gpu` | Optional Vulkan backend (`ash`, dynamically loaded) used when the `gpu` feature is enabled: device/format probing, GPU textures, cover-fit scaling shaders, transition and blur shaders using the shared core contract, texture readback and DMA-BUF export with DRM format modifiers. All Vulkan `unsafe` is isolated here behind RAII types; it has no Wayland dependency. |
 | `lugwall-colors` | Color extraction from an image/GIF/video first frame, palette generation (dark + light assignments, 16-slot base16 companion), the JSON palette document, the content-addressed palette cache, and the template engine: compile, render, write, hooks, plus the user/system template catalog (`seed`, `restore`, fallback). |
 | `lugwall` | The application layer. It owns the workflow (wallpaper → palette → JSON → templates), the JSON-RPC daemon, the durable state file and the CLI. It is the only crate that links both engines. |
@@ -27,25 +27,18 @@ contract in `lugwall-core`.
 **Wallpaper engine.** It answers one question: *which image is on screen on this
 output, and what does it look like*. Assignments live in one TOML file per
 monitor under the wallpapers directory. Workspace events are captured as
-immutable sequence-tagged snapshots at ingestion; per output, requests are
-admitted in event order even when asynchronous media preparation completes out
-of order. Started transitions have independent elapsed clocks, immutable
-source/destination snapshots and explicit
-`Created → Running → Completed|Discarded|Failed → Released` lifecycles.
-Workspace changes never cancel previously started transitions and transitions
-never wait in a FIFO animation queue. A global concurrency guard allows 10
-active transitions by default: at the limit the oldest active transition is
-discarded immediately and the new one starts. Media preparation is separately
-bounded (64 in-flight requests per output, 48 MiB prepared-media budget). A
-deterministic
-per-output compositor orders full-screen opaque layers by sequence id, presents
-one coherent frame per available Wayland frame callback, and keeps the newest
-completed destination authoritative so a late older completion cannot overwrite
-it. Every due transition renders its own frames independently, including
-occluded layers; each still renders its terminal frame before release, and
-diagnostics distinguish rendered, composited and occluded frames. Preparation
-runs off the paint thread in a bounded worker pool (four workers and byte-bounded
-pending preparation; full frames are never cached between requests). Stills
+immutable sequence-tagged snapshots at ingestion. Each output has at most one
+pending request and one active transition: a newer request supersedes older
+pending preparation and any active transition on that output, discarding it
+immediately and releasing its frames, render targets and stale decoder
+references. Transitions have explicit
+`Created → Running → Completed|Discarded|Failed → Released` lifecycles,
+independent elapsed clocks per output and no FIFO animation queue. Only the
+current transition renders frames; source/destination fitted frames may be
+reused across consecutive requests. One presentation owner per output presents at
+most one coherent frame per available Wayland frame callback. Preparation runs
+off the paint thread in a bounded worker pool; superseded preparation jobs are
+skipped and full frames are never cached between transitions. Stills
 decode through the `image` crate; GIF/video wallpapers are decoded natively with
 lazily loaded FFmpeg (native MP4/MOV/M4V demuxer; `libavformat` only for other
 containers) by paced per-`(monitor, path)` threads that keep one BGRA frame live
@@ -108,8 +101,8 @@ Inside the daemon, a dedicated paint thread owns the engine's single
 presentation loop, while a separate worker handles RPC jobs and palette/template
 chains and a theme-sync thread updates colors for the focused monitor's latest
 committed workspace. A dedicated switch thread drains the watcher mailbox and
-submits workspace requests with atomic sequence allocation; concurrent
-workspace transitions run under the global concurrency guard. Theme notices are
+submits workspace requests with atomic sequence allocation; latest-request-wins
+supersedes older pending/active transitions per output. Theme notices are
 coalesced latest-wins and an obsolete palette generation is never published; the
 global `palette.json` follows the focused monitor. Concurrent explicit
 `wallpaper.set` requests coalesce when queued, and a slow palette render or hook

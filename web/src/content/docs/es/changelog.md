@@ -76,46 +76,45 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   sola vez en `lugwall-core::render` para ambos backends CPU y GPU.
 - Pruebas con fixtures GIF/MP4 reales para sondeo nativo, generación de primer
   fotograma/póster, transiciones con medios en vivo, cambios rápidos con medios
-  animados, reproducción concurrente multimonitor y ciclo de vida por referencias
-  del decodificador; la suite determinista A–H existente sigue en verde.
-- Motor de transiciones concurrente: resolución ordenada de peticiones de
-  espacio, relojes independientes por tiempo transcurrido e instantáneas
-  inmutables de origen/destino, con una guarda global de concurrencia de 10
-transiciones activas por defecto (en el límite se descarta de inmediato la
-transición activa más antigua, nunca se encola en un planificador FIFO). Los
-ciclos son explícitos `Created → Running → Completed|Discarded|Failed →
-Released` (`Failed` solo por apagado, retirada de salida, fallo del renderer o
-estancamiento de 5 s; `Discarded` por descarte de la guarda de concurrencia). Un
-compositor determinista de capas opacas presenta un único fotograma coherente por
-salida e impide que transiciones antiguas sobrescriban destinos nuevos.
+  animados y ciclo de vida por referencias del decodificador; pruebas
+  deterministas cubren última petición ganadora, aislamiento multimonitor y
+  estrés de transiciones.
+- Ciclo de transición con última petición ganadora: cada salida conserva como
+  máximo una petición pendiente y una transición activa; un pintado más reciente
+  sustituye la preparación pendiente anterior y la transición activa en esa
+  salida, descarta de inmediato sus fotogramas/render/referencias de reproducción
+  y empieza cuando los medios están listos. Los ciclos son explícitos `Created →
+  Running → Completed|Discarded|Failed → Released` (`Failed` solo por apagado,
+  retirada de salida, fallo del renderer o estancamiento de 5 s; `Discarded` para
+  transiciones o preparación sustituidas).
 - Diagnóstico aditivo `status.runtime`: contadores de secuencia por salida,
   recuentos activos/pendientes, espacio/fondo/secuencia presentados, estado de
   la llamada de fotograma, rutas de reproducción/contadores de fotogramas,
   objetivos de render activos y diagnóstico de bytes, contadores de ciclo de
   vida y datos de progreso/identidad/intervalos por transición.
-- Preparación asíncrona acotada (`PrepService`, cuatro trabajadores, cola de 128,
-  canal de resultados acotado) con resultados etiquetados con su identidad y
-  preparación pendiente presupuestada en bytes (48 MiB) fuera del hilo de
-  pintado. Los fotogramas a resolución completa no se guardan entre peticiones:
-  las instantáneas completadas conservan solo metadatos, los búferes de
-  transiciones activas se acotan con la guarda global de 10 transiciones y cada
-  transición reutiliza un objetivo a resolución completa tras presentar. Los
-  cambios consecutivos al mismo origen o destino comparten fotogramas inmutables
-  ya ajustados en lugar de volver a copiarlos.
+- Preparación asíncrona acotada (`PrepService`, dos trabajadores, cola de 128,
+  canal de resultados acotado) con resultados etiquetados con su identidad fuera
+  del hilo de pintado; los trabajos en cola sustituidos se omiten en lugar de
+  decodificarse. Los fotogramas a resolución completa no se guardan entre
+  peticiones: las instantáneas completadas conservan solo metadatos, hay como
+  máximo una transición activa por salida, cada transición reutiliza un objetivo
+  a resolución completa tras presentar y los cambios consecutivos al mismo
+  origen/destino comparten fotogramas inmutables ya ajustados en lugar de
+  volver a copiarlos.
 - Ritmo por salida con llamadas de fotograma Wayland y respaldo de 50 ms, además
   de adquisición no bloqueante de ranuras SHM/DMA-BUF con reintento explícito de
   2 ms; el ciclo de medios nativos se separa de las transiciones, con sesiones
   decodificadoras vivas mientras una transición activa referencia la ruta y
   reciclado de hilos fuera del hilo de pintado.
-- Pruebas deterministas obligatorias: 4→3→4, recorrido rápido, relojes
-  independientes, preparación inversa, alternancia repetida, transiciones
-  solapadas estático/dinámico/dinámico-a-dinámico, aislamiento multimonitor,
-  descarte de la transición activa más antigua por el límite global, preservación
-  del progreso de las supervivientes, estrés con contrapresión y una prueba de
-  extremo a extremo de espacios rápidos con el demonio real. La ráfaga mixta
-  rápida de la auditoría de producción también envía más de 10 peticiones e
-  informa los contadores de activas máximas, completadas, descartadas, liberadas
-  y fallidas.
+- Pruebas deterministas obligatorias de transiciones: finalización simple,
+  recorrido rápido con última petición ganadora, sustitución durante una
+  presentación lenta, preparación bloqueada que no bloquea la petición más
+  reciente, salidas independientes, medios estático/dinámico/dinámico-a-dinámico,
+  cambios de animación en ejecución, tiempos con contrapresión/retraso, estrés
+  en varias salidas y una prueba de extremo a extremo de espacios rápidos con el
+  demonio real. La ráfaga mixta rápida de la auditoría de producción envía 14
+  peticiones e informa el máximo de activas (como máximo una por salida),
+  completadas, descartadas, liberadas y fallidas.
 
 - Método IPC `wallpaper.set_batch` para el conjunto de espacios de un solo
   monitor: valida de antemano el monitor, espacios únicos y todas las rutas,
@@ -185,17 +184,16 @@ salida e impide que transiciones antiguas sobrescriban destinos nuevos.
 
 ### Cambiado
 
-- Los cambios de espacio ya no cancelan transiciones iniciadas ni esperan en
-  una cola FIFO de animación: cada cambio de espacio aceptado inicia su propia
-  transición concurrente en cuanto sus medios están listos, y las
-  supervivientes conservan su progreso independiente al empezar una nueva. Una
-  guarda global de recursos mantiene como máximo 10 transiciones activas por
-  defecto; en el límite descarta de inmediato la transición activa más antigua,
-  libera sus fotogramas/referencias de render y reproducción, y empieza la nueva.
-  Los contadores de activas/completadas/descartadas/liberadas/fallidas se exponen
-  en `status.runtime.counters`. La asignación de secuencia y la inserción de
-  pendientes siguen serializadas y el observador de Hyprland encola los cambios
-  en su hilo de procesamiento dedicado.
+- Las transiciones vuelven a ser más simples con última petición ganadora por
+  salida en lugar de renderizar transiciones concurrentes ocluidas: una petición
+  nueva descarta de inmediato la preparación pendiente anterior y la transición
+  activa en esa salida, libera sus fotogramas/render/referencias de reproducción
+  y empieza cuando sus medios están listos. Las demás salidas siguen
+  independientes y no hay cola FIFO de animación ni composición de múltiples
+  capas. Los contadores de activas/completadas/descartadas/liberadas/fallidas se
+  exponen en `status.runtime.counters`. La asignación de secuencia y la
+  inserción de pendientes siguen serializadas y el observador de Hyprland encola
+  los cambios en su hilo de procesamiento dedicado.
 - `/docs` se reorganiza alrededor de contratos de características
   (transiciones, fondos, reproducción, paleta/temas, demonio/clientes,
   configuración, rendimiento y validación) en lugar de estructura de

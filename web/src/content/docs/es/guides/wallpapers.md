@@ -127,31 +127,28 @@ sustituido por la instantánea previa del compositor. Los repintados duplicados
 por eventos de un destino ya mostrado se omiten.
 :::
 
-### Transiciones concurrentes
+### Transiciones: gana la última petición
 
-Cada cambio de espacio aceptado inicia su propia transición en cuanto sus medios
-están listos. Los cambios de espacio no cancelan transiciones anteriores y una
-transición nueva nunca reinicia, congela ni modifica el progreso de otra ya en
-curso. Las transiciones no esperan en una cola FIFO de animación.
+Cada salida tiene como máximo una transición activa y una petición pendiente. Un
+cambio de fondo más reciente sustituye la preparación pendiente anterior y
+cualquier transición activa en la misma salida; el trabajo sustituido se
+descarta de inmediato y libera sus fotogramas, objetivos de render y estado de
+decodificador sin referencias. Las demás salidas conservan sus propias
+transiciones y progreso. No hay cola FIFO de animación ni renderizado concurrente
+de transiciones ocluidas.
 
-Por defecto hay como máximo **10 transiciones activas** globalmente. Cuando una
-transición recién preparada superaría el límite, se descarta la transición activa
-más antigua y la nueva empieza de inmediato; las demás transiciones activas
-conservan su progreso y terminan normalmente. Una transición descartada libera
-inmediatamente sus fotogramas, objetivos de render y estado de reproducción sin
-referencias. No existe una cola de transiciones sin límite.
-
-Varias transiciones activas en un monitor se componen de forma determinista: el
-destino aceptado más reciente es la capa opaca visible, las transiciones antiguas
-siguen avanzando de forma independiente pero nunca sobrescriben un destino más
-nuevo, y se presenta un único fotograma coherente por llamada de fotograma
-disponible del compositor. El fondo final del espacio y la paleta del monitor
-enfocado convergen al destino aceptado más reciente.
+La petición más reciente empieza en cuanto sus medios están listos y nunca
+reinicia ni congela una transición anterior porque esa transición ya fue
+descartada. Un único dueño de presentación por monitor renderiza y presenta un
+fotograma coherente por llamada de fotograma disponible del compositor. El fondo
+final del espacio y la paleta del monitor enfocado convergen al destino aceptado
+más reciente.
 
 `status.runtime.counters` registra `started_transitions`,
 `completed_transitions`, `discarded_transitions`, `failed_transitions`,
 `released_transitions` y `max_concurrent_transitions`; las transiciones activas
 se listan por salida en `status.runtime.outputs.<output>.active_transitions`.
+En reposo `started = completed + discarded + failed` y `released = started`.
 
 ## Aceleración por hardware
 
@@ -321,8 +318,8 @@ Consulta [Limitaciones](../../reference/limitations/).
 Los fondos GIF y de vídeo los decodifica nativamente Lugwall con las bibliotecas
 de FFmpeg; no se lanza ningún proceso reproductor externo. Un hilo decodificador
 acotado por `(monitor, ruta)` activo produce fotogramas inmutables con marca de
-tiempo, entra al mismo compositor concurrente de transiciones que las imágenes
-estáticas y repite en bucle al llegar al final. Los medios animados siguen
+tiempo, entra al mismo renderizador de transiciones que las imágenes estáticas
+y repite en bucle al llegar al final. Los medios animados siguen
 decodificándose mientras una transición activa los referencia como origen o
 destino, y se detienen al liberarse. La paleta muestrea un póster codificado
 nativamente (o la imagen estática). `lugwall status --json` informa

@@ -93,15 +93,15 @@ the daemon to apply a changed `graphics.backend`.
 `status.animation` (and the `wallpaper.transition` reply) expose the effective
 `transition`, `easing` and `duration_ms` plus the supported lists and defaults;
 Quickshell and other clients read these values instead of keeping a second
-copy. `status.runtime` is additive diagnostics for the concurrent transition
+copy. `status.runtime` is additive diagnostics for the latest-wins transition
 engine:
 
 ```json
 {
   "counters": {
     "started_transitions": 12,
-    "completed_transitions": 12,
-    "discarded_transitions": 0,
+    "completed_transitions": 8,
+    "discarded_transitions": 4,
     "failed_transitions": 0,
     "released_transitions": 12,
     "prepared_requests": 12,
@@ -109,10 +109,10 @@ engine:
     "stale_events": 0,
     "unmapped_events": 0,
     "overload_events": 0,
-    "max_concurrent_transitions": 10,
-    "max_pending_requests": 4,
+    "max_concurrent_transitions": 1,
+    "max_pending_requests": 1,
     "composited_frames": 84,
-    "occluded_frames": 42,
+    "occluded_frames": 0,
     "presented_frames": 84,
     "backpressure_retries": 0,
     "gpu_fallbacks": 0
@@ -237,23 +237,21 @@ backend), duration, progress, lifecycle state (`created`, `running`, `completed`
 rendered/composited/occluded/presented frame counts, terminal-frame state, next
  due time, frame-interval diagnostics and timing fields (`prep_duration_ms`,
 `event_to_first_visible_ms`, `admission_to_first_submit_ms`,
-`first_submit_to_present_ms`, `visible_duration_ms`). Occluded transitions render
-their own frames without presenting them. Counters let clients distinguish
-preparation failures, overloaded preparation and GPU fallbacks from active
-animation progress. `started_transitions` equals the sum of
-`completed_transitions`, `discarded_transitions` and `failed_transitions` once
-all work settles; `released_transitions` equals that terminal total. Workspace
-changes never cancel previously started transitions; up to 10 active
-transitions run globally by default, and exceeding the limit discards the oldest
-active transition immediately so the new one can start. Discarded transitions
+`first_submit_to_present_ms`, `visible_duration_ms`). There is at most one
+active transition per output; a newer request supersedes and discards older
+pending/active work immediately. Counters let clients distinguish preparation
+failures, overloaded preparation and GPU fallbacks from active animation
+progress. `started_transitions` equals the sum of `completed_transitions`,
+`discarded_transitions` and `failed_transitions` once all work settles;
+`released_transitions` equals that terminal total. Discarded transitions
 release their resources without counting as completed or failed.
 
-Workspace events are assigned monotonic sequence ids atomically at submission and
-admitted in that order per output even when preparation finishes out of order.
-A `4 → 3 → 4` burst runs concurrent transitions under the concurrency guard and
-settles on workspace 4's wallpaper; `wallpaper.changed`/`palette.changed` are
-published for the newest committed destination of the focused monitor, never for
-an older late completion or an unfocused monitor overwrite.
+Workspace events are assigned monotonic sequence ids atomically at submission;
+latest-request-wins processes the newest request per output and drops older
+pending/active transitions. A `4 → 3 → 4` burst settles on workspace 4's
+wallpaper; `wallpaper.changed`/`palette.changed` are published for the newest
+committed destination of the focused monitor, never for an older late
+completion or an unfocused monitor overwrite.
 
 `wallpaper.set` with `wallpaper_only` paints and assigns without generating a
 palette or rendering templates, and publishes no `palette.changed` /

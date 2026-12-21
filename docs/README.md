@@ -11,9 +11,9 @@ its comments; historical implementation notes belong in Git history.
 
 ## Features
 
-- [Transitions](features/transitions.md) — animation settings, concurrent
-  transition behavior, deterministic composition and the global concurrency
-  guard.
+- [Transitions](features/transitions.md) — animation settings,
+  latest-request-wins behavior, single presentation owner and resource
+  cleanup.
 - [Wallpapers](features/wallpapers.md) — per-monitor and per-workspace
   assignments, static/GIF/video media, previews and workspace following.
 - [Playback](features/playback.md) — native animated wallpaper decoding,

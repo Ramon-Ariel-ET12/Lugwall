@@ -148,11 +148,11 @@ class ReportTests(unittest.TestCase):
                         "rapid": {"rss_peak_kb": 40000, "samples": 2},
                         "rapid_counters": {
                             "requests": 14,
-                            "max_active": 10,
-                            "concurrency_limit": 10,
-                            "completed_delta": 10,
-                            "discarded_delta": 4,
-                            "released_delta": 14,
+                            "max_active": 1,
+                            "concurrency_limit": 1,
+                            "completed_delta": 1,
+                            "discarded_delta": 3,
+                            "released_delta": 4,
                             "failed_delta": 0,
                         },
                     },
@@ -170,8 +170,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Latest result: FAIL", markdown)
         self.assertIn("19.53 MiB", markdown)
         self.assertIn("too big", markdown)
-        self.assertIn("max active 10", markdown)
-        self.assertIn("discarded +4", markdown)
+        self.assertIn("max active 1", markdown)
+        self.assertIn("discarded +3", markdown)
         self.assertIn("Transition stress", markdown)
 
 

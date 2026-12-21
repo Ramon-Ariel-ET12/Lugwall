@@ -1,9 +1,8 @@
 //! Public request, event and diagnostic types for the transition engine.
 //!
-//! Workspace request ordering determines each request's immutable source and
-//! destination snapshots. Animation lifecycles are independent: concurrent
-//! transitions progress from their own clocks and may complete or be evicted
-//! without resetting another active transition.
+//! Each output owns at most one pending request and one active transition.
+//! Latest-request-wins discards superseded transitions immediately; other
+//! outputs keep independent animation lifecycles.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -16,7 +15,8 @@ use crate::transition::{Direction, Easing, Effect};
 
 /// Lifecycle of a transition. `Failed` is terminal and reserved for
 /// unrecoverable renderer/presentation failures and output removal/shutdown;
-/// `Discarded` is terminal and records eviction by the concurrency guard.
+/// `Discarded` is terminal and records a transition superseded by a newer
+/// request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionState {
@@ -181,8 +181,7 @@ pub enum EngineEvent {
         destination_path: String,
         error: String,
     },
-    /// The concurrency guard discarded the oldest active transition to make
-    /// room for a newer prepared transition. Its resources were released.
+    /// A newer request superseded this transition. Its resources were released.
     TransitionDiscarded {
         sequence_id: u64,
         output_id: String,

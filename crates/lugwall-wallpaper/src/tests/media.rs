@@ -54,25 +54,18 @@ fn static_static_static_dynamic_dynamic_dynamic_dynamic_static_transitions_overl
     let t0 = Instant::now();
     let mut events = Vec::new();
 
-    // static->static, static->dynamic and dynamic->dynamic start while the
-    // earlier transitions are still running; none resets another.
+    // Latest request wins for every media combination; only one transition
+    // computes at a time per output.
     submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 300, Easing::Linear);
     step_at(&eng, t0, 0, &mut events);
     submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 300, Easing::Linear);
     step_at(&eng, t0, 50, &mut events);
     advance(&eng, t0, 60, 100, 10, &mut events);
-    let before = eng
-        .active_transitions("DP-1")
-        .into_iter()
-        .find(|t| t.sequence_id == 1)
-        .unwrap();
     submit_ws(&eng, 3, "DP-1", 4, Effect::Slide, 300, Easing::Linear);
     step_at(&eng, t0, 100, &mut events);
     let active = eng.active_transitions("DP-1");
-    assert_eq!(active.len(), 3, "all media transitions must overlap");
-    let first = active.iter().find(|t| t.sequence_id == 1).unwrap();
-    assert_eq!(first.started_at_ms, before.started_at_ms);
-    assert_eq!(first.current_progress, before.current_progress);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].sequence_id, 3);
     let calls = player.calls.lock().unwrap().clone();
     assert!(calls.iter().any(|(_, p)| p.ends_with("three.gif")));
     assert!(calls.iter().any(|(_, p)| p.ends_with("four.mp4")));
@@ -80,8 +73,8 @@ fn static_static_static_dynamic_dynamic_dynamic_dynamic_static_transitions_overl
     advance(&eng, t0, 110, 600, 10, &mut events);
     let diag = eng.diagnostics();
     assert_eq!(diag.counters.failed_transitions, 0);
-    assert_eq!(diag.counters.completed_transitions, 3);
-    assert_eq!(diag.counters.discarded_transitions, 0);
+    assert_eq!(diag.counters.completed_transitions, 1);
+    assert_eq!(diag.counters.discarded_transitions, 2);
     assert_eq!(diag.counters.released_transitions, 3);
     assert!(eng.active_transitions("DP-1").is_empty());
     assert_eq!(final_rgb(&backend, "DP-1"), [200, 150, 30]);
@@ -107,7 +100,9 @@ fn static_static_static_dynamic_dynamic_dynamic_dynamic_static_transitions_overl
     step_at(&eng, t0, 760, &mut events);
     let diag = eng.diagnostics();
     assert_eq!(diag.counters.failed_transitions, 0);
-    assert_eq!(diag.counters.completed_transitions, 4);
+    assert_eq!(diag.counters.completed_transitions, 2);
+    assert_eq!(diag.counters.discarded_transitions, 2);
+    assert_eq!(diag.counters.released_transitions, 4);
     assert!(eng.active_transitions("DP-1").is_empty());
     assert!(diag.outputs["DP-1"].playback_paths.is_empty());
     assert!(player
@@ -337,7 +332,9 @@ fn native_media_rapid_switches_keep_every_transition_and_final_media() {
     assert_eq!(diag.counters.failed_transitions, 0);
     assert!(
         diag.counters.started_transitions
-            == diag.counters.completed_transitions + diag.counters.failed_transitions,
+            == diag.counters.completed_transitions
+                + diag.counters.discarded_transitions
+                + diag.counters.failed_transitions,
         "every admitted transition must reach a terminal state: {:?}",
         diag.counters
     );

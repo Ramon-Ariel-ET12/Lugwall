@@ -578,6 +578,7 @@ class AuditRunner:
             max_active = (status.get("runtime") or {}).get("counters", {}).get(
                 "max_concurrent_transitions"
             )
+            concurrency_limit = max(1, len(config.monitors))
             result.metrics["rapid_counters"] = {
                 "requests": len(burst),
                 "before": {"failed_transitions": failed_before[0], "failed_requests": failed_before[1]},
@@ -588,10 +589,10 @@ class AuditRunner:
                 "released_delta": deltas["released"],
                 "failed_delta": deltas["failed"],
                 "max_active": max_active,
-                "concurrency_limit": 10,
+                "concurrency_limit": concurrency_limit,
             }
             result.notes.append(
-                "Rapid mixed stress submits more than the global limit of 10 active transitions; the oldest active transition is discarded so survivors keep progressing independently."
+                "Rapid mixed stress submits 14 workspace requests; latest-request-wins keeps at most one active transition per output and discards superseded work."
             )
             self.check(
                 result,
@@ -625,16 +626,9 @@ class AuditRunner:
             )
             self.check(
                 result,
-                max_active is not None and int(max_active) <= 10,
+                max_active is not None and int(max_active) <= concurrency_limit,
                 "rapid_concurrency_bounded",
-                f"transition concurrency exceeded the global limit: max_active={max_active}",
-            )
-            self.check(
-                result,
-                deltas["discarded"] > 0 and max_active == 10,
-                "rapid_eviction_observed",
-                "rapid stress did not exercise the global transition limit: "
-                f"requests={len(burst)} max_active={max_active} discarded=+{deltas['discarded']}",
+                f"transition concurrency exceeded one active transition per output: max_active={max_active} limit={concurrency_limit}",
             )
             # Rapid burst cleanup back to static.
             cleanup = self._phase_window("mixed_after_rapid", min(3.0, max(1.0, float(self.args.idle_seconds) / 4)))

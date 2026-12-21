@@ -100,72 +100,60 @@ segundos al hilo de pintado (cubre el fence Vulkan de 5 s), después detiene los
 decodificadores de reproducción nativos y sella el hub de eventos con el último
 aviso `stopping`.
 
-## Espacios secuenciales, transiciones concurrentes
+## Gana la última petición por salida
 
 **Decisión.** Cada evento de espacio se captura al llegar como una instantánea
 inmutable con secuencia monótona, salida, id de espacio capturado e identidad de
-preparación. Por salida, la activación sigue el orden de secuencia de los eventos
-incluso si la preparación asíncrona termina en otro orden. Una vez admitida,
-cada transición tiene instantáneas inmutables de origen/destino, su propio reloj
-de tiempo transcurrido y un ciclo explícito `Created → Running →
-Completed|Discarded|Failed → Released`. Los cambios de espacio nunca cancelan
-transiciones ya iniciadas. Como máximo hay 10 transiciones activas globalmente
-por defecto; cuando una transición recién preparada superaría el límite, se
-descarta de inmediato la transición activa más antigua y empieza la nueva. La
-preparación de medios se acota aparte (64 peticiones en curso por salida y 24
-MiB de medios preparados).
+preparación. Cada salida tiene como máximo una petición pendiente y una transición
+activa. Una petición más reciente sustituye la preparación pendiente anterior y
+cualquier transición activa en esa salida, descartándola de inmediato y liberando
+sus fotogramas, objetivos de render y referencias de decodificador obsoletas.
+Las transiciones tienen ciclos explícitos `Created → Running →
+Completed|Discarded|Failed → Released` y un reloj de tiempo transcurrido; no hay
+cola FIFO de animación ni renderizado concurrente de capas ocluidas. Las demás
+salidas conservan transiciones y progreso independientes.
 
-**Por qué.** Los fallos reportados venían de acoplar el estado de animación a la
-petición de espacio más reciente: cambios rápidos se cancelaban entre sí, un hilo
-de pintado bloqueado serializaba trabajo ajeno y una consulta tardía del espacio
-activo podía sustituir la identidad de una ráfaga `4 → 3 → 4`. La resolución
-ordenada de peticiones y ciclos concurrentes independientes mantienen correcto
-el orden lógico mientras las animaciones se solapan. Los fallos de preparación
-conservan su identidad original y nunca pintan medios de otro espacio.
+**Por qué.** Visualmente el destino aceptado más reciente siempre gana, así que
+calcular transiciones antiguas ocluidas consumía CPU, GPU y memoria sin afectar
+ala pantalla final. La última petición ganadora simplifica la resolución de
+espacios, evita que animaciones sustituidas consuman recursos y hace los cambios
+rápidos más baratos y predecibles. Los fallos de preparación conservan su
+identidad original y nunca pintan medios de otro espacio.
 
 **Consecuencia.** Toda transición iniciada alcanza un estado terminal; en
 reposo, iniciadas es igual a completadas + descartadas + fallidas y liberadas es
-igual a ese total terminal. Varias animaciones avanzan cada tick sin esperarse;
-no hay planificador FIFO de animación ni cola de transiciones sin límite. La
-guarda libera de inmediato los recursos descartados y conserva los relojes de las
-transiciones supervivientes. La preparación usa un grupo de trabajadores acotado;
-sondear, decodificar el primer fotograma y generar pósteres nativos nunca corre
-en el hilo de pintado. El demonio tiene un hilo de pintado dedicado y otro de
-sincronización de tema, y el observador envía eventos directo al motor. Las
-reafirmaciones de corte se difieren hasta que la salida no tiene animaciones
-activas.
+igual a ese total terminal. Los trabajos pendientes sustituidos se omiten en vez
+de decodificarse y los recursos descartados se liberan de inmediato. La
+preparación usa un grupo de trabajadores acotado; sondear, decodificar el primer
+fotograma y generar pósteres nativos nunca corre en el hilo de pintado. El
+demonio tiene un hilo de pintado dedicado y otro de sincronización de tema, y el
+observador envía eventos directo al motor. Las reafirmaciones de corte se
+difieren hasta que la salida no tiene animaciones activas.
 
-## Un compositor de salida con capas opacas inmutables
+## Un dueño de presentación por salida
 
-**Decisión.** Un monitor tiene una superficie física de presentación y un solo
-compositor. Cada transición posee estado de render privado e instantáneas
-inmutables `Arc<Frame>` de origen y destino. Las capas se ordenan por secuencia;
-como todos los efectos actuales producen fotogramas opacos de pantalla completa,
-la capa de mayor secuencia es el fotograma compuesto visible y se presenta un
-único fotograma coherente por salida por llamada de fotograma disponible. Una
-transición nueva captura la instantánea inmutable del destino de la transición
-activada anteriormente (o de la imagen sembrada) como su origen.
-`completed_top` guarda el destino completado más reciente, de modo que una
-finalización antigua tardía no sobrescribe un fondo final más nuevo. Cada
-transición pendiente renderiza sus propios fotogramas de forma independiente en
-un objetivo privado, incluidas las capas ocluidas; el fotograma de mayor
-secuencia se selecciona para la composición, los fotogramas ocluidos se cuentan
-por separado y cada transición genera su fotograma terminal antes de liberarse.
+**Decisión.** Un monitor tiene una superficie física de presentación y un dueño
+de presentación. La transición activa posee estado de render privado e
+instantáneas inmutables `Arc<Frame>` de origen y destino; se presenta como máximo
+un fotograma coherente por salida y por llamada de fotograma disponible. Una
+transición nueva puede reutilizar el fotograma de destino sustituido o la imagen
+sembrada como origen y compartir fotogramas ya ajustados cuando se pide el mismo
+fondo de forma consecutiva. `completed_top` guarda el destino confirmado más
+reciente. Solo la transición activa renderiza fotogramas; no hay composición de
+múltiples capas ni renderizado de transiciones ocluidas.
 
-**Por qué.** Que muchas transiciones enviaran fotogramas completos a la misma
-superficie competiría por búferes y dejaría ganar un final antiguo. La
-composición opaca por capa superior es determinista, evita pases de mezcla
-múltiples por tick para los efectos actuales y conserva continuidad visual con la
-instantánea de origen. Los fotogramas con conteo de referencias y un objetivo
-privado por transición mantienen vivos CPU/GPU tras el desalojo de caché sin
-aliasing.
+**Por qué.** La última petición ganadora ya hace dominante el destino más
+reciente en pantalla, así que renderizar y componer transiciones antiguas solo
+gastaba cómputo y memoria. Una transición activa por salida es determinista,
+evita presentadores en competencia y carreras de búferes, y mantiene el
+renderizado simple conservando animaciones suaves e instantáneas inmutables.
 
 **Consecuencia.** La duración sigue siendo objetivo de línea temporal, no
 garantía de presentación física. Los fotogramas finales se reintentan con
 contrapresión hasta aceptarse o hasta que el límite de estancamiento de 5 s falle
-la transición; los intermedios pueden omitirse. Las instantáneas solo usan
-objetivos privados; los diagnósticos (`status.runtime`) exponen progreso, ciclo
-de vida, conteos e intervalos por salida y transición.
+la transición; la contrapresión nunca reinicia el reloj visible. Los
+diagnósticos (`status.runtime`) exponen progreso, ciclo de vida, conteos e
+intervalos por salida y transición activa.
 
 ## La memoria se acota por bytes y ciclo de vida
 
@@ -174,12 +162,12 @@ entre peticiones: las cachés `preloaded`/`frame_cache` desaparecen, las
 instantáneas completadas conservan solo metadatos, las imágenes fijas se
 decodifican con el crate `image` sin cargar FFmpeg y los medios animados guardan
 una miniatura de paleta de ≤160 px en la cadena de paleta mientras el póster
-completo sigue siendo el respaldo de píxeles. Los búferes de transiciones activas
-se acotan con la guarda global de concurrencia (10 transiciones activas por
-defecto; en el límite se descarta de inmediato la más antigua) y cada transición
-reutiliza un solo objetivo a resolución completa tras cada presentación; la
-preparación pendiente retiene como máximo `MAX_PENDING_PREPARED_BYTES_PER_OUTPUT =
-48 MiB`. El
+completo sigue siendo el respaldo de píxeles. Hay como máximo una transición
+activa por salida, así que sus búferes quedan acotados por ese ciclo de vida;
+cada transición reutiliza un objetivo a resolución completa tras cada
+presentación y los fotogramas ajustados de origen/destino pueden compartirse
+entre peticiones consecutivas mientras está viva. La preparación pendiente
+sustituida se omite y libera de inmediato. El
 remuestreador CPU es un pase por filas en streaming con una sola asignación de
 salida en lugar de un intermedio flotante de tamaño completo. FFmpeg nunca se
 enlaza en el ejecutable: el shim C lo abre con `dlopen` en la primera
@@ -192,9 +180,9 @@ vivo fuera del decodificador; los decodificadores siguen activos mientras el
 origen o destino de una transición activa referencia su ruta (así las
 transiciones animan con medios en vivo) y se detienen al liberarse la última
 referencia. Un hilo recolector acotado une los trabajadores detenidos, se evitan
-sesiones duplicadas por `(monitor, ruta)` y las transiciones terminales ocluidas
-antes de presentarse se liberan de inmediato en vez de retener su presupuesto de
-fotogramas. El demonio limita glibc a una arena y fija
+sesiones duplicadas por `(monitor, ruta)` y las transiciones sustituidas o
+fallidas liberan de inmediato sus referencias de decodificación. El demonio
+limita glibc a una arena y fija
 `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` en 256 KiB para que los búferes completos
 liberados se desmapeen en lugar de quedar retenidos en arenas por hilo; al
 cerrarse el último decodificador FFmpeg el shim descarta páginas de archivo
@@ -217,12 +205,9 @@ durante la decodificación inicial); tras visitar animación, volver a fondo fij
 y quedar inactivo baja a ≈7,7–9,1 MiB RSS con PSS/USS ≈5–6,3 MiB (objetivo
 <10 MiB). La reproducción continua de MP4 a 1080p se mantiene en ≈55–63 MiB RSS
 (objetivo <70 MiB), con las bibliotecas FFmpeg descargadas al pararse el último
-decodificador. Una ráfaga entre varias rutas animadas distintas puede alcanzar
-temporalmente mientras conviven sus referencias de decodificadores y
-transiciones, y vuelve por debajo de 10 MiB al liberarse; cuando se piden más de
-10 transiciones activas, la guarda global de concurrencia descarta la más
-antigua, liberando de inmediato sus fotogramas y referencias de decodificador
-mientras las supervivientes conservan su progreso. La ruta de respaldo GPU
+decodificador. El cambio rápido mantiene como máximo una transición activa por
+salida y omite la preparación sustituida, así que los picos transitorios quedan
+acotados por la transición actual y se liberan al ser sustituida. La ruta de respaldo GPU
 limpia todos los fotogramas GPU accesibles y el estado de presentación antes de
 cambiar a CPU, y `status.runtime` expone diagnósticos de bytes, reproducción por
 sesión y tiempos por transición. `live/` acota los grupos de búferes retirados y
@@ -280,8 +265,8 @@ las transiciones de Lugwall: el vídeo saliente podía detenerse durante un camb
 el póster y la paleta dependían de un comando `ffmpeg` externo y el estado de
 reproducción no pertenecía al ciclo de recursos del motor. La decodificación
 nativa permite que los fotogramas GIF/vídeo entren al mismo compositor
-concurrente de transiciones que las imágenes estáticas, mantiene los medios
-vivos mientras una transición los referencia y hace que los diagnósticos
+de transiciones que las imágenes estáticas, mantiene los medios vivos mientras
+una transición los referencia y hace que los diagnósticos
 informen fotogramas decodificados/presentados/descartados y errores del
 decodificador.
 
@@ -313,14 +298,14 @@ de arrancar el reloj. `FrameTransition::render` recibe cada tick los fotogramas
 inmutables actuales de origen/destino para que los medios en vivo actualicen la
 transición sin reiniciarla.
 
-**Por qué.** Añadir un efecto no debe duplicar admisión, cadencia, composición ni
-comportamiento Wayland. Mantener los relojes independientes del conteo de
-fotogramas hace que una transición ocluida o con contrapresión termine igualmente
-en su propia línea temporal.
+**Por qué.** Añadir un efecto no debe duplicar admisión, cadencia ni
+comportamiento Wayland. Mantener el reloj visible basado en tiempo transcurrido
+hace que la preparación o la contrapresión no acorten ni reinicien la animación.
 
-**Consecuencia.** El antiguo modelo de cancelación de pintado único y las épocas
-de generación desaparecen. `pacing::FrameScheduler` sigue siendo un ayudante puro
-de 60 Hz para pruebas/métricas, mientras el progreso en vivo se calcula con
+**Consecuencia.** Cada pintado aceptado tiene una transición activa por salida;
+la última petición ganadora descarta el trabajo sustituido antes de que pueda
+renderizar fotogramas obsoletos. `pacing::FrameScheduler` sigue siendo un ayudante
+puro de 60 Hz para pruebas/métricas, mientras el progreso en vivo se calcula con
 tiempo transcurrido; los duplicados se limitan a eventos consecutivos idénticos
 para la misma salida, y `duration_ms` no es garantía de presentación extremo a
 extremo.

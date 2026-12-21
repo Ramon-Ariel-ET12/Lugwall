@@ -102,8 +102,8 @@ ni red. Lo más destacado:
   recursos, contabilidad de asignaciones y actualización de transiciones en
   sitio) en un entorno sin cabecera.
 - `crates/lugwall-wallpaper/src/tests/{concurrency,lifecycle,media,memory}.rs`
-  cubren transiciones concurrentes deterministas, reproducción nativa de medios,
-  ciclo de vida y regresiones de presupuestos de bytes.
+  cubren transiciones deterministas con última petición ganadora, reproducción
+  nativa de medios, ciclo de vida y liberación de recursos.
 - `crates/lugwall/tests/integration.rs` y
   `crates/lugwall/tests/integration/{daemon,cli,workspace}.rs` ejercitan la
   cadena del demonio, el orden de IPC, la persistencia del estado y la CLI.

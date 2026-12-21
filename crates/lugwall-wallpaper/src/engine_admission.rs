@@ -16,39 +16,23 @@ impl Engine {
                 continue;
             };
             let mut out = locks::lock(&handle);
-            let is_head = out.pending.keys().next().copied() == Some(sequence_id);
-            let current_prepared = out.pending_prepared_bytes;
-            let mut scheduled_release = 0usize;
-            let mut prepared_add = 0usize;
             let mut matched = false;
-            if let Some(pending) = out.pending.get_mut(&sequence_id) {
-                if pending.request.path == path && pending.prepared.is_none() {
+            if let Some(pending) = out.pending.as_mut() {
+                if pending.request.sequence_id == sequence_id
+                    && pending.request.path == path
+                    && pending.prepared.is_none()
+                {
                     matched = true;
                     pending.prep_started_at = Some(prep_started_at);
                     pending.prep_finished_at = Some(prep_finished_at);
                     pending.prep_duration = Some(prep_duration);
-                    if pending.prep_scheduled {
-                        scheduled_release = pending.prep_bytes;
-                        pending.prep_scheduled = false;
-                        pending.prep_bytes = 0;
-                    }
+                    pending.prep_scheduled = false;
+                    pending.prep_bytes = 0;
                     match result {
                         Ok(media) => {
                             let bytes = prepared_bytes(&media);
-                            let fits = current_prepared.saturating_add(bytes)
-                                <= MAX_PENDING_PREPARED_BYTES_PER_OUTPUT;
-                            if fits || is_head || current_prepared == 0 {
-                                pending.prepared = Some(Ok(media));
-                                pending.prepared_bytes = bytes;
-                                pending.deferred_hint = 0;
-                                prepared_add = bytes;
-                            } else {
-                                // Hold the decoded size as a hint; the ordered
-                                // queue will retry when earlier prepared media
-                                // leaves the pending set.
-                                pending.prepared = None;
-                                pending.deferred_hint = bytes;
-                            }
+                            pending.prepared = Some(Ok(media));
+                            pending.prepared_bytes = bytes;
                         }
                         Err(error) => {
                             pending.prepared = Some(Err(error));
@@ -58,73 +42,57 @@ impl Engine {
                 }
             }
             if matched {
-                out.pending_prep_scheduled_bytes = out
-                    .pending_prep_scheduled_bytes
-                    .saturating_sub(scheduled_release);
-                out.pending_prepared_bytes = current_prepared.saturating_add(prepared_add);
+                out.pending_prep_scheduled_bytes = 0;
+                out.pending_prepared_bytes = out
+                    .pending
+                    .as_ref()
+                    .map_or(0, |pending| pending.prepared_bytes);
             }
         }
     }
 
-    /// Submit preparation jobs in sequence order while the pending prepared
-    /// media budget has room. A queue-full error is returned for the first job
-    /// that could not be reserved; the caller may ignore it and retry later.
+    /// Queue preparation for the single pending request on this output.
     pub(crate) fn schedule_pending_preps(
         &self,
         handle: &Arc<Mutex<OutputRuntime>>,
     ) -> Result<(), (u64, String)> {
-        let output_frame_bytes = {
-            let out = locks::lock(handle);
-            self.output_size(&out.output_id)
+        let job = {
+            let mut out = locks::lock(handle);
+            let output_frame_bytes = self
+                .output_size(&out.output_id)
                 .and_then(|(w, h)| decode::checked_frame_bytes(w, h).ok())
-                .unwrap_or(16 * 1024 * 1024)
-        };
-        let mut out = locks::lock(handle);
-        let output_id = out.output_id.clone();
-        let prepared = out.pending_prepared_bytes;
-        let mut scheduled = out.pending_prep_scheduled_bytes;
-        let mut jobs: Vec<(u64, PrepJob)> = Vec::new();
-        for (&seq, pending) in out.pending.iter_mut() {
+                .unwrap_or(16 * 1024 * 1024);
+            let output_id = out.output_id.clone();
+            let Some(pending) = out.pending.as_mut() else {
+                return Ok(());
+            };
             if pending.prepared.is_some() || pending.prep_scheduled {
-                continue;
-            }
-            let cost = pending.deferred_hint.max(output_frame_bytes).max(1);
-            let used = prepared.saturating_add(scheduled);
-            if used > 0 && used.saturating_add(cost) > MAX_PENDING_PREPARED_BYTES_PER_OUTPUT {
-                break;
+                return Ok(());
             }
             pending.prep_scheduled = true;
-            pending.prep_bytes = cost;
-            scheduled = scheduled.saturating_add(cost);
-            jobs.push((
-                seq,
-                PrepJob {
-                    sequence_id: seq,
-                    output_id: output_id.clone(),
-                    path: pending.request.path.clone(),
-                    poster_dir: self.poster_dir.clone(),
-                },
-            ));
-        }
-        out.pending_prep_scheduled_bytes = scheduled;
-        for (seq, job) in jobs {
-            if let Err(err) = self.prep.submit(job) {
-                let reserved = if let Some(pending) = out.pending.get_mut(&seq) {
-                    if pending.prep_scheduled {
-                        pending.prep_scheduled = false;
-                        let bytes = pending.prep_bytes;
-                        pending.prep_bytes = 0;
-                        bytes
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                out.pending_prep_scheduled_bytes =
-                    out.pending_prep_scheduled_bytes.saturating_sub(reserved);
-                return Err((seq, err));
+            pending.prep_bytes = output_frame_bytes.max(1);
+            let seq = pending.request.sequence_id;
+            let path = pending.request.path.clone();
+            let reserved = pending.prep_bytes;
+            out.pending_prep_scheduled_bytes = reserved;
+            PrepJob {
+                sequence_id: seq,
+                output_id,
+                path,
+                poster_dir: self.poster_dir.clone(),
             }
+        };
+        let sequence_id = job.sequence_id;
+        if let Err(err) = self.prep.submit(job) {
+            let mut out = locks::lock(handle);
+            if let Some(pending) = out.pending.as_mut() {
+                if pending.request.sequence_id == sequence_id {
+                    pending.prep_scheduled = false;
+                    pending.prep_bytes = 0;
+                }
+            }
+            out.pending_prep_scheduled_bytes = 0;
+            return Err((sequence_id, err));
         }
         Ok(())
     }
@@ -160,7 +128,6 @@ impl Engine {
             .ok_or_else(|| "preparer returned no image".to_string())
     }
 
-    /// Number of transitions currently active across every output.
     fn active_transition_count(&self) -> usize {
         let handles: Vec<Arc<Mutex<OutputRuntime>>> = {
             let outputs = locks::lock(&self.outputs);
@@ -168,190 +135,17 @@ impl Engine {
         };
         handles
             .iter()
-            .map(|handle| {
+            .filter(|handle| {
                 let out = locks::lock(handle);
-                out.active
-                    .iter()
-                    .filter(|t| {
-                        matches!(t.state, TransitionState::Created | TransitionState::Running)
-                    })
-                    .count()
+                out.active.as_ref().is_some_and(|t| {
+                    matches!(t.state, TransitionState::Created | TransitionState::Running)
+                })
             })
-            .sum()
+            .count()
     }
 
-    /// Discard the oldest active transition across all outputs so a newly
-    /// prepared transition can start immediately without a FIFO wait queue.
-    /// All frames, renderer state and playback references owned by the
-    /// discarded transition are dropped before this returns.
-    fn discard_oldest_active(&self, report: &mut StepReport) -> bool {
-        let oldest: Option<(String, Arc<Mutex<OutputRuntime>>, u64)> = {
-            let handles: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
-                let outputs = locks::lock(&self.outputs);
-                let mut list: Vec<(String, Arc<Mutex<OutputRuntime>>)> = outputs
-                    .iter()
-                    .map(|(name, handle)| (name.clone(), Arc::clone(handle)))
-                    .collect();
-                list.sort_by(|a, b| a.0.cmp(&b.0));
-                list
-            };
-            let mut oldest: Option<(String, Arc<Mutex<OutputRuntime>>, u64)> = None;
-            for (name, handle) in handles {
-                let out = locks::lock(&handle);
-                let candidate = out
-                    .active
-                    .iter()
-                    .filter(|t| {
-                        matches!(t.state, TransitionState::Created | TransitionState::Running)
-                    })
-                    .map(|t| t.sequence_id)
-                    .min();
-                if let Some(seq) = candidate {
-                    if oldest
-                        .as_ref()
-                        .map(|(_, _, seen)| seq < *seen)
-                        .unwrap_or(true)
-                    {
-                        oldest = Some((name, Arc::clone(&handle), seq));
-                    }
-                }
-            }
-            oldest
-        };
-        let Some((name, handle, sequence_id)) = oldest else {
-            return false;
-        };
-        let discarded = {
-            let mut out = locks::lock(&handle);
-            let Some(index) = out.active.iter().position(|t| t.sequence_id == sequence_id) else {
-                return false;
-            };
-            let t = out.active.remove(index);
-            if out
-                .presenting
-                .as_ref()
-                .is_some_and(|p| p.sequence_id == sequence_id)
-            {
-                out.presenting = None;
-            }
-            let newer_active = out.active.iter().any(|x| {
-                x.sequence_id > t.sequence_id
-                    && matches!(x.state, TransitionState::Created | TransitionState::Running)
-            });
-            let newer_completed = out
-                .completed_top
-                .as_ref()
-                .is_some_and(|c| c.sequence_id > t.sequence_id);
-            let was_presented =
-                t.presented_frames > 0 || t.started_at.is_some() || t.front_presented;
-            let mut fallback = false;
-            if t.request_kind != RequestKind::Preview {
-                let is_new_top = out
-                    .completed_top
-                    .as_ref()
-                    .map(|c| t.sequence_id > c.sequence_id)
-                    .unwrap_or(true);
-                if !newer_completed && is_new_top {
-                    // The workspace/assignment target was accepted; discarding
-                    // its animation must still leave that destination on screen.
-                    out.completed_top = Some(CompletedLayer {
-                        sequence_id: t.sequence_id,
-                        snapshot: t.destination.metadata(),
-                        kind: t.request_kind,
-                    });
-                    if !newer_active {
-                        fallback = true;
-                    }
-                } else if !newer_active && was_presented && out.completed_top.is_some() {
-                    fallback = true;
-                }
-            } else if !newer_active {
-                if out.completed_top.is_some() && (was_presented || t.front.is_some()) {
-                    fallback = true;
-                } else if out.completed_top.is_none() && was_presented {
-                    out.incomplete = true;
-                }
-            }
-            out.latest_destination = out
-                .active
-                .iter()
-                .max_by_key(|x| x.sequence_id)
-                .map(|x| x.destination.metadata())
-                .or_else(|| out.completed_top.as_ref().map(|c| c.snapshot.metadata()));
-            if fallback {
-                out.needs_fallback_present = true;
-            }
-            if t.request_kind == RequestKind::Preview {
-                // A discarded preview must not become the source snapshot for
-                // the next real transition on this output.
-                out.requested_workspace = out
-                    .completed_top
-                    .as_ref()
-                    .and_then(|c| c.snapshot.workspace.clone());
-            }
-            t
-        };
-        let reason = format!(
-            "discarded to make room for a newer transition (active limit {MAX_ACTIVE_TRANSITIONS})"
-        );
-        debug_log(&format!(
-            "transition: discarded seq={} output={} dst_ws={:?} dst={} reason={reason} kind={:?}",
-            discarded.sequence_id,
-            discarded.output_id,
-            discarded.destination.workspace,
-            discarded.destination.path,
-            discarded.request_kind,
-        ));
-        self.record_result(RequestResult {
-            sequence_id: discarded.sequence_id,
-            output_id: name.clone(),
-            workspace: discarded.destination.workspace.clone(),
-            workspace_id: discarded.destination.workspace_id,
-            path: discarded.destination.path.clone(),
-            state: RequestState::Discarded,
-            outcome: None,
-            error: Some(reason.clone()),
-            kind: discarded.request_kind,
-        });
-        report.events.push(EngineEvent::TransitionDiscarded {
-            sequence_id: discarded.sequence_id,
-            output_id: name.clone(),
-            destination_workspace: discarded.destination.workspace.clone(),
-            destination_workspace_id: discarded.destination.workspace_id,
-            destination_path: discarded.destination.path.clone(),
-            reason: reason.clone(),
-        });
-        report.events.push(EngineEvent::TransitionReleased {
-            sequence_id: discarded.sequence_id,
-            output_id: name,
-        });
-        {
-            let mut counters = locks::lock(&self.counters);
-            counters.discarded_transitions += 1;
-            counters.released_transitions += 1;
-        }
-        // Dropping the ActiveTransition here releases its immutable source and
-        // destination frames, front buffer, scratch/recycle targets and
-        // renderer job immediately. The following reconcile_playback pass stops
-        // decoder sessions that lost their last reference.
-        drop(discarded);
-        true
-    }
-
-    /// Enforce the global active-transition limit before admitting a prepared
-    /// request. At the limit the oldest active transition is evicted; the other
-    /// active transitions are untouched and keep their existing progress.
-    fn ensure_active_transition_capacity(&self, report: &mut StepReport) {
-        let limit = MAX_ACTIVE_TRANSITIONS.max(1);
-        while self.active_transition_count() >= limit {
-            if !self.discard_oldest_active(report) {
-                break;
-            }
-        }
-    }
-
-    /// Advance every active transition on every output and present one
-    /// coherent composed frame where one is due and the backend is ready.
+    /// Advance the active transition on every output and present one coherent
+    /// frame where one is due and the backend is ready.
     pub fn step_presentations(&self, now: Instant) -> StepReport {
         let _stepping = locks::lock(&self.stepping);
         if self.is_stopping() {
@@ -362,6 +156,9 @@ impl Engine {
         let mut now = self.step_timestamp(now);
         *locks::lock(&self.last_step) = now;
         let mut report = StepReport::default();
+        report
+            .events
+            .extend(std::mem::take(&mut *locks::lock(&self.queued_events)));
         let handles: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
             let outputs = locks::lock(&self.outputs);
             let mut list: Vec<(String, Arc<Mutex<OutputRuntime>>)> = outputs
@@ -382,19 +179,16 @@ impl Engine {
             self.advance_and_present(&name, &handle, now, &mut report);
             self.reconcile_playback(&name, &handle);
         }
-        // Aggregate counts.
         let mut active = 0usize;
         let mut pending = 0usize;
-        for (_, handle) in {
+        let handles: Vec<Arc<Mutex<OutputRuntime>>> = {
             let outputs = locks::lock(&self.outputs);
-            outputs
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect::<Vec<_>>()
-        } {
+            outputs.values().cloned().collect()
+        };
+        for handle in handles {
             let out = locks::lock(&handle);
-            active += out.active.len();
-            pending += out.pending.len();
+            active += usize::from(out.active.is_some());
+            pending += usize::from(out.pending.is_some());
         }
         report.active_transitions = active;
         report.pending_requests = pending;
@@ -412,13 +206,11 @@ impl Engine {
         loop {
             let ready = {
                 let out = locks::lock(handle);
-                let Some(head) = out.pending.values().next() else {
-                    break;
-                };
-                // Only media preparation gates admission. Once prepared there
-                // is no FIFO behind active transitions: the concurrency guard
-                // evicts the oldest active transition if necessary.
-                head.prepared.is_some()
+                out.active.is_none()
+                    && out
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.prepared.is_some())
             };
             if !ready {
                 break;
@@ -426,13 +218,13 @@ impl Engine {
             let admitted_at = self.step_timestamp(now);
             let (request, prepared, timing) = {
                 let mut out = locks::lock(handle);
-                let Some((&seq, _)) = out.pending.iter().next() else {
+                let Some(pending) = out.take_pending() else {
                     break;
                 };
-                let Some(pending) = out.remove_pending(seq) else {
+                let Some(prepared) = pending.prepared else {
+                    out.pending = Some(pending);
                     break;
                 };
-                let prepared = pending.prepared.expect("checked ready");
                 let timing = RequestTiming {
                     received_at: pending.received_at,
                     prep_started_at: pending.prep_started_at,
@@ -459,6 +251,28 @@ impl Engine {
                     continue;
                 }
             };
+            // A newer request may have arrived while frames were being built;
+            // latest-request-wins drops this stale transition before it starts.
+            let superseded_before_start = {
+                let out = locks::lock(handle);
+                out.last_received_sequence > request.sequence_id || out.active.is_some()
+            };
+            if superseded_before_start {
+                // The request never reached the started lifecycle, so it is
+                // discarded without incrementing transition lifecycle counters.
+                self.record_result(RequestResult {
+                    sequence_id: active.sequence_id,
+                    output_id: active.output_id.clone(),
+                    workspace: active.destination.workspace.clone(),
+                    workspace_id: active.destination.workspace_id,
+                    path: active.destination.path.clone(),
+                    state: RequestState::Discarded,
+                    outcome: None,
+                    error: Some("superseded before admission".into()),
+                    kind: active.request_kind,
+                });
+                continue;
+            }
             if request.persist_assignment {
                 if let Some(workspace) = &request.workspace {
                     if let Err(e) = locks::lock(&self.assignments).set(
@@ -499,17 +313,16 @@ impl Engine {
                 prep_duration: active.prep_duration,
             };
             let destination_snapshot = active.destination.metadata();
-            self.ensure_active_transition_capacity(report);
             {
                 let mut out = locks::lock(handle);
-                out.active.push(active);
-                out.active.sort_by_key(|t| t.sequence_id);
+                out.active = Some(active);
+                out.superseded_source = None;
                 out.last_activated_sequence = out.last_activated_sequence.max(request.sequence_id);
                 out.last_activated_workspace = request.workspace.clone();
                 out.last_activated_workspace_id = request.workspace_id;
                 out.last_activated_path = Some(request.path.clone());
                 out.latest_destination = Some(destination_snapshot);
-                out.active_peak = out.active_peak.max(out.active.len());
+                out.active_peak = out.active_peak.max(1);
             }
             {
                 let active_count = self.active_transition_count();
@@ -583,6 +396,26 @@ impl Engine {
             error,
             kind: request.kind,
         });
+        // If the failed request superseded a started transition, leave the
+        // previous accepted destination on screen instead of a stale
+        // intermediate frame.
+        if let Some(handle) = self.get_output_handle(&request.output_id) {
+            let mut out = locks::lock(&handle);
+            if out.active.is_none()
+                && out.pending.is_none()
+                && out.last_received_sequence == request.sequence_id
+            {
+                if let Some(source) = out.superseded_source.take() {
+                    out.completed_top = Some(CompletedLayer {
+                        sequence_id: source.sequence_id,
+                        snapshot: source.snapshot.metadata(),
+                        kind: source.kind,
+                    });
+                    out.latest_destination = Some(source.snapshot.metadata());
+                    out.needs_fallback_present = true;
+                }
+            }
+        }
     }
 
     pub(crate) fn lazy_frame_from_path(
@@ -622,31 +455,15 @@ impl Engine {
             source_palette,
         ) = {
             let out = locks::lock(handle);
-            // Prefer a cover-fitted frame already owned by a live transition
-            // that targeted this source; rapid switching then shares the Arc
-            // instead of re-decoding the outgoing still on the paint thread.
-            let active_destination_frame = |path: &str, workspace: Option<&str>| {
-                out.active
-                    .iter()
-                    .filter(|t| {
-                        matches!(t.state, TransitionState::Created | TransitionState::Running)
-                            && t.destination.path == path
-                            && t.destination.workspace.as_deref() == workspace
-                    })
-                    .max_by_key(|t| t.sequence_id)
-                    .and_then(|t| t.destination.frame.clone())
-            };
-            if let Some(snapshot) = &out.latest_destination {
-                let active_hint =
-                    active_destination_frame(&snapshot.path, snapshot.workspace.as_deref());
+            if let Some(source) = out.superseded_source.clone() {
+                let snapshot = source.snapshot;
                 let frame = if snapshot.animated {
                     out.live_frames
                         .get(&snapshot.path)
                         .cloned()
                         .or_else(|| snapshot.frame.clone())
-                        .or(active_hint)
                 } else {
-                    snapshot.frame.clone().or(active_hint)
+                    snapshot.frame.clone()
                 };
                 (
                     frame,
@@ -657,38 +474,72 @@ impl Engine {
                     snapshot.palette_path.clone(),
                 )
             } else {
-                let path = out
-                    .last_activated_path
-                    .clone()
-                    .or_else(|| out.presented_path.clone())
-                    .unwrap_or_default();
-                let workspace = out
-                    .last_activated_workspace
-                    .clone()
-                    .or_else(|| out.presented_workspace.clone());
-                let active_hint = active_destination_frame(&path, workspace.as_deref());
-                (
-                    out.presented_frame.clone().or(active_hint),
-                    workspace,
-                    out.last_activated_workspace_id
-                        .or(out.presented_workspace_id),
-                    path,
-                    out.presented_animated,
-                    out.presented_palette_path.clone(),
-                )
+                let active_destination_frame = |path: &str, workspace: Option<&str>| {
+                    out.active.as_ref().and_then(|t| {
+                        if matches!(t.state, TransitionState::Created | TransitionState::Running)
+                            && t.destination.path == path
+                            && t.destination.workspace.as_deref() == workspace
+                        {
+                            t.destination.frame.clone()
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(snapshot) = &out.latest_destination {
+                    let active_hint =
+                        active_destination_frame(&snapshot.path, snapshot.workspace.as_deref());
+                    let frame = if snapshot.animated {
+                        out.live_frames
+                            .get(&snapshot.path)
+                            .cloned()
+                            .or_else(|| snapshot.frame.clone())
+                            .or(active_hint)
+                    } else {
+                        snapshot.frame.clone().or(active_hint)
+                    };
+                    (
+                        frame,
+                        snapshot.workspace.clone(),
+                        snapshot.workspace_id,
+                        snapshot.path.clone(),
+                        snapshot.animated,
+                        snapshot.palette_path.clone(),
+                    )
+                } else {
+                    let path = out
+                        .last_activated_path
+                        .clone()
+                        .or_else(|| out.presented_path.clone())
+                        .unwrap_or_default();
+                    let workspace = out
+                        .last_activated_workspace
+                        .clone()
+                        .or_else(|| out.presented_workspace.clone());
+                    let active_hint = active_destination_frame(&path, workspace.as_deref());
+                    (
+                        out.presented_frame.clone().or(active_hint),
+                        workspace,
+                        out.last_activated_workspace_id
+                            .or(out.presented_workspace_id),
+                        path,
+                        out.presented_animated,
+                        out.presented_palette_path.clone(),
+                    )
+                }
             }
         };
         let destination_frame_hint = {
             let out = locks::lock(handle);
-            out.active
-                .iter()
-                .filter(|t| {
-                    matches!(t.state, TransitionState::Created | TransitionState::Running)
-                        && t.destination.path == request.path
-                        && t.destination.workspace == request.workspace
-                })
-                .max_by_key(|t| t.sequence_id)
-                .and_then(|t| t.destination.frame.clone())
+            out.active.as_ref().and_then(|t| {
+                if t.destination.path == request.path
+                    && t.destination.workspace == request.workspace
+                {
+                    t.destination.frame.clone()
+                } else {
+                    None
+                }
+            })
         };
         let (w, h) = self.active_dimensions(request, &media);
         decode::checked_frame_bytes(w, h)?;
@@ -745,8 +596,9 @@ impl Engine {
             })
         };
         // A Cut presents only its destination; no blank source frame is
-        // allocated. Non-instant transitions decode the previous wallpaper
-        // lazily when its metadata snapshot no longer carries pixels.
+        // allocated. Non-instant transitions reuse the superseded transition's
+        // fitted frame when available, otherwise decode the previous wallpaper
+        // lazily.
         let mut source_frame = if instant {
             None
         } else {

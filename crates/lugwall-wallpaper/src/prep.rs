@@ -6,7 +6,7 @@
 //! and advances animation clocks. Every job carries the identity of the event
 //! that created it; completion order does not decide transition order.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -143,6 +143,10 @@ struct JobQueue {
     jobs: VecDeque<PrepJob>,
     closed: bool,
     cap: usize,
+    /// Latest requested sequence per output. Older queued jobs for the same
+    /// output are stale under latest-request-wins and are skipped before any
+    /// decoding work starts.
+    latest: HashMap<String, u64>,
 }
 
 type Wake = (Mutex<JobQueue>, Condvar);
@@ -167,6 +171,7 @@ impl PrepService {
                 jobs: VecDeque::with_capacity(queue_cap.max(1)),
                 closed: false,
                 cap: queue_cap.max(1),
+                latest: HashMap::new(),
             }),
             Condvar::new(),
         ));
@@ -189,7 +194,11 @@ impl PrepService {
                             break None;
                         }
                         if let Some(job) = guard.jobs.pop_front() {
-                            break Some(job);
+                            if guard.latest.get(&job.output_id).copied() == Some(job.sequence_id) {
+                                break Some(job);
+                            }
+                            // Superseded while queued: skip decoding entirely.
+                            continue;
                         }
                         guard = match cvar.wait(guard) {
                             Ok(g) => g,
@@ -204,10 +213,20 @@ impl PrepService {
                 let result = preparer.prepare(&job);
                 let prep_finished_at = Instant::now();
                 let prep_duration = prep_finished_at.saturating_duration_since(prep_started_at);
-                // Shutdown clears queued jobs and drops the receiver; drop a
-                // late result without publishing or blocking on a full channel.
-                if queue.0.lock().map(|g| g.closed).unwrap_or(true) {
-                    break;
+                // Shutdown clears queued jobs and drops the receiver; a result
+                // superseded while decoding is dropped instead of published.
+                let stale_or_closed = queue
+                    .0
+                    .lock()
+                    .map(|g| {
+                        g.closed || g.latest.get(&job.output_id).copied() != Some(job.sequence_id)
+                    })
+                    .unwrap_or(true);
+                if stale_or_closed {
+                    if queue.0.lock().map(|g| g.closed).unwrap_or(true) {
+                        break;
+                    }
+                    continue;
                 }
                 let prepared = PrepResult {
                     sequence_id: job.sequence_id,
@@ -245,9 +264,15 @@ impl PrepService {
         if guard.closed {
             return Err("preparation service is shut down".into());
         }
+        // Latest request wins per output: drop queued stale work for this
+        // output before reserving a slot for the new request.
+        guard
+            .jobs
+            .retain(|queued| queued.output_id != job.output_id);
         if guard.jobs.len() >= guard.cap {
             return Err("preparation queue is full".into());
         }
+        guard.latest.insert(job.output_id.clone(), job.sequence_id);
         guard.jobs.push_back(job);
         cvar.notify_one();
         Ok(())
@@ -271,6 +296,7 @@ impl PrepService {
             };
             guard.closed = true;
             guard.jobs.clear();
+            guard.latest.clear();
             cvar.notify_all();
         }
         // Drop the result receiver so a worker blocked on the bounded result

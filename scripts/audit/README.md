@@ -57,10 +57,9 @@ or config/assignment files changed by the audit.
   decoder/FFmpeg release back to static, and leaves the dynamic wallpaper active.
 - **C. Mixed** — static→static, static→dynamic, dynamic→static, dynamic→dynamic
   when more than one animated wallpaper is configured, a rapid mixed burst of
-  more than 10 workspace requests exercising concurrent transitions and
-  oldest-active eviction under the global limit of 10 (reporting max active,
-  completed, discarded, released and failed transition counts), and cleanup back
-  to static.
+  14 workspace requests exercising latest-request-wins supersession (reporting
+  max active, completed, discarded, released and failed transition counts), and
+  cleanup back to static.
 - **D. Idle** — static idle after the mixed workload with no decoder, live frame,
   FFmpeg/Vulkan mapping or active transition retained; active dynamic playback is
   reported separately as a non-idle state.

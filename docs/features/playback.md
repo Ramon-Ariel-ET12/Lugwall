@@ -16,12 +16,13 @@ spawned for wallpaper playback.
   clock. A session stops as soon as no active transition and no completed top
   layer references its path.
 - Static-to-dynamic, dynamic-to-static and dynamic-to-dynamic changes all use
-  the normal transition contract. Two animated wallpapers can be active in the
-  same overlapping transition set when both are referenced.
+  the normal latest-request-wins transition contract. Because there is at most
+  one active transition per output, an animated source and destination share
+  that single transition until it completes or is superseded.
 - Switching back to a static wallpaper releases the animated decoder, its live
   frame and the FFmpeg shared libraries when the last decoder stops. Static idle
   keeps no decoder session, live frame or FFmpeg mapping.
-- When an active animated transition is discarded by the concurrency guard, its
+- When an active animated transition is superseded by a newer request, its
   references are released immediately; orphaned decoder sessions are stopped in
   the same paint step.
 - Decoder startup failure, corrupt media, rewind failure and unexpected decoder

@@ -36,8 +36,8 @@ Astro/Starlight and Bun; see [Build the documentation](#build-the-documentation)
 ## Status
 
 Working end to end: per-monitor and per-workspace wallpapers with animated
-playback, concurrent transitions bounded by a global default limit of 10 active
-animations (the oldest active transition is discarded immediately at the limit),
+playback, latest-request-wins transitions (one active animation per output;
+newer requests discard superseded transitions immediately),
 palette extraction (image, GIF and video first frames), the JSON palette export,
 content-addressed caching, the template engine with hooks, the template catalog
 (system defaults, user copies, seeding, restore, fallback), the daemon with its

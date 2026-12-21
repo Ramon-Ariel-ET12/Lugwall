@@ -14,9 +14,8 @@ impl Engine {
         }
     }
 
-    /// Render one independent animation frame into the transition's own
-    /// scratch target, then make it the transition's latest rendered frame.
-    /// No output/surface state is touched here; composition happens later.
+    /// Render one animation frame into the transition's scratch target, then
+    /// make it the transition's latest rendered frame.
     fn render_transition_frame(
         &self,
         t: &mut ActiveTransition,
@@ -71,11 +70,56 @@ impl Engine {
         } else if t.started_at.is_some() {
             t.next_due = t.next_sample_deadline(now);
         } else {
-            // Waiting for the first presentation; the visible clock has not
-            // started yet, so no animation deadline exists.
             t.next_due = now;
         }
         Ok(())
+    }
+
+    /// Keep a superseded transition's accepted destination frame available as
+    /// the source of the replacement transition, then drop all other buffers.
+    fn remember_superseded_source(out: &mut OutputRuntime, t: &ActiveTransition) {
+        if t.request_kind == RequestKind::Preview {
+            out.latest_destination = out.completed_top.as_ref().map(|c| c.snapshot.metadata());
+            return;
+        }
+        let frame = if t.front_presented {
+            t.front
+                .clone()
+                .or_else(|| t.destination.frame.clone())
+                .or_else(|| t.source.frame.clone())
+        } else {
+            t.destination
+                .frame
+                .clone()
+                .or_else(|| t.front.clone())
+                .or_else(|| t.source.frame.clone())
+        };
+        let mut snapshot = t.destination.metadata();
+        snapshot.frame = frame;
+        out.latest_destination = Some(t.destination.metadata());
+        out.superseded_source = Some(SupersededSource {
+            sequence_id: t.sequence_id,
+            snapshot,
+            kind: t.request_kind,
+        });
+    }
+
+    fn discard_taken_transition(
+        &self,
+        t: ActiveTransition,
+        reason: &str,
+        handle: &Arc<Mutex<OutputRuntime>>,
+        report: &mut StepReport,
+    ) {
+        let mut events = Vec::new();
+        {
+            let mut out = locks::lock(handle);
+            Self::remember_superseded_source(&mut out, &t);
+            out.presenting = None;
+        }
+        self.record_discarded_transition(&t, reason, &mut events);
+        report.events.extend(events);
+        drop(t);
     }
 
     pub(crate) fn advance_and_present(
@@ -92,77 +136,15 @@ impl Engine {
             out.last_frame_ready = ready;
         }
 
-        // Phase 1: every active transition advances its own clock and renders
-        // its due frame independently, whether it is visible or occluded by a
-        // newer opaque layer. One transition is removed at a time so no output
-        // or global lock is held across renderer work.
-        loop {
-            // A terminal frame that became occluded before it reached the
-            // backend must release immediately; otherwise a newer completed
-            // layer would strand it forever. Likewise an already-rendered
-            // layer occluded before its first presentation gets its own clock
-            // so it can finish without freezing resources.
-            let mut handled = false;
-            {
-                let mut out = locks::lock(handle);
-                let completed_seq = out
-                    .completed_top
-                    .as_ref()
-                    .map(|c| c.sequence_id)
-                    .unwrap_or(0);
-                for index in 0..out.active.len() {
-                    let (seq, state, terminal, started, has_front) = {
-                        let t = &out.active[index];
-                        (
-                            t.sequence_id,
-                            t.state,
-                            t.terminal_frame_rendered,
-                            t.started_at,
-                            t.front.is_some(),
-                        )
-                    };
-                    if !matches!(state, TransitionState::Created | TransitionState::Running) {
-                        continue;
-                    }
-                    let occluded = out.active.iter().any(|x| {
-                        x.sequence_id > seq
-                            && matches!(
-                                x.state,
-                                TransitionState::Created | TransitionState::Running
-                            )
-                    }) || completed_seq > seq;
-                    if terminal && occluded {
-                        let mut t = out.active.remove(index);
-                        t.state = TransitionState::Completed;
-                        drop(out);
-                        let stamp = self.step_timestamp(now);
-                        self.finish_occluded(t, handle, stamp, report);
-                        handled = true;
-                        break;
-                    }
-                    if started.is_none() && has_front && !terminal && occluded {
-                        let stamp = self.step_timestamp(now);
-                        let t = &mut out.active[index];
-                        if !t.duration.is_zero() {
-                            t.started_at = Some(stamp);
-                            t.state = TransitionState::Running;
-                            t.next_due = stamp + transition::frame_period();
-                            handled = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if handled {
-                continue;
-            }
-            let next = {
-                let mut out = locks::lock(handle);
-                let mut due = None;
-                for (index, t) in out.active.iter().enumerate() {
-                    if !matches!(t.state, TransitionState::Created | TransitionState::Running) {
-                        continue;
-                    }
+        // Phase 1: advance the single active transition one due frame. The
+        // output lock is dropped while rendering; a newer request arriving in
+        // the meantime supersedes the transition instead of resurrecting it.
+        let due = {
+            let out = locks::lock(handle);
+            match out.active.as_ref() {
+                Some(t)
+                    if matches!(t.state, TransitionState::Created | TransitionState::Running) =>
+                {
                     let due_now = if t.started_at.is_none() {
                         if t.duration.is_zero() {
                             !t.terminal_frame_rendered
@@ -185,120 +167,98 @@ impl Engine {
                             t.progress_at(now)
                         };
                         let final_due = t.duration.is_zero() || progress >= 1.0;
-                        due = Some((index, progress, final_due));
-                        break;
+                        Some((progress, final_due))
+                    } else {
+                        None
                     }
                 }
-                due.map(|(index, progress, final_due)| {
-                    let t = out.active.remove(index);
-                    // Keep the transition visible to diagnostics while its
-                    // frame is rendered synchronously outside the lock.
-                    out.presenting = Some(t.diagnostics(now, self.epoch));
-                    let old_frame = if t.source.animated {
-                        out.live_frames
-                            .get(&t.source.path)
-                            .cloned()
-                            .or_else(|| t.source.frame.clone())
-                    } else {
-                        t.source.frame.clone()
-                    };
-                    let new_frame = if t.destination.animated {
-                        out.live_frames
-                            .get(&t.destination.path)
-                            .cloned()
-                            .or_else(|| t.destination.frame.clone())
-                    } else {
-                        t.destination.frame.clone()
-                    };
-                    (t, old_frame, new_frame, progress, final_due)
-                })
-            };
-            let Some((mut t, old_frame, new_frame, progress, final_due)) = next else {
-                break;
-            };
-            now = self.step_timestamp(now);
-            t.source.frame = old_frame.clone();
-            t.destination.frame = new_frame.clone();
-
-            if final_due && t.duration.is_zero() {
-                // Instant cuts have no renderer job; the current destination
-                // frame (when present) is their terminal frame. Animated cuts
-                // may complete without a poster frame and let the first live
-                // playback frame reach the screen.
-                t.front = new_frame.clone();
-                t.front_presented = false;
-                t.terminal_frame_rendered = true;
-                t.rendered_frames = t.rendered_frames.saturating_add(1);
-                t.last_frame_at = Some(now);
-                t.last_reported_progress = 1.0;
-                t.next_due = now;
-            } else if let Err((error, gpu)) = {
-                let (tw, th) = (t.width, t.height);
-                let new = new_frame.unwrap_or_else(|| {
-                    Arc::new(self.renderer().blank(tw, th).expect("validated frame size"))
-                });
-                let old = old_frame.unwrap_or_else(|| {
-                    Arc::new(self.renderer().blank(tw, th).expect("validated frame size"))
-                });
-                self.render_transition_frame(&mut t, &old, &new, progress, now)
-            } {
-                self.finish_failed(t, error, gpu, name, handle, now, report);
-                continue;
+                _ => None,
             }
-
-            let seq = t.sequence_id;
-            let terminal = t.terminal_frame_rendered;
-            let mut pending = Some(t);
-            let mut flow = 0u8; // 0 = reinserted, 1 = occluded completion
-            {
+        };
+        if let Some((progress, final_due)) = due {
+            let taken = {
                 let mut out = locks::lock(handle);
-                let higher_active = out.active.iter().any(|x| {
-                    x.sequence_id > seq
-                        && matches!(x.state, TransitionState::Created | TransitionState::Running)
-                });
-                let higher_completed = out
-                    .completed_top
-                    .as_ref()
-                    .is_some_and(|c| c.sequence_id > seq);
-                let occluded = higher_active || higher_completed;
-                if occluded {
-                    pending.as_mut().expect("transition").occluded_frames += 1;
-                    locks::lock(&self.counters).occluded_frames += 1;
-                    if terminal {
-                        flow = 1;
-                    } else {
-                        let t = pending.as_mut().expect("transition");
-                        if t.started_at.is_none() && !t.duration.is_zero() {
-                            let stamp = self.step_timestamp(now);
-                            t.started_at = Some(stamp);
-                            t.state = TransitionState::Running;
-                            t.next_due = stamp + transition::frame_period();
-                        }
-                        out.presenting = None;
-                        out.active.push(pending.take().expect("transition"));
-                        out.active.sort_by_key(|x| x.sequence_id);
+                match out.active.take() {
+                    None => None,
+                    Some(t) if out.last_received_sequence > t.sequence_id => {
+                        drop(out);
+                        self.discard_taken_transition(
+                            t,
+                            "superseded by newer request",
+                            handle,
+                            report,
+                        );
+                        None
                     }
-                } else {
-                    pending.as_mut().expect("transition").composited_frames += 1;
-                    locks::lock(&self.counters).composited_frames += 1;
-                    out.presenting = None;
-                    out.active.push(pending.take().expect("transition"));
-                    out.active.sort_by_key(|x| x.sequence_id);
+                    Some(t) => {
+                        let old_frame = if t.source.animated {
+                            out.live_frames
+                                .get(&t.source.path)
+                                .cloned()
+                                .or_else(|| t.source.frame.clone())
+                        } else {
+                            t.source.frame.clone()
+                        };
+                        let new_frame = if t.destination.animated {
+                            out.live_frames
+                                .get(&t.destination.path)
+                                .cloned()
+                                .or_else(|| t.destination.frame.clone())
+                        } else {
+                            t.destination.frame.clone()
+                        };
+                        out.presenting = Some(t.diagnostics(now, self.epoch));
+                        Some((t, old_frame, new_frame))
+                    }
                 }
-            }
-            if flow == 1 {
-                let mut t = pending.take().expect("transition");
-                t.state = TransitionState::Completed;
-                let stamp = self.step_timestamp(now);
-                self.finish_occluded(t, handle, stamp, report);
+            };
+            if let Some((mut t, old_frame, new_frame)) = taken {
+                now = self.step_timestamp(now);
+                t.source.frame = old_frame.clone();
+                t.destination.frame = new_frame.clone();
+                let failed = if final_due && t.duration.is_zero() {
+                    t.front = new_frame.clone();
+                    t.front_presented = false;
+                    t.terminal_frame_rendered = true;
+                    t.rendered_frames = t.rendered_frames.saturating_add(1);
+                    t.last_frame_at = Some(now);
+                    t.last_reported_progress = 1.0;
+                    t.next_due = now;
+                    None
+                } else {
+                    let (tw, th) = (t.width, t.height);
+                    let new = new_frame.unwrap_or_else(|| {
+                        Arc::new(self.renderer().blank(tw, th).expect("validated frame size"))
+                    });
+                    let old = old_frame.unwrap_or_else(|| {
+                        Arc::new(self.renderer().blank(tw, th).expect("validated frame size"))
+                    });
+                    self.render_transition_frame(&mut t, &old, &new, progress, now)
+                        .err()
+                };
+                let superseded = {
+                    let out = locks::lock(handle);
+                    out.last_received_sequence > t.sequence_id
+                };
+                if superseded {
+                    self.discard_taken_transition(t, "superseded by newer request", handle, report);
+                } else if let Some((error, gpu)) = failed {
+                    {
+                        let mut out = locks::lock(handle);
+                        out.presenting = None;
+                    }
+                    self.finish_failed(t, error, gpu, name, handle, now, report);
+                } else {
+                    t.composited_frames = t.composited_frames.saturating_add(1);
+                    locks::lock(&self.counters).composited_frames += 1;
+                    let mut out = locks::lock(handle);
+                    out.presenting = None;
+                    out.active = Some(t);
+                }
             }
         }
 
-        // Phase 2: compose one coherent frame for the output. Layers are
-        // ordered oldest -> newest and every layer is full-screen opaque, so
-        // the highest-sequence running layer (if newer than completed_top) is
-        // the visible layer; otherwise the newest completed layer is the
-        // fallback. At most one frame reaches the backend per step.
+        // Phase 2: present at most one coherent frame for this output.
         enum Presentation {
             None,
             Transition {
@@ -322,34 +282,31 @@ impl Engine {
                 .as_ref()
                 .map(|c| c.sequence_id)
                 .unwrap_or(0);
-            let visible_index = out
-                .active
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| {
-                    matches!(t.state, TransitionState::Created | TransitionState::Running)
-                        && t.sequence_id > completed_seq
-                })
-                .max_by_key(|(_, t)| t.sequence_id)
-                .map(|(index, _)| index);
-            if let Some(index) = visible_index {
-                let wants_present = {
-                    let t = &out.active[index];
-                    if t.duration.is_zero() {
-                        t.terminal_frame_rendered
-                    } else {
-                        t.terminal_frame_rendered || (t.front.is_some() && !t.front_presented)
-                    }
-                };
+            let active_visible = out.active.as_ref().is_some_and(|t| {
+                matches!(t.state, TransitionState::Created | TransitionState::Running)
+                    && t.sequence_id > completed_seq
+            });
+            if active_visible {
+                let wants_present = out
+                    .active
+                    .as_ref()
+                    .map(|t| {
+                        if t.duration.is_zero() {
+                            t.terminal_frame_rendered
+                        } else {
+                            t.terminal_frame_rendered || (t.front.is_some() && !t.front_presented)
+                        }
+                    })
+                    .unwrap_or(false);
                 if wants_present {
                     let stalled = out.stall_since.is_some_and(|since| {
                         now.saturating_duration_since(since) >= MAX_PRESENTATION_STALL
                     });
                     if stalled {
-                        stall_failed = Some(out.active.remove(index));
+                        stall_failed = out.active.take();
                         Presentation::None
                     } else if ready {
-                        let t = out.active.remove(index);
+                        let t = out.active.take().expect("checked active");
                         let final_frame = t.terminal_frame_rendered;
                         if t.front.is_none() && t.destination.frame.is_none() {
                             Presentation::CompleteOnly { t: Box::new(t) }
@@ -438,10 +395,6 @@ impl Engine {
                             out.retry_at = None;
                             out.stall_since = None;
                             out.live_pending_present = false;
-                            // The compositor holds its own reference to the
-                            // SHM/DMA-BUF buffer now. Release the CPU frame
-                            // reference so the decoder can reuse one frame
-                            // worth of memory while continuous playback runs.
                             out.live_frames.remove(&layer.snapshot.path);
                             if let Some(rt) = out.playback.get_mut(&layer.snapshot.path) {
                                 rt.frames_presented = rt.frames_presented.saturating_add(1);
@@ -545,12 +498,24 @@ impl Engine {
                 }
             }
             Presentation::CompleteOnly { mut t } => {
-                t.state = TransitionState::Completed;
-                let stamp = self.step_timestamp(now);
-                self.finish_completed(*t, false, true, handle, stamp, report);
+                let superseded = {
+                    let out = locks::lock(handle);
+                    out.last_received_sequence > t.sequence_id
+                };
+                if superseded {
+                    self.discard_taken_transition(
+                        *t,
+                        "superseded by newer request",
+                        handle,
+                        report,
+                    );
+                } else {
+                    t.state = TransitionState::Completed;
+                    let stamp = self.step_timestamp(now);
+                    self.finish_completed(*t, false, true, handle, stamp, report);
+                }
             }
             Presentation::Transition { mut t, final_frame } => {
-                // Refresh after the synchronous phase-1 build/render work.
                 now = self.step_timestamp(now);
                 let (w, h) = (t.width, t.height);
                 let frame = if final_frame {
@@ -570,8 +535,7 @@ impl Engine {
                         None => {
                             let mut out = locks::lock(handle);
                             out.presenting = None;
-                            out.active.push(*t);
-                            out.active.sort_by_key(|x| x.sequence_id);
+                            out.active = Some(*t);
                             return;
                         }
                     }
@@ -588,28 +552,39 @@ impl Engine {
                         if t.first_presented_at.is_none() {
                             t.first_presented_at = Some(presented_at);
                         }
-                        if t.started_at.is_none() && !t.duration.is_zero() && !final_frame {
-                            // The visible animation clock starts only now, after
-                            // the first progress-0 frame reached the backend.
-                            t.started_at = Some(presented_at);
-                            t.state = TransitionState::Running;
-                            t.next_due = presented_at + transition::frame_period();
-                            t.last_reported_progress = 0.0;
-                        } else {
-                            if t.started_at.is_none() {
-                                t.started_at = Some(presented_at);
-                            }
-                            t.last_reported_progress = t.progress_at(presented_at);
-                            if !final_frame && !t.terminal_frame_rendered && t.started_at.is_some()
-                            {
-                                t.next_due = t.next_sample_deadline(presented_at);
-                            }
-                        }
-                        if final_frame {
+                        let superseded = {
+                            let out = locks::lock(handle);
+                            out.last_received_sequence > t.sequence_id
+                        };
+                        if superseded {
+                            self.discard_taken_transition(
+                                *t,
+                                "superseded during presentation",
+                                handle,
+                                report,
+                            );
+                        } else if final_frame {
                             let mut t = *t;
                             t.state = TransitionState::Completed;
                             self.finish_completed(t, true, true, handle, presented_at, report);
                         } else {
+                            if t.started_at.is_none() && !t.duration.is_zero() {
+                                // The visible animation clock starts only now,
+                                // after the first progress-0 frame reached the
+                                // backend.
+                                t.started_at = Some(presented_at);
+                                t.state = TransitionState::Running;
+                                t.next_due = presented_at + transition::frame_period();
+                                t.last_reported_progress = 0.0;
+                            } else {
+                                if t.started_at.is_none() {
+                                    t.started_at = Some(presented_at);
+                                }
+                                t.last_reported_progress = t.progress_at(presented_at);
+                                if !t.terminal_frame_rendered && t.started_at.is_some() {
+                                    t.next_due = t.next_sample_deadline(presented_at);
+                                }
+                            }
                             let seq = t.sequence_id;
                             let dest_path = t.destination.path.clone();
                             let dest_ws = t.destination.workspace.clone();
@@ -628,10 +603,6 @@ impl Engine {
                                 out.presented_sequence = Some(seq);
                                 out.retry_at = None;
                                 out.stall_since = None;
-                                // The presented frame is now the backend's
-                                // responsibility. Reuse the older front as the
-                                // next scratch target instead of retaining two
-                                // full-resolution targets per transition.
                                 if let Some(previous) = t.front.take() {
                                     match Arc::try_unwrap(previous) {
                                         Ok(frame) => {
@@ -643,8 +614,7 @@ impl Engine {
                                     }
                                 }
                                 let _ = seq;
-                                out.active.push(*t);
-                                out.active.sort_by_key(|x| x.sequence_id);
+                                out.active = Some(*t);
                             }
                             drop(frame);
                             locks::lock(&self.counters).presented_frames += 1;
@@ -662,8 +632,7 @@ impl Engine {
                             if final_frame {
                                 out.incomplete = true;
                             }
-                            out.active.push(*t);
-                            out.active.sort_by_key(|x| x.sequence_id);
+                            out.active = Some(*t);
                         }
                         locks::lock(&self.counters).backpressure_retries += 1;
                     }
@@ -677,85 +646,19 @@ impl Engine {
         }
 
         // Return allocator pages once the whole engine is idle (no output has
-        // transitions, pending preparation or playback). Doing this per output
-        // ran malloc_trim at frame rate on mixed static/animated setups.
+        // transitions, pending preparation or playback).
         let all_idle = {
             let outputs = locks::lock(&self.outputs);
             outputs.values().all(|handle| {
                 let out = locks::lock(handle);
-                out.active.is_empty()
-                    && out.pending.is_empty()
+                out.active.is_none()
+                    && out.pending.is_none()
                     && out.playback.is_empty()
                     && !out.needs_fallback_present
             })
         };
         if all_idle {
             release_idle_heap();
-        }
-    }
-
-    fn finish_occluded(
-        &self,
-        t: ActiveTransition,
-        handle: &Arc<Mutex<OutputRuntime>>,
-        now: Instant,
-        report: &mut StepReport,
-    ) {
-        let is_new_top = {
-            let mut out = locks::lock(handle);
-            let newer = out
-                .completed_top
-                .as_ref()
-                .map(|c| c.sequence_id < t.sequence_id)
-                .unwrap_or(true);
-            if newer {
-                out.completed_top = Some(CompletedLayer {
-                    sequence_id: t.sequence_id,
-                    snapshot: t.destination.metadata(),
-                    kind: t.request_kind,
-                });
-            }
-            out.last_completed_sequence = out.last_completed_sequence.max(t.sequence_id);
-            out.presenting = None;
-            newer
-        };
-        self.record_transition_completed(&t, now, report);
-        self.record_result(RequestResult {
-            sequence_id: t.sequence_id,
-            output_id: t.output_id.clone(),
-            workspace: t.destination.workspace.clone(),
-            workspace_id: t.destination.workspace_id,
-            path: t.destination.path.clone(),
-            state: RequestState::Completed,
-            outcome: Some(SetOutcome {
-                monitor: t.output_id.clone(),
-                workspace: t.destination.workspace.clone().unwrap_or_default(),
-                path: PathBuf::from(&t.destination.path),
-                animated: t.destination.animated,
-                palette_path: t.destination.palette_path.clone(),
-            }),
-            error: None,
-            kind: t.request_kind,
-        });
-        report.events.push(EngineEvent::TransitionReleased {
-            sequence_id: t.sequence_id,
-            output_id: t.output_id.clone(),
-        });
-        locks::lock(&self.counters).released_transitions += 1;
-        if is_new_top {
-            // A workspace request can complete occluded by a newer preview or
-            // transition; its commit must still reach palette synchronization.
-            report.events.push(EngineEvent::WallpaperCommitted {
-                sequence_id: t.sequence_id,
-                output_id: t.output_id.clone(),
-                workspace: t.destination.workspace.clone(),
-                workspace_id: t.destination.workspace_id,
-                path: t.destination.path.clone(),
-                palette_path: t.destination.palette_path.clone(),
-                animated: t.destination.animated,
-                presented: false,
-                kind: t.request_kind,
-            });
         }
     }
 
@@ -912,8 +815,6 @@ impl Engine {
     ) {
         if gpu_error && self.renderer().kind() == RendererKind::Gpu {
             self.disable_gpu(&error);
-            // Fail other active transitions that hold invalid GPU resources.
-            self.fail_other_gpu_transitions(monitor, t.sequence_id, now, report);
             // Present this transition's destination as a CPU fallback so the
             // latest accepted wallpaper still reaches the screen.
             if let Ok(cpu_frame) = self.load_cpu_destination(&t) {
@@ -987,66 +888,5 @@ impl Engine {
             cpu.cover_fit(&image, w, h)
                 .map_err(|e| EngineError::Render(e.to_string()))?,
         ))
-    }
-
-    fn fail_other_gpu_transitions(
-        &self,
-        current_monitor: &str,
-        current_seq: u64,
-        now: Instant,
-        report: &mut StepReport,
-    ) {
-        let handles: Vec<(String, Arc<Mutex<OutputRuntime>>)> = {
-            let outputs = locks::lock(&self.outputs);
-            outputs
-                .iter()
-                .map(|(name, h)| (name.clone(), Arc::clone(h)))
-                .collect()
-        };
-        for (name, handle) in handles {
-            let drained: Vec<ActiveTransition> = {
-                let mut out = locks::lock(&handle);
-                let mut keep = Vec::new();
-                let mut drained = Vec::new();
-                for t in out.active.drain(..) {
-                    if name == current_monitor && t.sequence_id == current_seq {
-                        keep.push(t);
-                    } else {
-                        drained.push(t);
-                    }
-                }
-                out.active = keep;
-                if name != current_monitor {
-                    out.presented_frame = None;
-                    out.completed_top = None;
-                    out.incomplete = true;
-                }
-                drained
-            };
-            for t in drained {
-                self.record_result(RequestResult {
-                    sequence_id: t.sequence_id,
-                    output_id: name.clone(),
-                    workspace: t.destination.workspace.clone(),
-                    workspace_id: t.destination.workspace_id,
-                    path: t.destination.path.clone(),
-                    state: RequestState::Failed,
-                    outcome: None,
-                    error: Some("GPU fallback".into()),
-                    kind: t.request_kind,
-                });
-                report.events.push(EngineEvent::TransitionFailed {
-                    sequence_id: t.sequence_id,
-                    output_id: name.clone(),
-                    destination_workspace: t.destination.workspace.clone(),
-                    destination_workspace_id: t.destination.workspace_id,
-                    destination_path: t.destination.path.clone(),
-                    error: "GPU fallback".into(),
-                });
-                locks::lock(&self.counters).failed_transitions += 1;
-                locks::lock(&self.counters).released_transitions += 1;
-                let _ = now;
-            }
-        }
     }
 }

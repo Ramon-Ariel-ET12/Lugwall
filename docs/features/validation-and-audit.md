@@ -11,24 +11,26 @@ The test suite covers:
 
 - a single transition completing with the configured effect, duration and
   easing and releasing all resources;
-- multiple transitions with overlapping durations, independent clocks and
-  newest-opaque deterministic composition;
-- rapid workspace switching without cancelling previously started transitions;
-- more than 10 transition requests, global concurrency bounded at 10, oldest
-  active transition evicted, no FIFO animation queue and no overlapping
-  presenters;
-- surviving transitions preserving their existing progress and start time
-  after a new transition starts or another is evicted;
+- latest-request-wins: a new request discards the older pending preparation or
+  active transition on the same output and only the newest transition renders;
+- rapid workspace switching keeping at most one active transition per output,
+  discarding superseded transitions and converging on the final wallpaper;
+- a request arriving while a frame is rendered or presented never resurrecting
+  the superseded transition;
+- older blocked media preparation not blocking the newest request;
 - completion, discard and failure cleanup releasing frame/render targets and
   playback references;
 - static-to-static, static-to-dynamic, dynamic-to-static and
   dynamic-to-dynamic changes with multiple animated wallpapers;
-- multi-monitor isolation and global cross-output eviction ordering;
+- independent transitions and switches across multiple outputs;
+- presentation backpressure, slow first presentation and preparation delay
+  preserving the visible animation timeline;
 - runtime animation setting changes applying only to future transitions.
 
-The production audit additionally submits a rapid mixed burst of more than 10
-workspace requests and reports max active transitions, completed, discarded,
-released and failed counters while measuring CPU, RSS/PSS/USS and GPU telemetry.
+The production audit additionally submits a rapid mixed burst of 14 workspace
+requests and reports max active transitions (bounded by one per output),
+completed, discarded, released and failed counters while measuring CPU,
+RSS/PSS/USS and GPU telemetry.
 
 ## Automated checks
 

@@ -95,70 +95,58 @@ never paint directly.
 the paint thread (covering the 5 s Vulkan fence timeout), then stops native
 playback decoders and seals the event hub with the final `stopping` notice.
 
-## Workspaces are sequential, transitions are concurrent
+## Latest request wins per output
 
 **Decision.** Each workspace event is captured at ingestion as an immutable
 snapshot with a monotonic sequence id, output, captured workspace id and
-preparation identity. Per output, activation follows event sequence order even
-when asynchronous preparation finishes out of order. Once admitted, every
-transition has immutable source/destination snapshots, its own elapsed clock and
-an explicit `Created → Running → Completed|Discarded|Failed → Released`
-lifecycle. Workspace changes never cancel previously started transitions. At
-most 10 active transitions exist globally by default; when a newly prepared
-transition would exceed the limit, the oldest active transition is discarded
-immediately and the new one starts. Media preparation is separately bounded
-(64 in-flight requests per output, 48 MiB prepared-media budget).
+preparation identity. Each output has at most one pending request and one active
+transition. A newer request supersedes older pending preparation and any active
+transition on that output, discarding it immediately and releasing its frames,
+render targets and stale decoder references. Transitions have explicit
+`Created → Running → Completed|Discarded|Failed → Released` lifecycles and one
+elapsed clock; there is no FIFO animation queue and no concurrent occluded-layer
+rendering. Other outputs keep independent transitions and progress.
 
-**Why.** The reported failures came from coupling animation state to the newest
-workspace request: rapid switches cancelled each other, a blocked paint thread
-serialized unrelated work, and a late active-workspace query could replace the
-identity of a `4 → 3 → 4` event burst. Ordered request resolution plus
-independent concurrent lifecycles keeps the logical event order correct while
-letting animations overlap. Preparation failures carry the original identity and
-never paint another workspace's media.
+**Why.** Visually, the newest accepted destination always wins, so computing
+older occluded transitions consumed CPU, GPU and memory without affecting the
+final screen. Latest-request-wins keeps the workspace resolution simple, avoids
+superseded animations consuming resources, and makes rapid switching cheaper and
+more predictable. Preparation failures carry their original identity and never
+paint another workspace's media.
 
 **Consequence.** Every started transition reaches a terminal state; at rest
 started equals completed + discarded + failed and released equals that terminal
-total. Multiple animations advance every tick without waiting for one another;
-there is no FIFO animation scheduler or unbounded transition queue. The guard
-releases discarded resources immediately and preserves survivors' clocks.
-Preparation uses a bounded worker pool; probing, first-frame decode and native
-poster generation never run on the paint thread. The daemon has a dedicated
-paint thread and a separate theme-sync thread so palette/template work cannot
-stall animation, and the watcher submits events directly to the engine.
-Post-switch cut re-asserts are deferred until the output has no active animation.
+total. Superseded pending jobs are skipped rather than decoded, and discarded
+transition resources are released immediately. Preparation uses a bounded worker
+pool; probing, first-frame decode and native poster generation never run on the
+paint thread. The daemon has a dedicated paint thread and a separate theme-sync
+thread so palette/template work cannot stall animation, and the watcher submits
+events directly to the engine. Post-switch cut re-asserts are deferred until the
+output has no active animation.
 
-## One output compositor with immutable opaque layers
+## One presentation owner per output
 
-**Decision.** A monitor has one physical presentation surface and one compositor.
-Every transition owns private render state and immutable `Arc<Frame>` source and
-destination snapshots. Layers are ordered by sequence id; because all current
-effects produce full-screen opaque frames, the highest-sequence layer is the
-visible composed frame and exactly one coherent frame is presented per output
-per available compositor callback. A newer transition captures the immutable
-destination snapshot of the previously activated transition (or seeded image) as
-its source snapshot. `completed_top` records the newest completed destination,
-so a late older completion cannot overwrite a newer final wallpaper. Every due
-transition renders its own frames independently into a private target,
-including occluded layers; the highest-sequence frame is selected for
-composition, occluded frames are counted separately, and each transition still
-generates its terminal frame before release.
+**Decision.** A monitor has one physical presentation surface and one
+presentation owner. The active transition owns private render state and
+immutable `Arc<Frame>` source and destination snapshots; at most one coherent
+frame is presented per output per available compositor callback. A newer
+transition may reuse the superseded destination frame or seeded image as its
+source snapshot and shares already fitted frames when the same wallpaper is
+requested consecutively. `completed_top` records the newest committed
+destination. Only the active transition renders frames; there is no multi-layer
+composition or occluded-transition rendering.
 
-**Why.** Letting many transitions each submit fullscreen frames to the same
-surface would race on buffers and let an older final frame win. Opaque top-wins
-composition is deterministic, requires no per-tick multi-pass blending for the
-current effect set, and preserves visual continuity through the captured source
-snapshot. Reference-counted frames and a private scratch target per transition
-keep GPU/CPU resources alive for the transition lifecycle without aliasing.
+**Why.** Latest-request-wins already makes the newest destination visually
+dominant, so rendering and composing older transitions only wasted compute and
+memory. One active transition per output is deterministic, avoids competing
+presenters and framebuffer races, and keeps rendering simple while preserving
+smooth animation and immutable snapshots.
 
 **Consequence.** Duration remains a timeline target, not a guarantee of physical
 presentation. Final frames are retried on backpressure until accepted or a 5 s
-stall bound fails the transition; backpressure never stops independent clocks
-or frame generation. `FrameRenderer::clone_frame`/private targets are the only
-snapshot mechanisms; shared mutable targets are not allowed. Diagnostics
-(`status.runtime`) identify per-output and per-transition progress, lifecycle,
-rendered/composited/occluded/presented frame counts, terminal-frame state and
-frame intervals.
+stall bound fails the transition; backpressure never resets the visible clock.
+Diagnostics (`status.runtime`) identify per-output and active-transition
+progress, lifecycle, frame counts, terminal-frame state and frame intervals.
 
 ## Memory is bounded by bytes and lifecycle
 
@@ -166,11 +154,11 @@ frame intervals.
 the `preloaded`/`frame_cache` caches are gone, completed snapshots retain
 metadata only, stills decode through the `image` crate without FFmpeg, and
 animated media keeps a small ≤160 px palette thumbnail in the palette chain while
-the full poster remains the pixel fallback. Active transition buffers are
-bounded by the global concurrency guard (10 active transitions by default,
-oldest discarded immediately at the limit) and each transition reuses one
-full-resolution target after presentation; pending preparation holds at most
-`MAX_PENDING_PREPARED_BYTES_PER_OUTPUT = 48 MiB`. The CPU resampler is a
+the full poster remains the pixel fallback. There is at most one active
+transition per output, so transition buffers are bounded by that lifecycle; each
+transition reuses one full-resolution target after presentation and fitted
+source/destination frames may be shared across consecutive requests while alive.
+Superseded pending preparation is skipped and released immediately. The CPU resampler is a
 streaming row pass with one output allocation instead of a full-size float
 intermediate. FFmpeg is never linked into the executable: the C shim `dlopen`s
 it on first native decode, MP4/MOV/M4V use Lugwall's own sample-table demuxer
@@ -181,8 +169,8 @@ outside the decoder; decoders keep running while an active transition source or
  destination references their path (so transitions animate from live media) and
 stop as soon as the last reference releases. Stopped workers are joined by a
 bounded reaper thread, duplicate `(monitor, path)` sessions are prevented, and
-terminal transitions occluded before presentation release immediately instead
-of retaining their frame budgets. The daemon bounds glibc to one arena and pins
+superseded or failed transitions release their decode references immediately.
+The daemon bounds glibc to one arena and pins
 `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` to 256 KiB so freed full-frame buffers are
 unmapped instead of retained by per-worker arenas; after the last FFmpeg decoder
 closes the shim drops clean file-backed pages of NODELETE companion libraries
@@ -202,12 +190,10 @@ static daemon settles at ≈6.5–7.1 MiB RSS (peak ≈22 MiB during the initial
 decode); after visiting animated playback, returning to static and idling it
 settles at ≈7.7–9.1 MiB RSS with PSS/USS ≈5–6.3 MiB (target < 10 MiB).
 Continuous 1080p MP4 playback stays at ≈55–63 MiB RSS (target < 70 MiB), with
-FFmpeg libraries unloaded after the last decoder stops. A rapid burst spanning
-several distinct animated paths can temporarily peak while their decoder and
-transition references coexist, then returns below 10 MiB once the references
-release; the global concurrency guard discards the oldest active transition
-when more than 10 are requested, releasing its frames and decoder references
-immediately while surviving transitions keep their progress. The GPU fallback
+FFmpeg libraries unloaded after the last decoder stops. Rapid switching keeps
+at most one active transition per output and skips superseded preparation, so
+transient peaks stay bounded by the current transition and release immediately
+when it is superseded. The GPU fallback
 path clears all reachable GPU frames and
 presentation state before switching to CPU, and `status.runtime` exposes byte,
 per-session playback and per-transition timing diagnostics. `live/` bounds
@@ -259,8 +245,8 @@ schedules frames.
 the wallpaper from Lugwall's transitions: the old video could stop during a
 switch, the poster and palette depended on an external `ffmpeg` command, and
 playback state did not belong to the engine's resource lifecycle. Native decoding
-lets GIF/video frames enter the same concurrent transition compositor as stills,
-keeps media alive while a transition references it, and makes diagnostics
+lets GIF/video frames enter the same transition renderer as stills, keeps media
+alive while a transition references it, and makes diagnostics
 report decoded/presented/dropped frames and decoder errors.
 
 **Consequence.** Builds require `pkg-config` and FFmpeg development headers;
@@ -289,15 +275,16 @@ effect-specific setup before the clock starts. FrameTransition::render receives
 the current immutable source/destination frames every tick so live media
 updates do not restart a transition.
 
-**Why.** Adding an effect should not duplicate admission, pacing, composition or
-Wayland behaviour. Keeping clocks independent of frame count means an occluded or
-backpressured transition still finishes on its own timeline.
+**Why.** Adding an effect should not duplicate admission, pacing or Wayland
+behaviour. Keeping the visible clock based on elapsed time means preparation or
+backpressure does not shorten or reset the animation.
 
-**Consequence.** The old single-paint cancellation model and paint-generation
-epochs are gone. `pacing::FrameScheduler` remains a pure 60 Hz timing helper for
-tests/metrics, while live progress is computed from elapsed wall time;
-duplicates are limited to consecutive identical workspace events for the same
-output, and `duration_ms` is not an end-to-end display guarantee.
+**Consequence.** Each accepted paint has one active transition per output;
+latest-request-wins discards superseded work before it can render stale frames.
+`pacing::FrameScheduler` remains a pure 60 Hz timing helper for tests/metrics,
+while live progress is computed from elapsed wall time; duplicates are limited
+to consecutive identical workspace events for the same output, and
+`duration_ms` is not an end-to-end display guarantee.
 
 ## Graphics backends share one pipeline
 

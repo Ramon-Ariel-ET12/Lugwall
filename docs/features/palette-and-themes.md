@@ -99,8 +99,8 @@ templates.
 ## Interactions
 
 - **Wallpapers and transitions:** the newest committed destination determines
-  the palette; late older completions and discarded transitions do not publish
-  stale changes.
+  the palette; superseded or discarded transitions never publish stale
+  changes.
 - **Playback:** animated wallpapers sample their cached poster/thumbnail, so
   palette changes never decode the full video stream.
 - **Clients:** subscribe to `palette.changed` and `theme.changed`; both carry

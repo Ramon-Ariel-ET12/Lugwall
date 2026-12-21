@@ -16,7 +16,7 @@ compartido de `lugwall-core`.
 |---|---|
 | `lugwall-core` | Las estructuras de `config.toml`, las ubicaciones XDG, el contrato de render compartido (`Effect`, `Easing`, `Direction`, `TransitionSpec`, límites de fotograma), pistas de medios y `MediaKind`. Sin lógica de motores. |
 | `lugwall-cpu` | Backend de píxeles CPU: ajuste cover-fit y renderizado de transiciones por efecto (`Transition`). `lugwall-wallpaper` lo adapta como `FrameRenderer::Cpu`. |
-| `lugwall-wallpaper` | Asignaciones por monitor y espacio, sondeo/primer fotograma/póster nativos con FFmpeg, sesiones decodificadoras acotadas (bucles GIF/vídeo, fotogramas inmutables con marca de tiempo), preparación asíncrona, composición concurrente de transiciones, observador de Hyprland y presentación tras `SurfaceBackend` (layer-shell con `wl_shm`/DMA-BUF o `NullBackend` sin compositor). |
+| `lugwall-wallpaper` | Asignaciones por monitor y espacio, sondeo/primer fotograma/póster nativos con FFmpeg, sesiones decodificadoras acotadas (bucles GIF/vídeo, fotogramas inmutables con marca de tiempo), preparación asíncrona, transiciones con última petición ganadora, observador de Hyprland y presentación tras `SurfaceBackend` (layer-shell con `wl_shm`/DMA-BUF o `NullBackend` sin compositor). |
 | `lugwall-gpu` | Backend Vulkan opcional (`ash`, cargado dinámicamente) con la característica `gpu`: sondeo de dispositivo/formatos, texturas GPU, shaders de cover-fit, transición y desenfoque usando el contrato compartido, lectura de vuelta y exportación DMA-BUF con modificadores DRM. Todo el `unsafe` de Vulkan está aislado en tipos RAII; no depende de Wayland. |
 | `lugwall-colors` | Extracción de color del primer fotograma de una imagen/GIF/vídeo, generación de paletas (asignaciones oscura + clara, compañero base16 de 16 ranuras), el documento JSON de paleta, la caché de paletas direccionada por contenido y el motor de plantillas: compilar, renderizar, escribir, hooks, además del catálogo de plantillas de usuario/sistema (`seed`, `restore`, fallback). |
 | `lugwall` | La capa de aplicación. Es dueña del flujo (fondo → paleta → JSON → plantillas), del demonio JSON-RPC, del archivo de estado duradero y de la CLI. Es el único crate que enlaza ambos motores. |
@@ -26,26 +26,19 @@ compartido de `lugwall-core`.
 **Motor de fondos.** Responde una pregunta: *qué imagen se ve en esta salida y
 cómo es*. Las asignaciones viven en un archivo TOML por monitor dentro del
 directorio de fondos. Los eventos de espacio se capturan al llegar como
-instantáneas inmutables etiquetadas con secuencia; por salida, las peticiones se
-admiten en orden de evento aunque la preparación asíncrona de medios termine en
-otro orden. Las transiciones iniciadas tienen relojes independientes por tiempo
-transcurrido, instantáneas inmutables de origen/destino y ciclos explícitos
-`Created → Running → Completed|Discarded|Failed → Released`. Los cambios de
-espacio nunca cancelan transiciones ya iniciadas y las transiciones nunca esperan
-en una cola FIFO de animación. Una guarda global de concurrencia permite 10
-transiciones activas por defecto: en el límite se descarta de inmediato la más
-antigua y empieza la nueva. La preparación de medios se acota aparte (64
-peticiones en curso por salida y 48 MiB de medios preparados). Un compositor determinista por
-salida ordena capas opacas de pantalla completa por secuencia, presenta un único
-fotograma coherente por llamada de fotograma disponible y mantiene autoritativo
-el destino completado más reciente para que una finalización antigua tardía no
-lo sobrescriba. Cada transición pendiente renderiza sus propios fotogramas de
-forma independiente, incluidas las capas ocluidas; todas generan su fotograma
-terminal antes de liberarse, y los diagnósticos distinguen fotogramas
-renderizados, compuestos y ocluidos. La preparación corre fuera del hilo de
-pintado en un grupo de trabajadores acotado (cuatro trabajadores y preparación
-pendiente presupuestada por bytes; los fotogramas completos nunca se guardan
-entre peticiones). Las imágenes fijas se decodifican con el crate `image`; los
+instantáneas inmutables etiquetadas con secuencia. Cada salida tiene como máximo
+una petición pendiente y una transición activa: una petición más reciente sustituye
+la preparación pendiente anterior y cualquier transición activa en esa salida,
+descartándola de inmediato y liberando sus fotogramas, objetivos de render y
+referencias de decodificador obsoletas. Las transiciones tienen ciclos explícitos
+`Created → Running → Completed|Discarded|Failed → Released`, relojes
+independientes por salida y no hay cola FIFO de animación. Solo la transición
+actual renderiza fotogramas; los fotogramas ajustados de origen/destino pueden
+reutilizarse entre peticiones consecutivas. Un dueño de presentación por salida
+presenta como máximo un fotograma coherente por llamada de fotograma disponible.
+La preparación corre fuera del hilo de pintado en un grupo de trabajadores
+acotado; los trabajos sustituidos se omiten y los fotogramas completos nunca se
+guardan entre transiciones. Las imágenes fijas se decodifican con el crate `image`; los
 fondos GIF/vídeo se decodifican nativamente con FFmpeg cargado perezosamente
 (demuxer nativo MP4/MOV/M4V; `libavformat` solo para otros contenedores) en hilos
 marcados por tiempo por `(monitor, ruta)` que mantienen un solo fotograma BGRA
@@ -114,12 +107,12 @@ presentación del motor, mientras un trabajador separado atiende trabajos RPC y
 cadenas de paleta/plantillas y un hilo de sincronización de tema actualiza los
 colores del último espacio confirmado del monitor enfocado. Un hilo de cambios
 dedicado vacía el buzón del observador y envía peticiones de espacio con
-asignación atómica de secuencia; las transiciones de espacio concurrentes se
-ejecutan bajo la guarda global de concurrencia. Los avisos de tema se agrupan al
-último y una generación obsoleta de paleta nunca se publica; `palette.json`
-global sigue al monitor enfocado. Las peticiones explícitas concurrentes
-`wallpaper.set` se agrupan en cola y un renderizado lento de paleta o un hook
-nunca bloquea los fotogramas de animación.
+asignación atómica de secuencia; la última petición ganadora sustituye
+transiciones pendientes/activas anteriores por salida. Los avisos de tema se
+agrupan al último y una generación obsoleta de paleta nunca se publica;
+`palette.json` global sigue al monitor enfocado. Las peticiones explícitas
+concurrentes `wallpaper.set` se agrupan en cola y un renderizado lento de paleta
+o un hook nunca bloquea los fotogramas de animación.
 
 ## Ciclo de vida del demonio
 

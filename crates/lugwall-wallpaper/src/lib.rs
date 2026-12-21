@@ -1,18 +1,17 @@
 //! Lugwall wallpaper engine.
 //!
 //! This crate owns everything about placing pixels on a screen: per-monitor and
-//! per-workspace assignments, still-image decoding and preloading, concurrent
+//! per-workspace assignments, still-image decoding and preloading, latest-wins
 //! transition lifecycles, native animated playback, the
 //! Hyprland workspace watcher, and presentation behind [`SurfaceBackend`].
 //!
-//! Workspace requests are resolved in request-sequence order into immutable
-//! source/destination snapshots. Active transitions progress concurrently from
-//! independent elapsed-time clocks, and the renderer composes them under a
-//! global concurrency guard (default limit [`MAX_ACTIVE_TRANSITIONS`]): at the
-//! limit the oldest active transition is discarded immediately instead of being
-//! queued. The core engine is synchronous and time-injected
-//! ([`Engine::step_presentations`]); the daemon drives it from its dedicated
-//! paint thread, and tests drive it with a virtual clock.
+//! Each output has at most one pending request and one active transition. A
+//! newer request supersedes older pending preparation and the active transition
+//! on that output, discarding it immediately instead of queueing or rendering
+//! occluded concurrent layers. Other outputs progress independently. The core
+//! engine is synchronous and time-injected ([`Engine::step_presentations`]);
+//! the daemon drives it from its dedicated paint thread, and tests drive it
+//! with a virtual clock.
 
 pub mod assign;
 pub mod backend;
@@ -66,24 +65,10 @@ use crate::render::{CpuRenderer, Frame, FrameRenderer, GraphicsInfo, RenderError
 use crate::scene::{ActiveTransition, WallpaperSnapshot};
 use crate::transition::{Direction, Easing, Effect};
 
-/// Maximum number of concurrently active transitions across all outputs.
-/// When a new prepared transition would exceed this limit, the oldest active
-/// transition is discarded immediately (never queued behind a FIFO scheduler).
-/// Change this single value if profiling justifies a different default.
-pub const MAX_ACTIVE_TRANSITIONS: usize = 10;
-/// Maximum decoded bytes retained by prepared-but-unadmitted requests on one
-/// output. Requests beyond the budget remain in media preparation until an
-/// earlier result is admitted or released. Keeping this bounded prevents rapid
-/// workspace bursts from pinning unbounded source frames before admission while
-/// still allowing workers to fill the global transition concurrency guard.
-const MAX_PENDING_PREPARED_BYTES_PER_OUTPUT: usize = 48 * 1024 * 1024;
-/// Maximum media-preparation requests in flight per output. Overflow is
-/// explicit backpressure (reported and counted), never an unbounded queue.
-pub const MAX_PENDING_REQUESTS_PER_OUTPUT: usize = 64;
-/// Number of background media preparation workers. Four workers keep rapid
-/// workspace transitions supplied without blocking the presentation owner,
-/// while the bounded pending byte budget still caps decoded frame retention.
-pub const PREP_WORKERS: usize = 4;
+/// Number of background media preparation workers. Latest-request-wins means
+/// only the current request per output needs decoding; two workers keep that
+/// path responsive without parallel stale decodes consuming CPU and memory.
+pub const PREP_WORKERS: usize = 2;
 /// Bounded preparation job queue.
 pub const PREP_QUEUE_CAP: usize = 128;
 /// A visible transition that cannot present a frame for this long is failed
@@ -261,9 +246,6 @@ struct PendingRequest {
     prep_bytes: usize,
     /// Actual decoded bytes retained once `prepared` holds an image.
     prepared_bytes: usize,
-    /// Observed decoded size for a result that did not fit the pending budget;
-    /// prevents immediate re-submission until room exists.
-    deferred_hint: usize,
     /// Request arrival time used for event-to-preparation and first-visible
     /// latency diagnostics.
     received_at: Instant,
@@ -306,14 +288,28 @@ struct CompletedLayer {
     kind: RequestKind,
 }
 
+/// Previous destination kept while its replacement prepares so a latest-wins
+/// switch can reuse the already fitted frame instead of decoding it again.
+#[derive(Clone)]
+struct SupersededSource {
+    sequence_id: u64,
+    snapshot: WallpaperSnapshot,
+    kind: RequestKind,
+}
+
 struct OutputRuntime {
     output_id: String,
-    active: Vec<ActiveTransition>,
+    /// Latest transition on this output. A newer request supersedes it, so at
+    /// most one transition renders at a time per monitor.
+    active: Option<ActiveTransition>,
     /// Snapshot of the transition currently removed from `active` for a
-    /// synchronous backend presentation. Diagnostics include it so status
-    /// never observes a false gap while a frame is being submitted.
+    /// synchronous backend render/presentation. Diagnostics include it so
+    /// status never observes a false gap while a frame is being submitted.
     presenting: Option<TransitionDiagnostics>,
-    pending: BTreeMap<u64, PendingRequest>,
+    /// Latest request waiting for media preparation; older requests are
+    /// superseded rather than queued.
+    pending: Option<PendingRequest>,
+    superseded_source: Option<SupersededSource>,
     completed_top: Option<CompletedLayer>,
     presented_frame: Option<Arc<Frame>>,
     presented_path: Option<String>,
@@ -351,9 +347,10 @@ impl OutputRuntime {
     fn new(output_id: &str) -> Self {
         Self {
             output_id: output_id.to_string(),
-            active: Vec::new(),
+            active: None,
             presenting: None,
-            pending: BTreeMap::new(),
+            pending: None,
+            superseded_source: None,
             completed_top: None,
             presented_frame: None,
             presented_path: None,
@@ -385,32 +382,15 @@ impl OutputRuntime {
         }
     }
 
-    fn remove_pending(&mut self, sequence_id: u64) -> Option<PendingRequest> {
-        let pending = self.pending.remove(&sequence_id)?;
-        if pending.prep_scheduled {
-            self.pending_prep_scheduled_bytes = self
-                .pending_prep_scheduled_bytes
-                .saturating_sub(pending.prep_bytes);
-        }
-        self.pending_prepared_bytes = self
-            .pending_prepared_bytes
-            .saturating_sub(pending.prepared_bytes);
+    fn take_pending(&mut self) -> Option<PendingRequest> {
+        let pending = self.pending.take()?;
+        self.pending_prepared_bytes = 0;
+        self.pending_prep_scheduled_bytes = 0;
         Some(pending)
     }
 
-    fn clear_pending(&mut self) -> Vec<PendingRequest> {
-        let pending: Vec<PendingRequest> =
-            std::mem::take(&mut self.pending).into_values().collect();
-        self.pending_prepared_bytes = 0;
-        self.pending_prep_scheduled_bytes = 0;
-        pending
-    }
-
     fn active_reserved_bytes(&self) -> usize {
-        self.active
-            .iter()
-            .map(|t| t.reserved_bytes)
-            .fold(0usize, usize::saturating_add)
+        self.active.as_ref().map_or(0, |t| t.reserved_bytes)
     }
 }
 
@@ -439,6 +419,9 @@ pub struct Engine {
     stop_requested: AtomicBool,
     counters: Mutex<EngineCounters>,
     results: Mutex<BTreeMap<u64, RequestResult>>,
+    /// Lifecycle events raised by request submission (superseded transitions)
+    /// and drained into the next `StepReport`.
+    queued_events: Mutex<Vec<EngineEvent>>,
     prep: PrepService,
     stepping: Mutex<()>,
     wake: WakeCouple,
@@ -570,6 +553,7 @@ impl Engine {
             stop_requested: AtomicBool::new(false),
             counters: Mutex::new(EngineCounters::default()),
             results: Mutex::new(BTreeMap::new()),
+            queued_events: Mutex::new(Vec::new()),
             prep,
             stepping: Mutex::new(()),
             wake,
@@ -780,14 +764,16 @@ impl Engine {
             let (monitor, pending, active) = {
                 let mut out = locks::lock(&handle);
                 let monitor = out.output_id.clone();
-                let pending = out.clear_pending();
-                let active: Vec<ActiveTransition> = std::mem::take(&mut out.active);
-                if !active.is_empty() || !pending.is_empty() {
+                let pending = out.take_pending();
+                let active: Option<ActiveTransition> = out.active.take();
+                out.presenting = None;
+                out.superseded_source = None;
+                if active.is_some() || pending.is_some() {
                     out.incomplete = true;
                 }
                 (monitor, pending, active)
             };
-            for pending in pending {
+            if let Some(pending) = pending {
                 locks::lock(&self.counters).failed_requests += 1;
                 self.record_result(RequestResult {
                     sequence_id: pending.request.sequence_id,
@@ -801,7 +787,7 @@ impl Engine {
                     kind: pending.request.kind,
                 });
             }
-            for t in active {
+            if let Some(t) = active {
                 locks::lock(&self.counters).failed_transitions += 1;
                 locks::lock(&self.counters).released_transitions += 1;
                 self.record_result(RequestResult {
@@ -824,7 +810,7 @@ impl Engine {
         self.get_output_handle(monitor)
             .map(|h| {
                 let out = locks::lock(&h);
-                !out.active.is_empty() || !out.pending.is_empty()
+                out.active.is_some() || out.pending.is_some()
             })
             .unwrap_or(false)
     }

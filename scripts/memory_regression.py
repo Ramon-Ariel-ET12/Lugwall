@@ -1131,7 +1131,7 @@ cache = false
             repeated = self.sample("after_repeated_visits")
             self.verify_clean_static("after_repeated_visits", repeated, self.images[2])
 
-            # 7. Rapid workspace bursts with concurrent transitions.
+            # 7. Rapid workspace bursts with latest-request-wins transitions.
             for _ in range(4):
                 for ws in (1, 2, 3, 4, 5, 6, 7, 8, 9):
                     self.focus(ws)

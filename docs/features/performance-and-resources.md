@@ -1,7 +1,7 @@
 # Performance and resources
 
 Lugwall is a long-lived per-user daemon, so idle memory, playback memory,
-transition concurrency and resource release are product contracts rather than
+transition compute and resource release are product contracts rather than
 best-effort optimizations.
 
 ## Memory targets
@@ -31,19 +31,22 @@ preparation.
   full-resolution frame cache. Released heap pages are returned once all
   outputs are idle.
 - **No full-frame caches:** still images are decoded per request and released
-  after use; completed layers retain metadata only.
-- **Preparation:** media decoding runs asynchronously with bounded workers,
-  bounded pending jobs and a bounded prepared-byte budget. Overflow is explicit
-  backpressure, not an unbounded queue.
+  after use; completed layers retain metadata only. The single active transition
+  may reuse a fitted source/destination frame across consecutive requests while
+  it is alive, and releases it with the transition.
+- **Preparation:** media decoding runs asynchronously in a small bounded worker
+  pool. Superseded preparation jobs are skipped rather than decoded, and only
+  the newest pending request per output is retained; there is no unbounded job
+  or transition queue.
 - **Playback:** each active `(monitor, path)` has at most one decoder session
   and at most one decoded frame in flight outside the decoder. Frames are
   acknowledged when consumed; stale frames are dropped rather than queued.
   Decoders and their libraries are released when the last reference ends.
-- **Transitions:** at most 10 active transitions globally by default. Starting
-  a new transition at the limit discards the oldest active one immediately,
-  dropping its frames, render targets, renderer job and unreferenced playback
-  state. There is no waiting animation queue and no unbounded intermediate
-  buffer cache.
+- **Transitions:** latest-request-wins keeps at most one active transition per
+  output. A newer request discards an older active or pending transition
+  immediately, dropping its frames, render targets and renderer job before the
+  replacement starts. Only the current transition computes frames; there is no
+  concurrent occluded-transition rendering or FIFO scheduler.
 - **GPU:** `auto` deliberately selects the CPU renderer and `wl_shm` so a
   Vulkan driver is not loaded into a static idle daemon. Explicit `gpu` opts
   into Vulkan/DMA-BUF and does not meet the static budget because driver/LLVM
@@ -52,16 +55,18 @@ preparation.
 - **Configuration:** the daemon does not maintain a growing state database;
   configuration/assignment files are authoritative and derived state is bounded.
 
-## Transition stress behavior
+## Rapid switching behavior
 
-Rapid workspace switching can create more requests than the concurrency limit.
-The guard discards the oldest active transition and starts the new one; other
-active transitions keep their clocks and complete normally. The visible output
-stays deterministic (newest accepted destination wins), discarded resources
-are released in the same paint step, and the final workspace's wallpaper and
-palette converge. `status.runtime.counters` reports active/started/completed/
-discarded/released counts and peak concurrency; the production audit records
-transition concurrency and discarded counts during a rapid mixed stress burst.
+Rapid workspace switching replaces the pending request and discards the current
+transition on that output instead of computing several obsolete animations.
+The newest request starts as soon as its media is ready, the final workspace’s
+wallpaper and palette converge, and discarded transitions release their
+resources immediately. Other outputs are independent.
+
+`status.runtime.counters` reports active/started/completed/discarded/failed/
+released counts and peak concurrency; the production audit records transition
+max-active (at most one per output) and discarded counts during a rapid mixed
+stress burst alongside CPU, RSS/PSS/USS and GPU telemetry.
 
 ## Validation and reporting
 

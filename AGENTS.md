@@ -8,7 +8,7 @@ before changing code, scripts, packaging or documentation.
 
 - `crates/lugwall-core` — configuration/XDG paths, shared render types
   (`Effect`, `Easing`, `Direction`, `TransitionSpec`), media hints.
-- `crates/lugwall-wallpaper` — assignments, decoding/preparation, concurrent
+- `crates/lugwall-wallpaper` — assignments, decoding/preparation, latest-wins
   transitions, native GIF/video playback, Hyprland workspace following and
   layer-shell presentation (CPU/`wl_shm` or optional Vulkan/DMA-BUF).
 - `crates/lugwall-cpu` — CPU cover-fit and transition rendering.
@@ -45,25 +45,24 @@ before changing code, scripts, packaging or documentation.
   application layer wires them without adding desktop-specific knowledge.
   Integrations are `[templates.<name>]` entries/hooks — Lugwall must not know
   Quickshell, GTK, KDE, kitty, zellij, etc.
-- Workspace request resolution and animation lifecycles are separate. Every
-  accepted workspace change starts its own transition; workspace changes never
-  cancel previously started transitions, never reset/freeze/modify their
-  progress, and never wait in a FIFO animation queue.
-- Concurrency is bounded globally at **10 active transitions** by default. At
-  the limit, discard the oldest active transition immediately, release its
-  resources and start the new one; untouched transitions keep progressing.
-  Track active/completed/discarded/released/failed counts; never build an
-  unbounded transition queue. This limit is a resource-policy constant — adjust
-  it only with full validation and audit.
-- Rendering has one presentation owner per output. Composition is deterministic
-  newest-opaque-layer-wins: older transitions still render/advance (including
-  occluded), but never overwrite a newer destination; one coherent frame per
-  available compositor callback; no competing presenters, no framebuffer races,
-  no unbounded intermediate frame buffers.
+- Latest request wins per output. A new paint supersedes older pending media
+  preparation and any active transition on that output; at most one active and
+  one pending transition exist per output, with no FIFO animation queue and no
+  concurrent occluded transition rendering. Other outputs progress
+  independently.
+- A superseded transition is discarded immediately and its frames, render
+  targets, renderer job and stale playback references are released. Only the
+  current transition computes frames; source/destination fitted frames may be
+  reused across consecutive requests for that output. Track
+  active/completed/discarded/failed/released counts and keep
+  `started = completed + discarded + failed`, `released = started` at rest.
+- Rendering has one presentation owner per output with one active transition;
+  no competing presenters, framebuffer races, stale-transition resurrection or
+  unbounded intermediate buffers.
 - CLI/config owns user-facing animation settings (effect, duration, easing); the
   daemon applies the requested transition to future paints; the renderer
-  executes/composes; the concurrency guard bounds active transitions. Do not
-  hardcode user choices/durations in daemon orchestration.
+  executes it; latest-request-wins bounds transition work. Do not hardcode user
+  choices/durations in daemon orchestration.
 - Static idle must remain timer-free/no-render-loop, with no decoders, live
   frames, FFmpeg/Vulkan mappings or retained full frames. Full-frame caches are
   forbidden; decoded frames are released after use. `malloc_trim` runs only when
@@ -158,12 +157,15 @@ Deployment: `scripts/setup.sh bin|git` validates the existing config, builds
 the selected AUR package without installing, audits its exact candidate binary
 first, then installs/verifies the installed binary and starts/verifies the
 daemon. Never restart production with an unvalidated candidate; never overwrite
-user configuration.
+user configuration. On the developer machine the external `arch-setup` Hyprland
+Lua config starts the daemon at session start with `exec-once` theme
+`hl.exec_cmd("lugwall daemon run")`; keep that as the single autostart path
+(systemd user unit disabled) rather than adding a competing autostart.
 
 ## Current limitations
 
-- Static startup/initial-load and concurrent transition peaks exceed steady
-  budgets transiently and are reported separately; static steady idle passes.
+- Static startup/initial-load and transition peaks exceed steady budgets
+  transiently and are reported separately; static steady idle passes.
 - Explicit GPU mode exceeds the memory budgets due to driver/LLVM pages.
 - Live audit verification is on one Hyprland monitor with one animated
   wallpaper and AMD RADV; multi-monitor and multiple dynamic wallpapers are
@@ -197,9 +199,9 @@ user configuration.
      Do not claim adaptation without live testing.
 2. **Priority 2 — Multi-monitor/multi-dynamic audit coverage.** Extend the real
    audit configuration/run to exercise focused-monitor palette switching,
-   global cross-monitor transition eviction and dynamic→dynamic transitions with
-   at least two animated wallpapers; verify transition stress metrics
-   (concurrency/discarded counts) remain bounded.
+   per-output latest-wins transitions and dynamic→dynamic transitions with at
+   least two animated wallpapers; verify transition stress metrics (max active
+   per output and discarded counts) remain bounded.
 3. **Priority 3 — Diagnostics hardening.** Consider persistent/bounded daemon
    stderr capture for detached mode and cross-process palette publication
    locking if observed failures justify them; always rerun the production audit

@@ -33,14 +33,17 @@ fn preparation_failure_is_explicit_and_never_reassociates_another_workspace() {
     let t0 = Instant::now();
     let mut events = Vec::new();
     submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 200, Easing::Linear);
-    submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 200, Easing::Linear);
     step_at(&eng, t0, 0, &mut events);
     advance(&eng, t0, 10, 300, 10, &mut events);
+    assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 200]);
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 200, Easing::Linear);
+    step_at(&eng, t0, 310, &mut events);
     let diag = eng.diagnostics();
     assert_eq!(diag.counters.started_transitions, 1);
     assert_eq!(diag.counters.completed_transitions, 1);
     assert_eq!(diag.counters.failed_transitions, 0);
     assert_eq!(diag.counters.failed_requests, 1);
+    assert_eq!(diag.counters.discarded_transitions, 0);
     assert!(eng.active_transitions("DP-1").is_empty());
     assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 200]);
     let failed: Vec<_> = events
@@ -241,15 +244,14 @@ fn final_frame_backpressure_is_retried_and_completes() {
 }
 
 #[test]
-fn active_transition_global_cap_evicts_oldest_and_preserves_survivor_progress() {
+fn latest_wins_replaces_active_transition_and_releases_frames() {
     let dir = temp_dir("cap");
     let backend = Arc::new(RecordingBackend::default());
-    let total_transitions = MAX_ACTIVE_TRANSITIONS + 4;
-    let count = total_transitions + 1;
+    let count = 6i32;
     let mut prefill = Vec::new();
     let mut entries = Vec::new();
     let mut files = Vec::new();
-    for ws in 1..=count as i32 {
+    for ws in 1..=count {
         let rgb = [((ws * 17) % 230) as u8, ((ws * 31) % 230) as u8, 90];
         let p = dir.join(format!("ws{ws}.png"));
         png(&p, 16, 12, rgb);
@@ -268,100 +270,49 @@ fn active_transition_global_cap_evicts_oldest_and_preserves_survivor_progress() 
     eng.seed_shown("DP-1", 1, &files[0].to_string_lossy());
     let t0 = Instant::now();
     let mut events = Vec::new();
-    // First fill the global limit (10 active) and let them run for 100 ms.
-    for ws in 2..=MAX_ACTIVE_TRANSITIONS as i32 + 1 {
-        submit_ws(
-            &eng,
-            (ws - 1) as u64,
-            "DP-1",
-            ws,
-            Effect::Slide,
-            400,
-            Easing::Linear,
-        );
-    }
-    step_at(&eng, t0, 0, &mut events);
-    assert_eq!(eng.active_transitions("DP-1").len(), MAX_ACTIVE_TRANSITIONS);
-    advance(&eng, t0, 10, 100, 10, &mut events);
-    let before: Vec<_> = eng
-        .active_transitions("DP-1")
-        .into_iter()
-        .map(|t| (t.sequence_id, t.current_progress, t.started_at_ms))
-        .collect();
-    assert!(before.iter().all(|t| t.1 > 0.15));
 
-    // Four more requests exceed the limit: the four oldest active
-    // transitions are evicted, the newest starts immediately, and the
-    // surviving transitions keep their original clock and progress.
-    for offset in 0..4u64 {
-        let ws = (MAX_ACTIVE_TRANSITIONS as u64 + 2 + offset) as i32;
-        submit_ws(
-            &eng,
-            MAX_ACTIVE_TRANSITIONS as u64 + 1 + offset,
-            "DP-1",
-            ws,
-            Effect::Slide,
-            400,
-            Easing::Linear,
-        );
-    }
+    submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 400, Easing::Linear);
+    step_at(&eng, t0, 0, &mut events);
+    advance(&eng, t0, 10, 100, 10, &mut events);
+    let first = &eng.active_transitions("DP-1")[0];
+    assert!(first.current_progress > 0.15);
+    assert!(eng.diagnostics().outputs["DP-1"].active_frame_bytes > 0);
+
+    // A newer request immediately replaces the running transition: only one
+    // transition exists, the old one is discarded and its buffers are freed.
+    submit_ws(&eng, 2, "DP-1", 3, Effect::Slide, 400, Easing::Linear);
+    let superseded = eng.diagnostics();
+    assert_eq!(superseded.counters.discarded_transitions, 1);
+    assert_eq!(superseded.counters.started_transitions, 1);
+    assert!(superseded.outputs["DP-1"].active_transitions.is_empty());
     step_at(&eng, t0, 100, &mut events);
-    let active = eng.active_transitions("DP-1");
-    assert_eq!(active.len(), MAX_ACTIVE_TRANSITIONS);
-    let active_sequences: Vec<u64> = active.iter().map(|t| t.sequence_id).collect();
+    let out = eng.diagnostics();
+    assert_eq!(out.outputs["DP-1"].active_transitions.len(), 1);
+    assert_eq!(out.outputs["DP-1"].active_transitions[0].sequence_id, 2);
+    assert_eq!(out.counters.started_transitions, 2);
+    assert_eq!(out.counters.discarded_transitions, 1);
+    assert_eq!(out.counters.completed_transitions, 0);
+    assert_eq!(out.counters.released_transitions, 1);
+    assert_eq!(out.counters.max_concurrent_transitions, 1);
     assert_eq!(
-        active_sequences,
-        (5..=MAX_ACTIVE_TRANSITIONS as u64 + 4).collect::<Vec<_>>()
-    );
-    assert_eq!(eng.diagnostics().outputs["DP-1"].pending_transitions, 0);
-    let after: HashMap<u64, _> = active
-        .iter()
-        .map(|t| (t.sequence_id, (t.current_progress, t.started_at_ms)))
-        .collect();
-    for (seq, progress, started_at_ms) in &before {
-        if *seq <= 4 {
-            assert!(!after.contains_key(seq), "oldest seq {seq} was not evicted");
-            continue;
-        }
-        let (new_progress, new_started) = after[seq];
-        assert_eq!(new_started, *started_at_ms, "seq {seq} clock was reset");
-        assert_eq!(
-            new_progress, *progress,
-            "seq {seq} progress changed when the new transition started"
-        );
-    }
-    let diag = eng.diagnostics();
-    assert_eq!(diag.counters.started_transitions, total_transitions as u64);
-    assert_eq!(diag.counters.discarded_transitions, 4);
-    assert_eq!(diag.counters.completed_transitions, 0);
-    assert_eq!(diag.counters.released_transitions, 4);
-    assert_eq!(diag.counters.failed_transitions, 0);
-    assert_eq!(
-        diag.counters.max_concurrent_transitions,
-        MAX_ACTIVE_TRANSITIONS
+        eng.request_result(1).unwrap().state,
+        RequestState::Discarded
     );
     assert_eq!(
         events
             .iter()
             .filter(|e| matches!(e, EngineEvent::TransitionDiscarded { .. }))
             .count(),
-        4
-    );
-    assert_eq!(
-        eng.request_result(1).unwrap().state,
-        RequestState::Discarded
+        1
     );
 
     advance(&eng, t0, 110, 700, 10, &mut events);
     let diag = eng.diagnostics();
     assert_eq!(diag.counters.failed_transitions, 0);
-    assert_eq!(diag.counters.started_transitions, total_transitions as u64);
-    assert_eq!(
-        diag.counters.completed_transitions,
-        MAX_ACTIVE_TRANSITIONS as u64
-    );
-    assert_eq!(diag.counters.discarded_transitions, 4);
-    assert_eq!(diag.counters.released_transitions, total_transitions as u64);
+    assert_eq!(diag.counters.started_transitions, 2);
+    assert_eq!(diag.counters.completed_transitions, 1);
+    assert_eq!(diag.counters.discarded_transitions, 1);
+    assert_eq!(diag.counters.released_transitions, 2);
     assert_eq!(
         diag.counters.started_transitions,
         diag.counters.completed_transitions + diag.counters.discarded_transitions
@@ -370,19 +321,9 @@ fn active_transition_global_cap_evicts_oldest_and_preserves_survivor_progress() 
     assert_eq!(diag.outputs["DP-1"].pending_transitions, 0);
     assert_eq!(diag.outputs["DP-1"].active_frame_bytes, 0);
     assert_eq!(diag.outputs["DP-1"].active_render_targets, 0);
-    let last_png = &files[count - 1];
-    let last_decoded = decoded(
-        16,
-        12,
-        [
-            (((count as i32) * 17) % 230) as u8,
-            (((count as i32) * 31) % 230) as u8,
-            90,
-        ],
-    );
     let last = backend.last("DP-1").unwrap();
-    assert_eq!(&last.pixels[0..4], &last_decoded.rgba[0..4]);
-    assert!(last_png.is_file());
+    let expected = decoded(16, 12, [51, 93, 90]);
+    assert_eq!(&last.pixels[0..4], &expected.rgba[0..4]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

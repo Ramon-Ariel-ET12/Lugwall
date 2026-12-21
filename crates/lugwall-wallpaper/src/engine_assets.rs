@@ -132,12 +132,10 @@ impl Engine {
         if out.requested_workspace.as_deref() != Some(ws.as_str()) {
             return false;
         }
-        let latest_pending = out.pending.values().last().map(|p| &p.request);
-        if let Some(req) = latest_pending {
+        if let Some(req) = out.pending.as_ref().map(|p| &p.request) {
             return req.workspace.as_deref() == Some(ws.as_str()) && req.path == path;
         }
-        let latest_active = out.active.iter().max_by_key(|t| t.sequence_id);
-        if let Some(t) = latest_active {
+        if let Some(t) = &out.active {
             return t.destination.workspace.as_deref() == Some(ws.as_str())
                 && t.destination.path == path;
         }

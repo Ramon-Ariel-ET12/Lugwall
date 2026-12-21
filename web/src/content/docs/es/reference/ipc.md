@@ -96,14 +96,14 @@ demonio para aplicar un `graphics.backend` modificado.
 `transition`, `easing` y `duration_ms` efectivos, además de las listas soportadas
 y los valores por defecto; Quickshell y otros clientes leen estos valores en
 lugar de mantener una segunda copia. `status.runtime` es diagnóstico aditivo del
-motor de transiciones concurrente:
+motor de transiciones con última petición ganadora:
 
 ```json
 {
   "counters": {
     "started_transitions": 12,
-    "completed_transitions": 12,
-    "discarded_transitions": 0,
+    "completed_transitions": 8,
+    "discarded_transitions": 4,
     "failed_transitions": 0,
     "released_transitions": 12,
     "prepared_requests": 12,
@@ -111,10 +111,10 @@ motor de transiciones concurrente:
     "stale_events": 0,
     "unmapped_events": 0,
     "overload_events": 0,
-    "max_concurrent_transitions": 10,
-    "max_pending_requests": 4,
+    "max_concurrent_transitions": 1,
+    "max_pending_requests": 1,
     "composited_frames": 84,
-    "occluded_frames": 42,
+    "occluded_frames": 0,
     "presented_frames": 84,
     "backpressure_retries": 0,
     "gpu_fallbacks": 0
@@ -239,23 +239,21 @@ duración, progreso, estado de ciclo de vida (`created`, `running`, `completed`,
 fotogramas renderizados/compuestos/ocluidos/presentados, estado del fotograma
 terminal, próxima fecha, intervalos y tiempos (`prep_duration_ms`,
 `event_to_first_visible_ms`, `admission_to_first_submit_ms`,
-`first_submit_to_present_ms`, `visible_duration_ms`). Las transiciones ocluidas
-renderizan sus propios fotogramas sin presentarlos.
-`started_transitions` es igual a la suma de `completed_transitions`,
-`discarded_transitions` y `failed_transitions` cuando todo el trabajo se asienta;
-`released_transitions` es igual a ese total terminal. Los cambios de espacio
-nunca cancelan transiciones ya iniciadas; por defecto se ejecutan hasta 10
-transiciones activas globalmente y superar el límite descarta de inmediato la
-transición activa más antigua para que empiece la nueva. Las transiciones
-descartadas liberan sus recursos sin contar como completadas ni fallidas.
+`first_submit_to_present_ms`, `visible_duration_ms`). Hay como máximo una
+transición activa por salida; una petición nueva sustituye y descarta de
+inmediato el trabajo pendiente/activo anterior. `started_transitions` es igual a
+la suma de `completed_transitions`, `discarded_transitions` y
+`failed_transitions` cuando todo el trabajo se asienta; `released_transitions`
+es igual a ese total terminal. Las transiciones descartadas liberan sus recursos
+sin contar como completadas ni fallidas.
 
 Los eventos de espacio reciben identificadores de secuencia monótonos de forma
-atómica al enviarse y se admiten en ese orden por salida aunque la preparación
-termine en otro orden. Una ráfaga `4 → 3 → 4` ejecuta transiciones concurrentes
-bajo la guarda de concurrencia y termina con el fondo del espacio 4;
-`wallpaper.changed`/`palette.changed` se publican para el destino confirmado más
-reciente del monitor enfocado, nunca para una finalización antigua tardía ni para
-sobrescrituras de un monitor no enfocado.
+atómica al enviarse; la última petición ganadora procesa la petición más reciente
+por salida y descarta transiciones pendientes/activas anteriores. Una ráfaga
+`4 → 3 → 4` termina con el fondo del espacio 4; `wallpaper.changed`/`palette.changed`
+se publican para el destino confirmado más reciente del monitor enfocado, nunca
+para una finalización antigua tardía ni para sobrescrituras de un monitor no
+enfocado.
 
 `wallpaper.set` con `wallpaper_only` pinta y asigna sin generar una paleta ni
 renderizar plantillas, y no publica `palette.changed` / `theme.changed`. Con

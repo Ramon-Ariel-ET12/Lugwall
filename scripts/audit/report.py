@@ -173,7 +173,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"- **Transition stress**: {rapid_counters.get('requests', '?')} workspace requests, "
             f"max active {rapid_counters.get('max_active', '?')} "
-            f"(limit {rapid_counters.get('concurrency_limit', 10)}), "
+            f"(one per output, limit {rapid_counters.get('concurrency_limit', 1)}), "
             f"completed +{rapid_counters.get('completed_delta', 0)}, "
             f"discarded +{rapid_counters.get('discarded_delta', 0)}, "
             f"released +{rapid_counters.get('released_delta', 0)}, "

@@ -94,13 +94,13 @@ cliente que vuelve a aplicar la paleta llamando otra vez a `set` repetiría la
 animación después de que el espacio cambió, así que la paleta debe regenerarse con
 `lugwall palette generate`, que escribe el JSON y las plantillas sin pintar.
 
-Cada cambio de espacio aceptado inicia su propia transición en cuanto sus medios
-están listos; un cambio nuevo no cancela ni reinicia el progreso de una
-transición ya iniciada. Por defecto hay como máximo 10 transiciones activas
-globalmente. En ese límite se descarta de inmediato la transición activa más
-antigua y empieza la nueva; las demás transiciones activas siguen avanzando y
-liberan sus recursos al completarse. No existe una cola FIFO de animación.
-Consulta [Transiciones concurrentes](../../guides/wallpapers/#transiciones-concurrentes).
+Cada salida tiene como máximo una transición activa y una petición pendiente. Un
+cambio más reciente sustituye la preparación pendiente anterior y cualquier
+transición activa en esa salida, descarta sus recursos de inmediato y empieza
+cuando sus medios están listos. Las demás salidas conservan transiciones y
+progreso independientes. No hay cola FIFO de animación ni renderizado concurrente
+de transiciones ocluidas. Consulta
+[Transiciones: gana la última petición](../../guides/wallpapers/#transiciones-gana-la-última-petición).
 
 `easing` se aplica al progreso normalizado antes de que cualquier efecto renderice
 un fotograma. Por defecto es la curva cúbica simétrica `ease-in-out`; `ease-out`

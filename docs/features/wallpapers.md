@@ -74,8 +74,8 @@ refresh the palette and templates after a workspace change.
 The daemon listens to compositor workspace and monitor events. A switch resolves
 the captured workspace identity to its assignment without substituting a later
 global query. Each accepted workspace switch is its own paint; rapid switches
-start concurrent transitions under the global concurrency guard and converge on
-the final workspace and palette.
+follow latest-request-wins per output, discarding older pending/active work and
+converging on the final workspace and palette.
 
 At startup, the daemon paints the active workspace mapping before reporting
 readiness so a restart never leaves the background blank. A workspace event for
@@ -90,16 +90,14 @@ lugwall wallpaper preview-clear -m DP-1               # restore the assignment
 ```
 
 A preview is temporary and never changes the assignment file. It uses the
-configured transition, participates in the same resource guard and palette
-policy as other paints, and clearing it repaints the saved assignment. If a
-preview is evicted by the concurrency guard, the previously committed wallpaper
-is restored rather than making the preview permanent.
+configured transition and palette policy and is superseded by newer paints on
+the same output. Clearing it repaints the saved assignment; a superseded
+preview never becomes the committed wallpaper.
 
 ## Interactions
 
 - **Transitions:** every non-duplicate accepted change animates once; see
-  [Transitions](transitions.md) for concurrent behavior, eviction and
-  composition.
+  [Transitions](transitions.md) for latest-request-wins behavior and cleanup.
 - **Playback:** animated destinations and sources keep decoders alive only
   while referenced; changing from animated to static releases them promptly.
 - **Palette and themes:** the committed destination drives palette selection;

@@ -265,14 +265,14 @@ impl Engine {
             return false;
         }
         if out.requested_workspace.as_deref() == Some(workspace.to_string().as_str()) {
-            if let Some(pending) = out.pending.values().last() {
+            if let Some(pending) = &out.pending {
                 if pending.request.workspace.as_deref() == Some(workspace.to_string().as_str())
                     && pending.request.path == path
                 {
                     return true;
                 }
             }
-            if let Some(active) = out.active.iter().max_by_key(|t| t.sequence_id) {
+            if let Some(active) = &out.active {
                 if active.destination.workspace.as_deref() == Some(workspace.to_string().as_str())
                     && active.destination.path == path
                 {

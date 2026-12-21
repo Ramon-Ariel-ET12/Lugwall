@@ -97,8 +97,8 @@ Highlights:
   allocation accounting and in-place transition frame updates) in a headless
   environment.
 - `crates/lugwall-wallpaper/src/tests/{concurrency,lifecycle,media,memory}.rs`
-  cover deterministic concurrent transitions, native media playback, lifecycle
-  and byte-budget regressions.
+  cover deterministic latest-request-wins transitions, native media playback,
+  lifecycle and resource-release regressions.
 - `crates/lugwall/tests/integration.rs` and
   `crates/lugwall/tests/integration/{daemon,cli,workspace}.rs` exercise the
   daemon chain, IPC ordering, state persistence and the CLI.

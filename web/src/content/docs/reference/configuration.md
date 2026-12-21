@@ -94,13 +94,12 @@ the workspace had changed, so the palette has to be regenerated with
 `lugwall palette generate`, which writes the JSON and templates without
 painting.
 
-Every accepted workspace change starts its own transition as soon as its media
-is ready; a newer change does not cancel, restart or reset a previously started
-transition. Up to 10 transitions are active globally by default. At that limit
-the oldest active transition is discarded immediately and the new one starts;
-other active transitions keep progressing and release their resources on
-completion. There is no FIFO animation queue. See
-[Concurrent transitions](../../guides/wallpapers/#concurrent-transitions).
+Each output has at most one active transition and one pending request. A newer
+change supersedes older pending preparation and any active transition on that
+output, discards its resources immediately and starts when its media is ready.
+Other outputs keep independent transitions and progress. There is no FIFO
+animation queue or concurrent occluded-transition rendering. See
+[Latest-request-wins transitions](../../guides/wallpapers/#latest-request-wins-transitions).
 
 `easing` is applied to the normalized progress before any effect renders a
 frame. The default is the symmetric cubic `ease-in-out`; `ease-out` keeps the

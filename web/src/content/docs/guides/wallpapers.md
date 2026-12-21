@@ -120,30 +120,26 @@ pre-switch snapshot. Duplicate event-driven repaints of a target already showing
 are skipped.
 :::
 
-### Concurrent transitions
+### Latest-request-wins transitions
 
-Every accepted workspace change starts its own transition as soon as its media
-is ready. Workspace changes do not cancel earlier transitions, and a new
-transition never restarts, resets or freezes the progress of one already
-running. Transitions do not wait in a FIFO animation queue.
+Each output has at most one active transition and one pending request. A newer
+wallpaper change supersedes older pending preparation and any active transition
+on the same output; superseded work is discarded immediately, releasing its
+frames, render targets and unreferenced decoder state. Other outputs keep their
+own transitions and progress independently. There is no FIFO animation queue
+and no concurrent occluded-transition rendering.
 
-At most **10 transitions** are active globally by default. When a newly prepared
-transition would exceed the limit, the oldest active transition is discarded and
-the new one starts immediately; other active transitions keep their progress and
-finish normally. A discarded transition releases its frames, render targets and
-unreferenced playback state immediately. There is no unbounded transition queue.
-
-Multiple active transitions for one monitor are composed deterministically:
-the newest accepted destination is the opaque visible layer, older transitions
-still advance independently but never overwrite a newer destination, and one
-coherent frame is presented per available compositor frame callback. The final
-workspace wallpaper and focused-monitor palette converge on the newest accepted
-destination.
+The newest request starts as soon as its media is ready and never restarts or
+resets an older transition because that older transition has already been
+discarded. One presentation owner per monitor renders and presents one coherent
+frame per available compositor frame callback. The final workspace wallpaper and
+focused-monitor palette converge on the newest accepted destination.
 
 `status.runtime.counters` tracks `started_transitions`,
 `completed_transitions`, `discarded_transitions`, `failed_transitions`,
 `released_transitions` and `max_concurrent_transitions`; active transitions are
 listed per output under `status.runtime.outputs.<output>.active_transitions`.
+At rest `started = completed + discarded + failed` and `released = started`.
 
 ## Hardware acceleration
 
@@ -301,7 +297,7 @@ stay applied; only automatic following is lost. See
 GIF and video assignments are decoded natively by Lugwall through FFmpeg's
 libraries; no external player process is started. A bounded decoder thread per
 active `(monitor, path)` produces timestamped immutable frames, enters the same
-concurrent transition compositor as stills, and loops when it reaches the end.
+transition renderer as stills, and loops when it reaches the end.
 Animated media keeps decoding while an active transition references it as a
 source or destination, and stops after release. The palette samples a natively
 encoded poster frame (or the still image). `lugwall status --json` reports

@@ -108,7 +108,8 @@ diagnostics distinguish:
 - active transitions and their progress, lifecycle state, frame counts and
   timing;
 - pending media preparation;
-- active/completed/discarded/failed/released transition counters;
+- active/completed/discarded/failed/released transition counters, with
+  `started = completed + discarded + failed` and `released = started` at rest;
 - playback paths/sessions, live frames and decoder errors;
 - presentation callback state and pool ownership.
 
@@ -120,8 +121,9 @@ falls back to the CPU renderer and reports the reason in `graphics`.
 
 - Workspace events are captured by identity at ingestion; monitor attribution
   for bare multi-monitor events uses discovery rather than assuming focus.
-- Workspace changes never cancel started transitions; concurrency is bounded by
-  the transition guard described in [Transitions](transitions.md).
+- A newer paint request on an output supersedes older pending preparation and
+  the active transition on that output; other outputs keep progressing. See
+  [Transitions](transitions.md).
 - The daemon remains responsive for status/IPC while transitions and palette
   work run; palette/template work does not block animation frames.
 - The daemon owns no persistent assignment database and never overwrites user
