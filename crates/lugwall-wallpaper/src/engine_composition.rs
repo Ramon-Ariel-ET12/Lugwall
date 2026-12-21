@@ -117,17 +117,17 @@ impl Engine {
                         out.live_frames
                             .get(&t.source.path)
                             .cloned()
-                            .unwrap_or_else(|| Arc::clone(&t.source.frame))
+                            .or_else(|| t.source.frame.clone())
                     } else {
-                        Arc::clone(&t.source.frame)
+                        t.source.frame.clone()
                     };
                     let new_frame = if t.destination.animated {
                         out.live_frames
                             .get(&t.destination.path)
                             .cloned()
-                            .unwrap_or_else(|| Arc::clone(&t.destination.frame))
+                            .or_else(|| t.destination.frame.clone())
                     } else {
-                        Arc::clone(&t.destination.frame)
+                        t.destination.frame.clone()
                     };
                     (t, old_frame, new_frame, progress, final_due)
                 })
@@ -135,22 +135,31 @@ impl Engine {
             let Some((mut t, old_frame, new_frame, progress, final_due)) = next else {
                 break;
             };
-            t.source.frame = Arc::clone(&old_frame);
-            t.destination.frame = Arc::clone(&new_frame);
+            t.source.frame = old_frame.clone();
+            t.destination.frame = new_frame.clone();
 
             if final_due && t.duration.is_zero() {
                 // Instant cuts have no renderer job; the current destination
-                // frame is their terminal frame.
-                t.front = Some(Arc::clone(&new_frame));
+                // frame (when present) is their terminal frame. Animated cuts
+                // may complete without a poster frame and let the first live
+                // playback frame reach the screen.
+                t.front = new_frame.clone();
                 t.front_presented = false;
                 t.terminal_frame_rendered = true;
                 t.rendered_frames = t.rendered_frames.saturating_add(1);
                 t.last_frame_at = Some(now);
                 t.last_reported_progress = 1.0;
                 t.next_due = now;
-            } else if let Err((error, gpu)) =
-                self.render_transition_frame(&mut t, &old_frame, &new_frame, progress, now)
-            {
+            } else if let Err((error, gpu)) = {
+                let (tw, th) = (t.width, t.height);
+                let new = new_frame.unwrap_or_else(|| {
+                    Arc::new(self.renderer().blank(tw, th).expect("validated frame size"))
+                });
+                let old = old_frame.unwrap_or_else(|| {
+                    Arc::new(self.renderer().blank(tw, th).expect("validated frame size"))
+                });
+                self.render_transition_frame(&mut t, &old, &new, progress, now)
+            } {
                 self.finish_failed(t, error, gpu, name, handle, now, report);
                 continue;
             }
@@ -209,6 +218,9 @@ impl Engine {
                 frame: Arc<Frame>,
             },
             Fallback(CompletedLayer),
+            CompleteOnly {
+                t: Box<ActiveTransition>,
+            },
         }
         let mut stall_failed: Option<ActiveTransition> = None;
         let action = {
@@ -242,9 +254,13 @@ impl Engine {
                     } else if ready {
                         let t = out.active.remove(index);
                         let final_frame = t.terminal_frame_rendered;
-                        Presentation::Transition {
-                            t: Box::new(t),
-                            final_frame,
+                        if t.front.is_none() && t.destination.frame.is_none() {
+                            Presentation::CompleteOnly { t: Box::new(t) }
+                        } else {
+                            Presentation::Transition {
+                                t: Box::new(t),
+                                final_frame,
+                            }
                         }
                     } else {
                         if out.stall_since.is_none() {
@@ -308,11 +324,12 @@ impl Engine {
             Presentation::None => {}
             Presentation::LiveFrame { layer, frame } => {
                 let (w, h) = self.output_size(name).unwrap_or((0, 0));
+                let path = layer.snapshot.path.clone();
                 match self.backend.present_frame(name, &frame, w, h) {
                     Ok(()) => {
                         {
                             let mut out = locks::lock(handle);
-                            out.presented_frame = Some(Arc::clone(&frame));
+                            out.presented_frame = None;
                             out.presented_path = Some(layer.snapshot.path.clone());
                             out.presented_workspace = layer.snapshot.workspace.clone();
                             out.presented_workspace_id = layer.snapshot.workspace_id;
@@ -323,6 +340,11 @@ impl Engine {
                             out.retry_at = None;
                             out.stall_since = None;
                             out.live_pending_present = false;
+                            // The compositor holds its own reference to the
+                            // SHM/DMA-BUF buffer now. Release the CPU frame
+                            // reference so the decoder can reuse one frame
+                            // worth of memory while continuous playback runs.
+                            out.live_frames.remove(&layer.snapshot.path);
                             if let Some(rt) = out.playback.get_mut(&layer.snapshot.path) {
                                 rt.frames_presented = rt.frames_presented.saturating_add(1);
                             }
@@ -332,6 +354,8 @@ impl Engine {
                             counters.presented_frames += 1;
                             counters.playback_frames_presented += 1;
                         }
+                        drop(frame);
+                        self.player.frame_consumed(name, &path);
                     }
                     Err(RenderError::Backpressure(_)) => {
                         let mut out = locks::lock(handle);
@@ -339,23 +363,39 @@ impl Engine {
                         locks::lock(&self.counters).backpressure_retries += 1;
                     }
                     Err(e) => {
-                        let mut out = locks::lock(handle);
-                        out.live_pending_present = false;
-                        out.incomplete = true;
+                        {
+                            let mut out = locks::lock(handle);
+                            out.live_pending_present = false;
+                            out.incomplete = true;
+                            out.live_frames.remove(&path);
+                        }
+                        drop(frame);
+                        self.player.frame_consumed(name, &path);
                         debug_log(&format!("live playback presentation failed on {name}: {e}"));
                     }
                 }
             }
             Presentation::Fallback(layer) => {
                 let (w, h) = self.output_size(name).unwrap_or((0, 0));
-                match self
-                    .backend
-                    .present_frame(name, &layer.snapshot.frame, w, h)
-                {
+                let fallback_frame = layer.snapshot.frame.clone().or_else(|| {
+                    let pixel_path = if layer.snapshot.animated {
+                        self.poster_pixel_path(&layer.snapshot.path)
+                    } else {
+                        layer.snapshot.path.clone()
+                    };
+                    self.lazy_frame_from_path(&pixel_path, w, h, &self.renderer())
+                });
+                let Some(fallback_frame) = fallback_frame else {
+                    let mut out = locks::lock(handle);
+                    out.incomplete = true;
+                    out.needs_fallback_present = false;
+                    return;
+                };
+                match self.backend.present_frame(name, &fallback_frame, w, h) {
                     Ok(()) => {
                         {
                             let mut out = locks::lock(handle);
-                            out.presented_frame = Some(Arc::clone(&layer.snapshot.frame));
+                            out.presented_frame = None;
                             out.presented_path = Some(layer.snapshot.path.clone());
                             out.presented_workspace = layer.snapshot.workspace.clone();
                             out.presented_workspace_id = layer.snapshot.workspace_id;
@@ -396,12 +436,23 @@ impl Engine {
                     }
                 }
             }
+            Presentation::CompleteOnly { mut t } => {
+                t.state = TransitionState::Completed;
+                self.finish_completed(*t, false, true, handle, now, report);
+            }
             Presentation::Transition { mut t, final_frame } => {
                 let (w, h) = (t.width, t.height);
                 let frame = if final_frame {
                     t.front
                         .clone()
-                        .unwrap_or_else(|| Arc::clone(&t.destination.frame))
+                        .or_else(|| t.destination.frame.clone())
+                        .unwrap_or_else(|| {
+                            Arc::new(
+                                self.renderer()
+                                    .blank(t.width, t.height)
+                                    .expect("validated frame size"),
+                            )
+                        })
                 } else {
                     match t.front.as_ref() {
                         Some(frame) => Arc::clone(frame),
@@ -421,7 +472,7 @@ impl Engine {
                         if final_frame {
                             let mut t = *t;
                             t.state = TransitionState::Completed;
-                            self.finish_completed(t, frame, true, true, handle, now, report);
+                            self.finish_completed(t, true, true, handle, now, report);
                         } else {
                             let seq = t.sequence_id;
                             let dest_path = t.destination.path.clone();
@@ -431,7 +482,7 @@ impl Engine {
                             let dest_palette = t.destination.palette_path.clone();
                             {
                                 let mut out = locks::lock(handle);
-                                out.presented_frame = Some(Arc::clone(&frame));
+                                out.presented_frame = None;
                                 out.presented_path = Some(dest_path);
                                 out.presented_workspace = dest_ws;
                                 out.presented_workspace_id = dest_ws_id;
@@ -440,14 +491,25 @@ impl Engine {
                                 out.presented_sequence = Some(seq);
                                 out.retry_at = None;
                                 out.stall_since = None;
+                                // The presented frame is now the backend's
+                                // responsibility. Reuse the older front as the
+                                // next scratch target instead of retaining two
+                                // full-resolution targets per transition.
+                                if let Some(previous) = t.front.take() {
+                                    match Arc::try_unwrap(previous) {
+                                        Ok(frame) => {
+                                            if t.scratch.is_none() {
+                                                t.scratch = Some(frame);
+                                            }
+                                        }
+                                        Err(arc) => t.recycle = Some(arc),
+                                    }
+                                }
+                                let _ = seq;
                                 out.active.push(*t);
                                 out.active.sort_by_key(|x| x.sequence_id);
-                                if let Some(active) =
-                                    out.active.iter_mut().find(|x| x.sequence_id == seq)
-                                {
-                                    Self::recycle_scratch(active);
-                                }
                             }
+                            drop(frame);
                             locks::lock(&self.counters).presented_frames += 1;
                         }
                     }
@@ -494,7 +556,7 @@ impl Engine {
             if newer {
                 out.completed_top = Some(CompletedLayer {
                     sequence_id: t.sequence_id,
-                    snapshot: t.destination.clone(),
+                    snapshot: t.destination.metadata(),
                     kind: t.request_kind,
                 });
             }
@@ -576,7 +638,6 @@ impl Engine {
     fn finish_completed(
         &self,
         t: ActiveTransition,
-        frame: Arc<Frame>,
         presented: bool,
         emit_commit: bool,
         handle: &Arc<Mutex<OutputRuntime>>,
@@ -584,8 +645,7 @@ impl Engine {
         report: &mut StepReport,
     ) {
         let is_new_top;
-        let mut destination_snapshot = t.destination.clone();
-        destination_snapshot.frame = Arc::clone(&frame);
+        let destination_snapshot = t.destination.metadata();
         {
             let mut out = locks::lock(handle);
             is_new_top = out
@@ -596,17 +656,14 @@ impl Engine {
             if is_new_top {
                 out.completed_top = Some(CompletedLayer {
                     sequence_id: t.sequence_id,
-                    snapshot: destination_snapshot.clone(),
+                    snapshot: destination_snapshot.metadata(),
                     kind: t.request_kind,
                 });
                 out.live_pending_present = false;
-                if destination_snapshot.animated {
-                    out.live_frames
-                        .insert(destination_snapshot.path.clone(), Arc::clone(&frame));
-                }
+                out.latest_destination = Some(destination_snapshot.metadata());
             }
             out.last_completed_sequence = out.last_completed_sequence.max(t.sequence_id);
-            out.presented_frame = Some(Arc::clone(&frame));
+            out.presented_frame = None;
             out.presented_path = Some(t.destination.path.clone());
             out.presented_workspace = t.destination.workspace.clone();
             out.presented_workspace_id = t.destination.workspace_id;
@@ -685,8 +742,8 @@ impl Engine {
                     .is_ok()
                 {
                     t.state = TransitionState::Completed;
-                    t.destination.frame = Arc::clone(&cpu_frame);
-                    self.finish_completed(t, cpu_frame, true, true, handle, now, report);
+                    t.destination.frame = Some(Arc::clone(&cpu_frame));
+                    self.finish_completed(t, true, true, handle, now, report);
                     return;
                 }
             }

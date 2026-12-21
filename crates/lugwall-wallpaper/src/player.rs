@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -19,6 +20,17 @@ use crate::decode::{is_animated, Decoded};
 use crate::media::{self, NativeDecoder};
 
 pub use crate::media::{poster_key, poster_path};
+
+/// Small palette-sampling derivative of the poster. Palette extraction decodes
+/// this thumbnail instead of the full-resolution fallback frame, so switching
+/// to an animated wallpaper does not allocate a full RGB frame while playback
+/// is already running.
+pub fn palette_thumb_path(cache_dir: &Path, video: &Path) -> PathBuf {
+    let poster = poster_path(cache_dir, video);
+    let mut name = poster.file_stem().unwrap_or_default().to_os_string();
+    name.push(".palette.png");
+    poster.with_file_name(name)
+}
 
 #[derive(Debug, Error)]
 pub enum PlayerError {
@@ -76,6 +88,15 @@ pub trait Player: Send + Sync {
     }
     /// Wake callback used when a decoder publishes a frame.
     fn set_wake_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
+    /// A presented or discarded frame buffer is no longer needed; the native
+    /// player may decode the next frame. Default is a no-op for test doubles.
+    fn frame_consumed(&self, _monitor: &str, _path: &str) {}
+    /// Pause decoding while a transition covers the layer. Test doubles keep
+    /// their scripted events; the native player releases its FFmpeg decoder
+    /// and frame pool until resumed or stopped.
+    fn suspend(&self, _monitor: &str, _path: &str) {}
+    /// Restart decoding for a path after a transition reveals it again.
+    fn resume(&self, _monitor: &str, _path: &str) {}
 }
 
 type SessionKey = (String, String);
@@ -84,6 +105,7 @@ struct Session {
     cancel: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     rx: Receiver<PlaybackEvent>,
+    ack_tx: mpsc::Sender<()>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -93,6 +115,7 @@ type WakeHook = Arc<dyn Fn() + Send + Sync>;
 
 pub struct NativePlayer {
     sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
+    paused: Arc<Mutex<std::collections::HashSet<SessionKey>>>,
     retired: Arc<Mutex<Vec<JoinHandle<()>>>>,
     wake: Arc<Mutex<Option<WakeHook>>>,
 }
@@ -107,6 +130,7 @@ impl NativePlayer {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            paused: Arc::new(Mutex::new(std::collections::HashSet::new())),
             retired: Arc::new(Mutex::new(Vec::new())),
             wake: Arc::new(Mutex::new(None)),
         }
@@ -166,6 +190,7 @@ impl Player for NativePlayer {
     }
 
     fn stop(&self, monitor: &str) {
+        crate::locks::lock(&self.paused).retain(|(m, _)| m != monitor);
         let removed: Vec<Session> = {
             let mut sessions = crate::locks::lock(&self.sessions);
             let keys: Vec<SessionKey> = sessions
@@ -181,8 +206,9 @@ impl Player for NativePlayer {
     }
 
     fn stop_path(&self, monitor: &str, path: &str) {
-        let removed =
-            crate::locks::lock(&self.sessions).remove(&(monitor.to_string(), path.to_string()));
+        let key = (monitor.to_string(), path.to_string());
+        crate::locks::lock(&self.paused).remove(&key);
+        let removed = crate::locks::lock(&self.sessions).remove(&key);
         if let Some(session) = removed {
             self.stop_sessions(vec![session]);
         }
@@ -197,6 +223,9 @@ impl Player for NativePlayer {
         }
         self.reap_finished();
         let key = (monitor.to_string(), path.to_string());
+        if crate::locks::lock(&self.paused).contains(&key) {
+            return Ok(());
+        }
         {
             let sessions = crate::locks::lock(&self.sessions);
             if let Some(session) = sessions.get(&key) {
@@ -205,7 +234,8 @@ impl Player for NativePlayer {
                 }
             }
         }
-        let (tx, rx) = mpsc::sync_channel::<PlaybackEvent>(1);
+        let (tx, rx) = mpsc::sync_channel::<PlaybackEvent>(0);
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
         let cancel = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
         let worker_cancel = Arc::clone(&cancel);
@@ -219,11 +249,15 @@ impl Player for NativePlayer {
                 }
             };
             let mut loop_offset: i64 = 0;
+            // Align the pacing clock to the first frame that reaches the
+            // engine: engine origin is established on that same arrival.
+            let mut session_start: Option<Instant> = None;
             let mut last_pts: i64 = 0;
             let mut last_duration: i64 = 1;
             let mut decoder = match NativeDecoder::open(Path::new(&path_owned)) {
                 Ok(d) => d,
                 Err(err) => {
+                    notify();
                     let _ = tx.send(PlaybackEvent::Error(err));
                     worker_running.store(false, Ordering::SeqCst);
                     notify();
@@ -235,15 +269,45 @@ impl Player for NativePlayer {
                     Ok(Some(frame)) => {
                         last_pts = frame.timing.pts_us;
                         last_duration = frame.timing.duration_us.max(1);
+                        let total_pts = loop_offset.saturating_add(last_pts);
                         let event = PlaybackEvent::Frame(PlaybackFrame {
                             image: frame.image,
-                            pts_us: loop_offset.saturating_add(last_pts),
+                            pts_us: total_pts,
                             duration_us: last_duration,
                         });
+                        // Pace the decoder to the media timeline instead of
+                        // decoding frames hours ahead into queues. Keep the
+                        // sleep interruptible so stopping playback is prompt.
+                        let start = *session_start.get_or_insert_with(Instant::now);
+                        let target = start + Duration::from_micros(total_pts.max(0) as u64);
+                        while !worker_cancel.load(Ordering::SeqCst) {
+                            let now = Instant::now();
+                            if now >= target {
+                                break;
+                            }
+                            std::thread::sleep((target - now).min(Duration::from_millis(8)));
+                        }
+                        if worker_cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        // Rendezvous channel: wake the paint thread first,
+                        // then block until it takes this frame. The worker
+                        // holds at most one future buffer while the engine
+                        // holds the presented frame.
+                        notify();
                         if tx.send(event).is_err() {
                             break;
                         }
-                        notify();
+                        // Wait until the paint thread has presented or dropped
+                        // this frame before decoding the next one. This keeps
+                        // the live pipeline to one full-resolution CPU frame
+                        // instead of piling decoded frames ahead of a stalled
+                        // or slow presentation path.
+                        match ack_rx.recv_timeout(Duration::from_millis(150)) {
+                            Ok(()) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
                     }
                     Ok(None) => {
                         let span = decoder
@@ -259,6 +323,7 @@ impl Player for NativePlayer {
                         last_duration = 1;
                     }
                     Err(err) => {
+                        notify();
                         let _ = tx.send(PlaybackEvent::Error(err));
                         break;
                     }
@@ -274,6 +339,7 @@ impl Player for NativePlayer {
                 cancel,
                 running,
                 rx,
+                ack_tx,
                 handle: Some(handle),
             },
         );
@@ -282,6 +348,34 @@ impl Player for NativePlayer {
             self.stop_sessions(vec![previous]);
         }
         Ok(())
+    }
+
+    fn frame_consumed(&self, monitor: &str, path: &str) {
+        let sessions = crate::locks::lock(&self.sessions);
+        if let Some(session) = sessions.get(&(monitor.to_string(), path.to_string())) {
+            let _ = session.ack_tx.send(());
+        }
+    }
+
+    fn suspend(&self, monitor: &str, path: &str) {
+        let key = (monitor.to_string(), path.to_string());
+        crate::locks::lock(&self.paused).insert(key.clone());
+        let removed = crate::locks::lock(&self.sessions).remove(&key);
+        if let Some(session) = removed {
+            self.stop_sessions(vec![session]);
+        }
+        // Join promptly: the decoder's FFmpeg frame pool is the largest
+        // allocation released while a transition is on screen.
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *crate::locks::lock(&self.retired));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    fn resume(&self, monitor: &str, path: &str) {
+        let key = (monitor.to_string(), path.to_string());
+        crate::locks::lock(&self.paused).remove(&key);
+        let _ = self.play(monitor, path);
     }
 
     fn is_running(&self, monitor: &str) -> bool {
@@ -297,10 +391,10 @@ impl Player for NativePlayer {
         let Some(session) = sessions.get(&key) else {
             return Vec::new();
         };
-        // Pull at most the bounded channel's capacity per step: a fast decoder
-        // must see backpressure instead of flooding the engine timeline.
+        // Pull at most one frame per step: the rendezvous channel and the
+        // engine's single-slot pending queue bound live decoded frames.
         let mut out = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..1 {
             match session.rx.try_recv() {
                 Ok(event) => out.push(event),
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
@@ -385,7 +479,7 @@ pub fn ensure_poster(cache_dir: &Path, video: &Path) -> Result<PathBuf, PlayerEr
     }
     let probe = media::probe(video).map_err(PlayerError::Poster)?;
     let written =
-        media::write_poster(cache_dir, video, &probe.first).map_err(PlayerError::Poster)?;
+        media::write_poster(cache_dir, video, probe.first).map_err(PlayerError::Poster)?;
     prune_posters(cache_dir, &written);
     Ok(written)
 }

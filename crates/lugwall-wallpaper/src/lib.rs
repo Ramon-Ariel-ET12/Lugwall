@@ -64,29 +64,20 @@ use crate::render::{CpuRenderer, Frame, FrameRenderer, GraphicsInfo, RenderError
 use crate::scene::{ActiveTransition, WallpaperSnapshot};
 use crate::transition::{Direction, Easing, Effect};
 
-/// Prepared source media kept warm (bounded by both entry count and bytes).
-const PRELOADED_CAP: usize = 8;
-const PRELOADED_BYTES_CAP: usize = 8 * 1024 * 1024;
-/// Startup warming only decodes a handful of assignments so a large assignment
-/// file does not churn the whole set before the first paint.
-const PRELOAD_WARM_CAP: usize = 4;
-/// Cover-fitted frames kept warm (bounded by bytes so 4K frames cannot pin
-/// hundreds of MiB; enough entries for a typical multi-workspace set).
-const FRAME_CACHE_CAP: usize = 8;
-const FRAME_CACHE_BYTES_CAP: usize = 48 * 1024 * 1024;
 /// Maximum concurrently animating transitions on one output. Started
 /// transitions are never cancelled to make room; extra prepared requests wait
 /// in the ordered admission queue until an active slot is released.
 pub const MAX_ACTIVE_TRANSITIONS_PER_OUTPUT: usize = 16;
 /// Byte budget for frames reserved by active transitions on one output
 /// (destination frame, render targets and blur intermediates). The count cap
-/// above still applies; at 1080p this admits roughly five simultaneous
-/// transitions, at 4K one, instead of allowing 16 full-frame targets.
-pub const MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT: usize = 128 * 1024 * 1024;
+/// above still applies; at 1080p this admits four simultaneous transitions,
+/// at 4K one, instead of allowing 16 full-frame targets.
+pub const MAX_ACTIVE_FRAME_BYTES_PER_OUTPUT: usize = 96 * 1024 * 1024;
 /// Maximum decoded bytes retained by prepared-but-unadmitted requests on one
 /// output. Requests beyond the budget stay in the ordered queue and are
-/// decoded when an earlier request is admitted/released.
-const MAX_PENDING_PREPARED_BYTES_PER_OUTPUT: usize = 64 * 1024 * 1024;
+/// decoded when an earlier request is admitted/released. Keeping this small
+/// prevents rapid workspace bursts from pinning many source frames.
+const MAX_PENDING_PREPARED_BYTES_PER_OUTPUT: usize = 24 * 1024 * 1024;
 /// Maximum prepared/preparing requests queued behind the active transitions of
 /// one output. Overflow is explicit backpressure (reported and counted), never
 /// silent replacement of a running transition.
@@ -211,145 +202,8 @@ impl SurfaceBackend for NullBackend {
     }
 }
 
-/// Insertion-ordered cache with a hard entry cap and an optional byte budget.
-/// The oldest entry is evicted until both limits hold; a single value larger
-/// than the byte cap is still admitted alone so a frame is never uncacheable.
-#[derive(Debug)]
-struct Bounded<V> {
-    cap: usize,
-    byte_cap: usize,
-    bytes: usize,
-    map: HashMap<FrameKey, (V, usize)>,
-    order: VecDeque<FrameKey>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct FrameKey {
-    monitor: String,
-    path: String,
-    w: u32,
-    h: u32,
-    stamp: u64,
-}
-
-fn file_stamp(path: &str) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata(path) {
-        Ok(m) => {
-            m.len() ^ (m.mtime() as u64).rotate_left(24) ^ (m.mtime_nsec() as u64).rotate_left(48)
-        }
-        Err(_) => 0,
-    }
-}
-
-impl FrameKey {
-    fn new(monitor: &str, path: &str, w: u32, h: u32) -> Self {
-        Self {
-            monitor: monitor.to_string(),
-            path: path.to_string(),
-            w,
-            h,
-            stamp: file_stamp(path),
-        }
-    }
-
-    fn cache(path: &str) -> Self {
-        Self {
-            monitor: String::new(),
-            path: path.to_string(),
-            w: 0,
-            h: 0,
-            stamp: file_stamp(path),
-        }
-    }
-}
-
 fn prepared_bytes(media: &PreparedMedia) -> usize {
     media.image.as_ref().map_or(0, |image| image.rgba.len())
-}
-
-fn frame_bytes(frame: &Frame) -> usize {
-    match frame {
-        Frame::Cpu(bytes) => bytes.len(),
-        #[cfg(feature = "gpu")]
-        Frame::Gpu(tex) => (tex.width() as usize)
-            .saturating_mul(tex.height() as usize)
-            .saturating_mul(4),
-    }
-}
-
-impl<V: Clone> Bounded<V> {
-    fn new(cap: usize, byte_cap: usize) -> Self {
-        Self {
-            cap,
-            byte_cap,
-            bytes: 0,
-            map: HashMap::with_capacity(cap),
-            order: VecDeque::with_capacity(cap),
-        }
-    }
-
-    fn get(&self, key: &FrameKey) -> Option<V> {
-        self.map.get(key).map(|(value, _)| value.clone())
-    }
-
-    fn contains(&self, key: &FrameKey) -> bool {
-        self.map.contains_key(key)
-    }
-
-    fn evict(&mut self) {
-        while self.map.len() > self.cap || (self.bytes > self.byte_cap && self.map.len() > 1) {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some((_, weight)) = self.map.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(weight);
-            }
-        }
-    }
-
-    fn insert(&mut self, key: FrameKey, value: V, weight: usize) {
-        if let Some((slot, old_weight)) = self.map.get_mut(&key) {
-            self.bytes = self.bytes.saturating_sub(*old_weight);
-            *slot = value;
-            *old_weight = weight;
-            self.bytes = self.bytes.saturating_add(weight);
-            self.evict();
-            return;
-        }
-        self.map.insert(key.clone(), (value, weight));
-        self.order.push_back(key);
-        self.bytes = self.bytes.saturating_add(weight);
-        self.evict();
-    }
-
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    fn map_clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-        self.bytes = 0;
-    }
-
-    fn retain(&mut self, keep: impl Fn(&FrameKey) -> bool) {
-        let mut removed = 0usize;
-        self.map.retain(|key, (_, weight)| {
-            if keep(key) {
-                true
-            } else {
-                removed = removed.saturating_add(*weight);
-                false
-            }
-        });
-        self.order.retain(|key| keep(key));
-        self.bytes = self.bytes.saturating_sub(removed);
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -392,6 +246,7 @@ struct QueuedPlaybackFrame {
 #[derive(Default)]
 struct PlaybackRuntime {
     started: bool,
+    suspended: bool,
     origin: Option<Instant>,
     pending: VecDeque<QueuedPlaybackFrame>,
     next_due: Option<Instant>,
@@ -520,7 +375,6 @@ type WakeHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 /// time, and all Wayland/backend interaction happens from that thread.
 pub struct Engine {
     assignments: Mutex<Assignments>,
-    preloaded: RwLock<Bounded<PreparedMedia>>,
     poster_dir: PathBuf,
     player: Arc<dyn Player>,
     preparer: Arc<dyn Preparer>,
@@ -529,7 +383,6 @@ pub struct Engine {
     graphics: RwLock<GraphicsInfo>,
     transition: Mutex<TransitionSettings>,
     sizes: Mutex<HashMap<String, (u32, u32)>>,
-    frame_cache: Mutex<Bounded<Arc<Frame>>>,
     outputs: Mutex<HashMap<String, Arc<Mutex<OutputRuntime>>>>,
     next_sequence: AtomicU64,
     stop_requested: AtomicBool,
@@ -649,7 +502,6 @@ impl Engine {
         }
         Ok(Self {
             assignments: Mutex::new(Assignments::load(dir)?),
-            preloaded: RwLock::new(Bounded::new(PRELOADED_CAP, PRELOADED_BYTES_CAP)),
             poster_dir,
             player,
             preparer,
@@ -658,7 +510,6 @@ impl Engine {
             graphics: RwLock::new(graphics),
             transition: Mutex::new(TransitionSettings::default()),
             sizes: Mutex::new(HashMap::new()),
-            frame_cache: Mutex::new(Bounded::new(FRAME_CACHE_CAP, FRAME_CACHE_BYTES_CAP)),
             outputs: Mutex::new(HashMap::new()),
             next_sequence: AtomicU64::new(1),
             stop_requested: AtomicBool::new(false),

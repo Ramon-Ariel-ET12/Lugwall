@@ -258,8 +258,16 @@ pub(super) fn bound_glibc_arenas() {
     // RSS after playback cycles even though every frame was released. Bounding
     // the arena pool keeps allocation reuse predictable; it does not trim or
     // paper over retained Rust/C objects.
+    // Also pin the mmap threshold: glibc otherwise raises it dynamically after
+    // the first large free, so subsequent full-frame image buffers land in the
+    // brk heap and stay resident for the daemon's lifetime even after they are
+    // released. Buffers above the fixed threshold are unmapped on drop; the
+    // animated pipeline reuses its frame buffers instead of relying on this.
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 1);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 256 * 1024);
+        libc::mallopt(libc::M_TOP_PAD, 0);
     }
 }
 

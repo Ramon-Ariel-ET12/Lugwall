@@ -16,26 +16,7 @@ impl Preparer for CountingPreparer {
 }
 
 #[test]
-fn bounded_cache_enforces_byte_budget() {
-    let mut cache: Bounded<usize> = Bounded::new(8, 100);
-    for i in 0..4 {
-        cache.insert(FrameKey::cache(&format!("w{i}.png")), i, 40);
-    }
-    assert!(cache.bytes() <= 100, "bytes {}", cache.bytes());
-    assert_eq!(cache.len(), 2, "oldest large entries must be evicted");
-    // A single entry larger than the budget is still admitted alone and is
-    // evicted as soon as another entry arrives.
-    cache.insert(FrameKey::cache("huge.png"), 99, 150);
-    assert_eq!(cache.len(), 1);
-    assert_eq!(cache.bytes(), 150);
-    cache.insert(FrameKey::cache("next.png"), 100, 10);
-    assert!(cache.bytes() <= 100);
-    assert_eq!(cache.len(), 1);
-    assert_eq!(cache.bytes(), 10);
-}
-
-#[test]
-fn frame_cache_hit_skips_preparation_and_reuses_frame() {
+fn repeated_present_reprepares_and_releases_frames() {
     let dir = temp_dir("cache-hit");
     let backend = Arc::new(RecordingBackend::default());
     let path = dir.join("wall.png");
@@ -50,17 +31,20 @@ fn frame_cache_hit_skips_preparation_and_reuses_frame() {
     let path_str = path.to_string_lossy().into_owned();
     eng.present("DP-1", None, &path_str).unwrap();
     eng.present("DP-1", None, &path_str).unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "cached frame re-decoded");
+    // Full-resolution frames are not cached between requests; an idle daemon
+    // retains no decoded frame after an instant cut.
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "frame cache must not retain pixels"
+    );
+    assert_eq!(eng.diagnostics().outputs["DP-1"].active_frame_bytes, 0);
     assert_eq!(final_rgb(&backend, "DP-1"), [200, 30, 30]);
 
     std::thread::sleep(Duration::from_millis(5));
     png(&path, 64, 48, [20, 30, 200]);
     eng.present("DP-1", None, &path_str).unwrap();
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "changed file not redecoded"
-    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(final_rgb(&backend, "DP-1"), [20, 30, 200]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -77,7 +61,7 @@ fn active_transition_budget_queues_and_completes_all() {
         let rgb = [((ws * 17) % 230) as u8, ((ws * 31) % 230) as u8, 90];
         let p = dir.join(format!("ws{ws}.png"));
         png(&p, 32, 24, rgb);
-        images.push((p.to_string_lossy().into_owned(), decoded(1920, 1080, rgb)));
+        images.push((p.to_string_lossy().into_owned(), decoded(32, 24, rgb)));
         entries.push((ws, p.clone()));
         files.push(p);
     }
@@ -142,8 +126,8 @@ fn pending_preparation_byte_budget_defers_later_jobs() {
         decoded(32, 24, [120, 80, 200]),
     )]));
     let eng = engine_with(&dir, backend, null_player(), preparer);
-    // 2560x1440 = 14.7 MiB per output frame; the 64 MiB pending budget admits
-    // four in-flight reservations and defers the rest in sequence order.
+    // 2560x1440 = 14.7 MiB per output frame; the 24 MiB pending budget admits
+    // only the earliest reservations and defers the rest in sequence order.
     eng.set_output_size("DP-1", 2560, 1440);
     let path_str = path.to_string_lossy().into_owned();
     let mut sequences = Vec::new();

@@ -15,7 +15,9 @@ default-members = [
 # Release binaries: one codegen unit and thin LTO (the wallpaper hot loop is
 # small, and the packaged binary is size-sensitive), symbols stripped.
 [profile.release]
-lto = "thin"
+lto = "fat"
+opt-level = "s"
+panic = "abort"
 codegen-units = 1
 strip = "symbols"
 
@@ -41,7 +43,6 @@ minijinja = { version = "2", features = ["json"] }
 signal-hook = { version = "0.3", features = ["iterator"] }
 libc = "0.2"
 cc = "1"
-pkg-config = "0.3"
 # Dynamic-loaded Vulkan bindings for the optional GPU backend (no build-time
 # system library; a missing libvulkan degrades to the CPU backend).
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }

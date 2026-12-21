@@ -15,7 +15,9 @@ fn selection_is_graceful_without_a_compositor() {
     let auto = select_graphics(GraphicsKind::Auto).expect("auto must always succeed");
     assert_eq!(auto.info.selected, "cpu", "headless auto selects CPU");
     assert_eq!(auto.info.presentation, "headless");
-    assert!(auto.info.fallback_reason.is_some(), "{:?}", auto.info);
+    // `auto` intentionally chooses the lightweight CPU path; missing
+    // compositor is the backend state, not a forced fallback from GPU.
+    assert!(auto.info.fallback_reason.is_none(), "{:?}", auto.info);
     assert_eq!(
         auto.renderer.kind(),
         lugwall_wallpaper::render::RendererKind::Cpu

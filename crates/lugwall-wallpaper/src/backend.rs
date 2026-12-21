@@ -1,7 +1,7 @@
 //! Graphics backend selection: CPU reference renderer or GPU renderer plus
 //! Wayland presentation.
 //!
-//! Selection is explicit (`[graphics] backend`) and falls back gracefully in
+//! Selection is explicit (`[graphics] backend`) and memory-conscious in
 //! `auto` mode:
 //!
 //! * `cpu` never initializes Vulkan; it uses the live Wayland backend (wl_shm)
@@ -9,10 +9,10 @@
 //! * `gpu` requires a hardware Vulkan device; initialization failure is an
 //!   error. Presentation prefers DMA-BUF (no CPU round trip) and falls back to
 //!   `wl_shm` readback when the compositor/GPU share no usable format.
-//! * `auto` selects GPU only when rendering *and* DMA-BUF presentation are
-//!   available, because a GPU render followed by a CPU readback is slower than
-//!   the CPU pipeline for typical wallpaper sizes. Otherwise it selects the CPU
-//!   backend and records why in the diagnostics.
+//! * `auto` selects the CPU renderer. Loading a Vulkan driver (RADV/LLVM)
+//!   costs roughly 30 MiB of shared library pages before any image is decoded,
+//!   which exceeds the static daemon memory budget; hardware Vulkan stays an
+//!   explicit opt-in via `graphics.backend = "gpu"`.
 
 use std::sync::Arc;
 
@@ -76,113 +76,14 @@ pub fn select_graphics(preference: GraphicsKind) -> Result<GraphicsRuntime, Stri
 }
 
 fn select_auto() -> Result<GraphicsRuntime, String> {
-    #[cfg(feature = "live")]
-    {
-        match crate::live::WaylandBackend::connect() {
-            Ok(wayland) => {
-                #[cfg(feature = "gpu")]
-                {
-                    let preferred_devices = wayland.dmabuf_preferred_devices();
-                    let compositor_modifiers =
-                        wayland.dmabuf_modifiers(lugwall_gpu::DRM_FORMAT_ARGB8888);
-                    if compositor_modifiers.is_empty() {
-                        return Ok(cpu_runtime(
-                            "auto",
-                            Arc::new(wayland),
-                            Some("compositor lacks zwp_linux_dmabuf_v1".into()),
-                        ));
-                    }
-                    match lugwall_gpu::Gpu::new_with_preferred_devices(&preferred_devices) {
-                        Ok(gpu) => {
-                            let gpu_info = gpu.info().clone();
-                            // Honor compositor feedback tranche order filtered to
-                            // tranches for the selected GPU, then pick the first
-                            // advertised modifier this GPU exports.
-                            let filtered = wayland.dmabuf_modifiers_for_gpu(
-                                lugwall_gpu::DRM_FORMAT_ARGB8888,
-                                &gpu_info.drm_devices,
-                            );
-                            let ordered = if filtered.is_empty() {
-                                &compositor_modifiers
-                            } else {
-                                &filtered
-                            };
-                            let modifier = ordered
-                                .iter()
-                                .copied()
-                                .find(|m| gpu_info.dmabuf_modifiers.contains(m));
-                            let Some(modifier) = modifier else {
-                                return Ok(cpu_runtime(
-                                    "auto",
-                                    Arc::new(wayland),
-                                    Some(
-                                        "no common DMA-BUF format modifier between GPU and compositor"
-                                            .into(),
-                                    ),
-                                ));
-                            };
-                            let want_explicit = wayland.explicit_sync_supported();
-                            match wayland.attach_gpu(gpu.clone(), modifier, want_explicit) {
-                                Ok(()) => {
-                                    let explicit = wayland.explicit_sync_active();
-                                    let info = gpu_info_from(
-                                        "auto",
-                                        &gpu_info,
-                                        if explicit {
-                                            "dmabuf (explicit sync)"
-                                        } else {
-                                            "dmabuf (implicit sync)"
-                                        },
-                                        true,
-                                        explicit,
-                                        None,
-                                    );
-                                    Ok(GraphicsRuntime {
-                                        renderer: Arc::new(crate::gpu_render::GpuRenderer::new(
-                                            gpu,
-                                        )),
-                                        backend: Arc::new(wayland),
-                                        info,
-                                    })
-                                }
-                                Err(e) => Ok(cpu_runtime(
-                                    "auto",
-                                    Arc::new(wayland),
-                                    Some(format!("DMA-BUF setup failed: {e}")),
-                                )),
-                            }
-                        }
-                        Err(e) => Ok(cpu_runtime(
-                            "auto",
-                            Arc::new(wayland),
-                            Some(format!("GPU unavailable: {e}")),
-                        )),
-                    }
-                }
-                #[cfg(not(feature = "gpu"))]
-                {
-                    Ok(cpu_runtime(
-                        "auto",
-                        Arc::new(wayland),
-                        Some("built without the gpu feature".into()),
-                    ))
-                }
-            }
-            Err(e) => Ok(cpu_runtime(
-                "auto",
-                Arc::new(NullBackend::default()),
-                Some(format!("no compositor: {e}")),
-            )),
-        }
-    }
-    #[cfg(not(feature = "live"))]
-    {
-        Ok(cpu_runtime(
-            "auto",
-            Arc::new(NullBackend::default()),
-            Some("built without the live feature".into()),
-        ))
-    }
+    // `auto` picks the memory-efficient CPU renderer. Initializing Vulkan maps
+    // the RADV/LLVM driver into the daemon (~35 MiB of shared library pages
+    // before a single wallpaper is decoded), which alone exceeds the static
+    // memory budget. `graphics.backend = "gpu"` remains the explicit opt-in
+    // for hardware Vulkan rendering and DMA-BUF presentation.
+    let mut runtime = cpu_runtime("auto", default_backend(), None);
+    runtime.info.fallback_reason = None;
+    Ok(runtime)
 }
 
 fn select_gpu() -> Result<GraphicsRuntime, String> {

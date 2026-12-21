@@ -5,7 +5,7 @@ impl Engine {
     /// referenced by an active transition or the completed top layer. Old
     /// sources remain decoded until their outgoing transition releases them.
     pub(crate) fn reconcile_playback(&self, monitor: &str, handle: &Arc<Mutex<OutputRuntime>>) {
-        let (referenced, existing, completed_path) = {
+        let (referenced, existing, completed_path, has_active) = {
             let out = locks::lock(handle);
             let mut referenced = BTreeMap::<String, bool>::new();
             for t in &out.active {
@@ -31,38 +31,34 @@ impl Engine {
                     .as_ref()
                     .filter(|layer| layer.snapshot.animated)
                     .map(|layer| layer.snapshot.path.clone()),
+                !out.active.is_empty(),
             )
         };
         let mut to_stop = Vec::new();
+        let mut to_suspend = Vec::new();
+        let mut to_resume = Vec::new();
+        let mut to_play = Vec::new();
+        let mut new_runtimes = Vec::new();
         {
             let mut out = locks::lock(handle);
             for path in referenced.keys() {
-                if out.playback.contains_key(path) {
+                if let Some(rt) = out.playback.get_mut(path) {
+                    if rt.started && has_active && !rt.suspended {
+                        rt.suspended = true;
+                        to_suspend.push(path.clone());
+                    } else if rt.started && !has_active && rt.suspended {
+                        rt.suspended = false;
+                        to_resume.push(path.clone());
+                    }
                     continue;
                 }
-                match self.player.play(monitor, path) {
-                    Ok(()) => {
-                        out.playback.insert(
-                            path.clone(),
-                            PlaybackRuntime {
-                                started: true,
-                                ..PlaybackRuntime::default()
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!("lugwall: native playback failed on {monitor} ({path}): {e}");
-                        locks::lock(&self.counters).playback_errors += 1;
-                        out.playback.insert(
-                            path.clone(),
-                            PlaybackRuntime {
-                                started: false,
-                                error: Some(e.to_string()),
-                                ..PlaybackRuntime::default()
-                            },
-                        );
-                    }
+                // Mark the runtime paused before invoking play so the native
+                // decoder does not open while a transition is on screen.
+                if has_active {
+                    to_suspend.push(path.clone());
                 }
+                to_play.push(path.clone());
+                new_runtimes.push((path.clone(), has_active));
             }
             for path in existing {
                 if !referenced.contains_key(&path) {
@@ -72,6 +68,42 @@ impl Engine {
                 }
             }
             out.playing_path = completed_path;
+        }
+        for path in &to_suspend {
+            self.player.suspend(monitor, path);
+        }
+        for (path, _suspended) in new_runtimes {
+            match self.player.play(monitor, &path) {
+                Ok(()) => {
+                    let mut out = locks::lock(handle);
+                    out.playback.insert(
+                        path,
+                        PlaybackRuntime {
+                            started: true,
+                            suspended: has_active,
+                            ..PlaybackRuntime::default()
+                        },
+                    );
+                }
+                Err(e) => {
+                    eprintln!("lugwall: native playback failed on {monitor} ({path}): {e}");
+                    locks::lock(&self.counters).playback_errors += 1;
+                    let mut out = locks::lock(handle);
+                    out.playback.insert(
+                        path,
+                        PlaybackRuntime {
+                            started: false,
+                            suspended: false,
+                            error: Some(e.to_string()),
+                            ..PlaybackRuntime::default()
+                        },
+                    );
+                }
+            }
+        }
+        let _ = to_play;
+        for path in &to_resume {
+            self.player.resume(monitor, path);
         }
         for path in to_stop {
             self.player.stop_path(monitor, &path);
@@ -90,7 +122,7 @@ impl Engine {
             let out = locks::lock(handle);
             out.playback
                 .iter()
-                .filter(|(_, rt)| rt.started && rt.pending.len() < 2)
+                .filter(|(_, rt)| rt.started && rt.pending.is_empty())
                 .map(|(path, _)| path.clone())
                 .collect()
         };
@@ -117,13 +149,13 @@ impl Engine {
                             }
                             rt.frames_decoded = rt.frames_decoded.saturating_add(1);
                             locks::lock(&self.counters).playback_frames_decoded += 1;
-                            while rt.pending.len() >= 2 {
+                            while !rt.pending.is_empty() {
                                 rt.pending.pop_front();
                                 rt.frames_dropped = rt.frames_dropped.saturating_add(1);
                                 locks::lock(&self.counters).playback_frames_dropped += 1;
                             }
                             rt.pending.push_back(QueuedPlaybackFrame {
-                                image: Arc::clone(&frame.image),
+                                image: frame.image,
                                 pts_us: frame.pts_us,
                             });
                         }
@@ -170,48 +202,62 @@ impl Engine {
                 .output_size(monitor)
                 .unwrap_or((image.width, image.height));
             let renderer = self.renderer();
-            let frame = match renderer.cover_fit(&image, w, h) {
-                Ok(frame) => Arc::new(frame),
-                Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
-                    self.disable_gpu(&e.to_string());
-                    let renderer = self.renderer();
-                    match renderer.cover_fit(&image, w, h) {
+            // When the decoder already produced the output resolution and the
+            // frame is no longer shared, move its pixel vector straight into
+            // the CPU frame instead of copying a full 1080p/4K image per tick.
+            let frame = if renderer.kind() == RendererKind::Cpu
+                && image.width == w
+                && image.height == h
+            {
+                match Arc::try_unwrap(image) {
+                    Ok(decoded) => Arc::new(Frame::Cpu(Arc::new(decoded.rgba))),
+                    Err(image) => match renderer.cover_fit(&image, w, h) {
                         Ok(frame) => Arc::new(frame),
                         Err(e) => {
                             debug_log(&format!("playback frame fit failed on {monitor}: {e}"));
+                            self.player.frame_consumed(monitor, &path);
                             continue;
                         }
-                    }
+                    },
                 }
-                Err(e) => {
-                    debug_log(&format!("playback frame fit failed on {monitor}: {e}"));
-                    continue;
+            } else {
+                match renderer.cover_fit(&image, w, h) {
+                    Ok(frame) => Arc::new(frame),
+                    Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
+                        self.disable_gpu(&e.to_string());
+                        let renderer = self.renderer();
+                        match renderer.cover_fit(&image, w, h) {
+                            Ok(frame) => Arc::new(frame),
+                            Err(e) => {
+                                debug_log(&format!("playback frame fit failed on {monitor}: {e}"));
+                                self.player.frame_consumed(monitor, &path);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug_log(&format!("playback frame fit failed on {monitor}: {e}"));
+                        self.player.frame_consumed(monitor, &path);
+                        continue;
+                    }
                 }
             };
             let mut out = locks::lock(handle);
             out.live_frames.insert(path.clone(), Arc::clone(&frame));
             for t in &mut out.active {
                 if t.source.animated && t.source.path == path {
-                    t.source.frame = Arc::clone(&frame);
+                    t.source.frame = Some(Arc::clone(&frame));
                 }
                 if t.destination.animated && t.destination.path == path {
-                    t.destination.frame = Arc::clone(&frame);
+                    t.destination.frame = Some(Arc::clone(&frame));
                 }
             }
-            let mut is_top = false;
-            if let Some(layer) = &mut out.completed_top {
-                if layer.snapshot.path == path && layer.snapshot.animated {
-                    layer.snapshot.frame = Arc::clone(&frame);
-                    is_top = true;
-                }
-            }
+            let is_top = out
+                .completed_top
+                .as_ref()
+                .is_some_and(|layer| layer.snapshot.path == path && layer.snapshot.animated);
             if is_top {
                 out.live_pending_present = true;
-            }
-            if let Some(snapshot) = &mut out.latest_destination {
-                if snapshot.animated && snapshot.path == path {
-                    snapshot.frame = Arc::clone(&frame);
-                }
             }
         }
     }
@@ -290,6 +336,12 @@ impl Engine {
             for rt in out.playback.values() {
                 if let Some(due) = rt.next_due {
                     consider(due.max(now));
+                } else if rt.started && !rt.suspended {
+                    // Wake periodically while playback is active. The decoder
+                    // thread wakes the loop when it has a frame ready; this
+                    // bounded retry covers the tiny notify/send race on the
+                    // rendezvous channel without ever polling while idle.
+                    consider(now + Duration::from_millis(8));
                 }
             }
         }
@@ -375,22 +427,10 @@ impl Engine {
                 },
             );
         }
-        let (frame_cache_entries, frame_cache_bytes) = {
-            let cache = locks::lock(&self.frame_cache);
-            (cache.len(), cache.bytes())
-        };
-        let (preloaded_cache_entries, preloaded_cache_bytes) = {
-            let cache = locks::read(&self.preloaded);
-            (cache.len(), cache.bytes())
-        };
         EngineDiagnostics {
             outputs,
             counters: locks::lock(&self.counters).clone(),
             prep_in_flight,
-            frame_cache_entries,
-            frame_cache_bytes,
-            preloaded_cache_entries,
-            preloaded_cache_bytes,
         }
     }
 

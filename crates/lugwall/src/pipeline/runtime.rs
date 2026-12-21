@@ -426,9 +426,6 @@ pub(crate) fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             .ops
             .iter()
             .any(|op| matches!(op, PlanOp::Set(_) | PlanOp::SetBatch(_)));
-        if !plan.startup_done.is_empty() && !has_set {
-            inner.prime_palette();
-        }
         for op in std::mem::take(&mut plan.ops) {
             match op {
                 PlanOp::Set(SetPlan { job, superseded }) => {
@@ -494,6 +491,11 @@ pub(crate) fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
                     reconcile_monitors(&inner);
                 }
             }
+        }
+        // Prime the palette after the startup paint has prepared its media:
+        // an animated wallpaper's poster/thumbnail does not exist until then.
+        if !plan.startup_done.is_empty() && !has_set {
+            inner.prime_palette();
         }
         for done in plan.startup_done {
             let _ = done.send(());

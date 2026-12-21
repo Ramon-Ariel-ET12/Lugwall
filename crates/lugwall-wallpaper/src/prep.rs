@@ -57,16 +57,71 @@ pub struct NativePreparer;
 impl Preparer for NativePreparer {
     fn prepare(&self, job: &PrepJob) -> Result<PreparedMedia, String> {
         let path = Path::new(&job.path);
-        // One native probe decodes the first frame and checks for a second
-        // frame. The first frame is the actual prepared image for stills too;
-        // decoding the file a second time through the image crate only
-        // churned full-frame buffers and worker arenas.
+        // Still images go through the pure-Rust `image` decoder only. Loading
+        // FFmpeg just to probe a JPEG/PNG would map the whole multimedia stack
+        // into a static-only daemon and break the static memory budget.
+        if !lugwall_core::is_animated_media(path) {
+            match crate::decode::load(&job.path) {
+                Ok(image) => {
+                    return Ok(PreparedMedia {
+                        image: Some(image),
+                        palette_path: PathBuf::from(&job.path),
+                        animated: false,
+                    });
+                }
+                Err(still_error) => {
+                    // Rare still formats unsupported by the built-in decoder
+                    // may still have a native single-frame fallback.
+                    let probe = media::probe(path).map_err(|_| still_error.to_string())?;
+                    if probe.animated {
+                        let poster = media::write_poster(&job.poster_dir, path, probe.first)?;
+                        return Ok(PreparedMedia {
+                            image: None,
+                            palette_path: poster,
+                            animated: true,
+                        });
+                    }
+                    return Ok(PreparedMedia {
+                        image: Some(probe.first),
+                        palette_path: PathBuf::from(&job.path),
+                        animated: false,
+                    });
+                }
+            }
+        }
+        // A cached poster is all an animated request needs until the playback
+        // session starts. Re-decoding the file here for every workspace switch
+        // or startup reassert would overlap extra decoders with the live one.
+        let poster = media::poster_path(&job.poster_dir, path);
+        if poster.is_file() {
+            let thumb = crate::player::palette_thumb_path(&job.poster_dir, path);
+            return Ok(PreparedMedia {
+                image: None,
+                palette_path: if thumb.is_file() { thumb } else { poster },
+                animated: true,
+            });
+        }
+        let (info, first) = media::first_frame(path)?;
+        if info.duration_us > 0 {
+            let palette_path = media::write_palette_thumb(&job.poster_dir, path, &first)
+                .unwrap_or_else(|_| poster.clone());
+            let _poster = media::write_poster(&job.poster_dir, path, first)?;
+            // The first frame is consumed by `write_poster`; playback owns the
+            // live frame pipeline, so no extra full-resolution frame is held.
+            return Ok(PreparedMedia {
+                image: None,
+                palette_path,
+                animated: true,
+            });
+        }
         let probe = media::probe(path)?;
         if probe.animated {
-            let poster = media::write_poster(&job.poster_dir, path, &probe.first)?;
+            let palette_path = media::write_palette_thumb(&job.poster_dir, path, &probe.first)
+                .unwrap_or_else(|_| media::poster_path(&job.poster_dir, path));
+            let _poster = media::write_poster(&job.poster_dir, path, probe.first)?;
             Ok(PreparedMedia {
-                image: Some(probe.first),
-                palette_path: poster,
+                image: None,
+                palette_path,
                 animated: true,
             })
         } else {

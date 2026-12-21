@@ -95,29 +95,23 @@ impl Engine {
         let handle = self.output_handle(&request.output_id);
         let sequence_id = request.sequence_id;
         let output_id = request.output_id.clone();
-        // A cover-fitted frame already in the frame cache makes a full source
-        // decode unnecessary. Build metadata-only PreparedMedia for it; the
-        // cached frame holds all pixels the transition needs.
-        let frame_cached = self.output_size(&output_id).is_some_and(|(w, h)| {
-            let key = FrameKey::new(&output_id, &request.path, w, h);
-            locks::lock(&self.frame_cache).contains(&key)
-        });
-        let cached_media = if frame_cached {
-            let animated = is_animated(&request.path);
-            let palette_path = if animated {
-                player::poster_path(&self.poster_dir, Path::new(&request.path))
-            } else {
-                PathBuf::from(&request.path)
-            };
-            Some(PreparedMedia {
-                image: None,
-                palette_path,
-                animated,
-            })
-        } else {
-            locks::read(&self.preloaded).get(&FrameKey::cache(&request.path))
+        // Suspend an outgoing animated layer as soon as a different wallpaper
+        // request is accepted, before preparation allocates the next image.
+        // The runtime stays registered (and NullPlayer/test hooks are no-ops),
+        // while the native decoder releases its FFmpeg frame pool in time.
+        let outgoing_animated = {
+            let out = locks::lock(&handle);
+            out.completed_top
+                .as_ref()
+                .filter(|layer| layer.snapshot.animated)
+                .map(|layer| layer.snapshot.path.clone())
+                .filter(|path| path != &request.path)
         };
-        let cache_hit = cached_media.is_some();
+        if let Some(path) = outgoing_animated {
+            self.player.suspend(&output_id, &path);
+        }
+        // Every request prepares its media asynchronously; there is no
+        // persistent full-frame cache to short-circuit or retain.
         {
             let mut out = locks::lock(&handle);
             if sequence_id <= out.last_received_sequence {
@@ -143,13 +137,11 @@ impl Engine {
                 out.requested_workspace = request.workspace.clone();
             }
             let pending_count = out.pending.len() + 1;
-            // A cached prepared image is shared (no new allocation), so it
-            // satisfies preparation immediately without another decode.
             out.pending.insert(
                 sequence_id,
                 PendingRequest {
                     request: request.clone(),
-                    prepared: cached_media.map(Ok),
+                    prepared: None,
                     prep_scheduled: false,
                     prep_bytes: 0,
                     prepared_bytes: 0,
@@ -160,16 +152,14 @@ impl Engine {
             let mut counters = locks::lock(&self.counters);
             counters.max_pending_requests = counters.max_pending_requests.max(pending_count);
         }
-        if !cache_hit {
-            if let Err((failed_seq, err)) = self.schedule_pending_preps(&handle) {
-                if failed_seq == sequence_id {
-                    if let Some(handle) = self.get_output_handle(&output_id) {
-                        let mut out = locks::lock(&handle);
-                        out.remove_pending(sequence_id);
-                    }
-                    locks::lock(&self.counters).overload_events += 1;
-                    return Err(EngineError::Overloaded(err));
+        if let Err((failed_seq, err)) = self.schedule_pending_preps(&handle) {
+            if failed_seq == sequence_id {
+                if let Some(handle) = self.get_output_handle(&output_id) {
+                    let mut out = locks::lock(&handle);
+                    out.remove_pending(sequence_id);
                 }
+                locks::lock(&self.counters).overload_events += 1;
+                return Err(EngineError::Overloaded(err));
             }
         }
         self.notify_wake();

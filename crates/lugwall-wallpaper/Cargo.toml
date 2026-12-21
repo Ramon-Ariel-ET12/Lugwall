@@ -36,4 +36,3 @@ lugwall-gpu = { path = "../lugwall-gpu", optional = true }
 
 [build-dependencies]
 cc.workspace = true
-pkg-config.workspace = true

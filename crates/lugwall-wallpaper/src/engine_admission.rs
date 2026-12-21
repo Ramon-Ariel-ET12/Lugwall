@@ -266,15 +266,23 @@ impl Engine {
                     continue;
                 }
             };
-            let media_bytes = prepared_bytes(&media);
-            if media.image.is_some() {
-                locks::write(&self.preloaded).insert(
-                    FrameKey::cache(&request.path),
-                    media.clone(),
-                    media_bytes,
-                );
+            let media_animated = media.animated;
+            let media_palette = media.palette_path.clone();
+            // If the outgoing layer is animated, release its decoder/frame pool
+            // before decoding the source poster and building render targets.
+            // The transition shows the frozen source frame; the decoder is
+            // suspended (and resumed if that layer becomes top again).
+            let source_animated_path = {
+                let out = locks::lock(handle);
+                out.latest_destination
+                    .as_ref()
+                    .filter(|s| s.animated && !s.path.is_empty())
+                    .map(|s| s.path.clone())
+            };
+            if let Some(path) = source_animated_path {
+                self.player.suspend(&request.output_id, &path);
             }
-            let built = self.build_active(handle, &request, media.clone(), now);
+            let built = self.build_active(handle, &request, media, now);
             let active = match built {
                 Ok(mut active) => {
                     active.state = TransitionState::Running;
@@ -301,8 +309,8 @@ impl Engine {
                 monitor: request.output_id.clone(),
                 workspace: request.workspace.clone().unwrap_or_default(),
                 path: PathBuf::from(&request.path),
-                animated: media.animated,
-                palette_path: media.palette_path.clone(),
+                animated: media_animated,
+                palette_path: media_palette.clone(),
             };
             let started_event = EngineEvent::TransitionStarted {
                 sequence_id: request.sequence_id,
@@ -320,7 +328,7 @@ impl Engine {
                 kind: active.request_kind,
                 started_at: active.started_at,
             };
-            let destination_snapshot = active.destination.clone();
+            let destination_snapshot = active.destination.metadata();
             {
                 let mut out = locks::lock(handle);
                 out.active.push(active);
@@ -357,8 +365,8 @@ impl Engine {
                 workspace: request.workspace.clone(),
                 workspace_id: request.workspace_id,
                 path: request.path.clone(),
-                animated: media.animated,
-                palette_path: media.palette_path,
+                animated: media_animated,
+                palette_path: media_palette,
                 kind: request.kind,
             });
             if let EngineEvent::TransitionStarted {
@@ -406,6 +414,26 @@ impl Engine {
         });
     }
 
+    pub(crate) fn lazy_frame_from_path(
+        &self,
+        path: &str,
+        w: u32,
+        h: u32,
+        renderer: &Arc<dyn FrameRenderer>,
+    ) -> Option<Arc<Frame>> {
+        if path.is_empty() {
+            return None;
+        }
+        let image = crate::decode::load(path).ok()?;
+        renderer.cover_fit(&image, w, h).ok().map(Arc::new)
+    }
+
+    pub(crate) fn poster_pixel_path(&self, path: &str) -> String {
+        player::poster_path(&self.poster_dir, Path::new(path))
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn build_active(
         &self,
         handle: &Arc<Mutex<OutputRuntime>>,
@@ -427,12 +455,12 @@ impl Engine {
                     out.live_frames
                         .get(&snapshot.path)
                         .cloned()
-                        .unwrap_or_else(|| Arc::clone(&snapshot.frame))
+                        .or_else(|| snapshot.frame.clone())
                 } else {
-                    Arc::clone(&snapshot.frame)
+                    snapshot.frame.clone()
                 };
                 (
-                    Some(frame),
+                    frame,
                     snapshot.workspace.clone(),
                     snapshot.workspace_id,
                     snapshot.path.clone(),
@@ -456,56 +484,83 @@ impl Engine {
                 )
             }
         };
-        let w_h = self.active_dimensions(request, &media);
-        let (w, h) = w_h;
+        let (w, h) = self.active_dimensions(request, &media);
         decode::checked_frame_bytes(w, h)?;
         let mut renderer = self.renderer();
-        let mut dest_frame = match self.frame_for(
-            &renderer,
-            &request.output_id,
-            &request.path,
-            media.image.as_ref(),
-            w,
-            h,
-        ) {
-            Ok(frame) => frame,
-            Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
-                self.disable_gpu(&e.to_string());
-                renderer = self.renderer();
-                let image = self.image_for_media(request, &media)?;
-                let frame = renderer
-                    .cover_fit(&image, w, h)
-                    .map_err(|e| e.to_string())?;
-                Arc::new(frame)
-            }
-            Err(_e) if media.image.is_none() => {
-                // The frame cache entry was evicted after the metadata-only
-                // cache hit. Decode once on the paint path instead of failing.
-                let image = self.image_for_media(request, &media)?;
-                let frame = renderer
-                    .cover_fit(&image, w, h)
-                    .map_err(|e| e.to_string())?;
-                let bytes = frame_bytes(&frame);
-                let key = FrameKey::new(&request.output_id, &request.path, w, h);
-                let frame = Arc::new(frame);
-                locks::lock(&self.frame_cache).insert(key, Arc::clone(&frame), bytes);
-                frame
-            }
-            Err(e) => return Err(e.to_string()),
+        let mut instant =
+            request.effect.is_instant() || !self.backend.available() || request.duration_ms == 0;
+
+        // Destination pixels: stills arrive from the preparer; animated media
+        // only retains a small poster path, decoded here (and released after
+        // this transition) until the live playback pipeline takes over. An
+        // instant Cut to animated media does not decode the poster at all:
+        // playback supplies its first live frame instead of keeping an extra
+        // full-resolution startup image alive.
+        let skip_initial_frame = instant && media.animated;
+        let mut dest_image = if skip_initial_frame {
+            None
+        } else {
+            media.image.clone()
         };
-        let mut source_frame = source_frame_hint
-            .filter(|f| f.matches_size(w, h) && frame_matches_kind(f, renderer.kind()))
-            .unwrap_or_else(|| Arc::new(renderer.blank(w, h).expect("validated frame size")));
+        if !skip_initial_frame && dest_image.is_none() && media.animated {
+            dest_image = crate::decode::load(&self.poster_pixel_path(&request.path)).ok();
+        }
+        if !skip_initial_frame && dest_image.is_none() && !media.animated {
+            dest_image = Some(self.image_for_media(request, &media)?);
+        }
+        let mut dest_frame: Option<Arc<Frame>> = if skip_initial_frame {
+            None
+        } else {
+            Some(match dest_image.as_ref() {
+                Some(image) => match self.frame_for(
+                    &renderer,
+                    &request.output_id,
+                    &request.path,
+                    Some(image),
+                    w,
+                    h,
+                ) {
+                    Ok(frame) => frame,
+                    Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
+                        self.disable_gpu(&e.to_string());
+                        renderer = self.renderer();
+                        Arc::new(renderer.cover_fit(image, w, h).map_err(|e| e.to_string())?)
+                    }
+                    Err(e) => return Err(e.to_string()),
+                },
+                None => Arc::new(renderer.blank(w, h).map_err(|e| e.to_string())?),
+            })
+        };
+        // A Cut presents only its destination; no blank source frame is
+        // allocated. Non-instant transitions decode the previous wallpaper
+        // lazily when its metadata snapshot no longer carries pixels.
+        let mut source_frame = if instant {
+            None
+        } else {
+            let hint = source_frame_hint
+                .filter(|f| f.matches_size(w, h) && frame_matches_kind(f, renderer.kind()));
+            Some(hint.unwrap_or_else(|| {
+                let pixel_path = if source_animated {
+                    self.poster_pixel_path(&source_path)
+                } else {
+                    source_path.clone()
+                };
+                self.lazy_frame_from_path(&pixel_path, w, h, &renderer)
+                    .unwrap_or_else(|| {
+                        Arc::new(renderer.blank(w, h).expect("validated frame size"))
+                    })
+            }))
+        };
         let direction = request
             .direction
             .unwrap_or_else(|| direction_for(source_ws_id, request.workspace_id.unwrap_or(0)));
-        let mut instant =
-            request.effect.is_instant() || !self.backend.available() || request.duration_ms == 0;
         let mut render_job: Option<Box<dyn crate::render::FrameTransition>> = None;
         if !instant {
+            let old = source_frame.as_ref().expect("non-instant source frame");
+            let new_frame = dest_frame.as_ref().expect("non-instant destination frame");
             match renderer.transition(
-                &source_frame,
-                &dest_frame,
+                old,
+                new_frame,
                 w,
                 h,
                 request.effect,
@@ -517,13 +572,12 @@ impl Engine {
                     Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
                         self.disable_gpu(&e.to_string());
                         renderer = self.renderer();
-                        let image = self.image_for_media(request, &media)?;
-                        dest_frame = Arc::new(
-                            renderer
-                                .cover_fit(&image, w, h)
-                                .map_err(|e| e.to_string())?,
-                        );
-                        source_frame = Arc::new(renderer.blank(w, h).map_err(|e| e.to_string())?);
+                        if let Some(image) = dest_image.as_ref() {
+                            dest_frame = Some(Arc::new(
+                                renderer.cover_fit(image, w, h).map_err(|e| e.to_string())?,
+                            ));
+                        }
+                        source_frame = None;
                         instant = true;
                     }
                     Err(e) => return Err(e.to_string()),
@@ -531,13 +585,12 @@ impl Engine {
                 Err(e) if renderer.kind() == RendererKind::Gpu && is_gpu_render_error(&e) => {
                     self.disable_gpu(&e.to_string());
                     renderer = self.renderer();
-                    let image = self.image_for_media(request, &media)?;
-                    dest_frame = Arc::new(
-                        renderer
-                            .cover_fit(&image, w, h)
-                            .map_err(|e| e.to_string())?,
-                    );
-                    source_frame = Arc::new(renderer.blank(w, h).map_err(|e| e.to_string())?);
+                    if let Some(image) = dest_image.as_ref() {
+                        dest_frame = Some(Arc::new(
+                            renderer.cover_fit(image, w, h).map_err(|e| e.to_string())?,
+                        ));
+                    }
+                    source_frame = None;
                     instant = true;
                 }
                 Err(e) => return Err(e.to_string()),
@@ -554,7 +607,7 @@ impl Engine {
             workspace_id: source_ws_id,
             animated: source_animated,
             palette_path: source_palette,
-            frame: source_frame,
+            frame: if instant { None } else { source_frame },
         };
         let destination = WallpaperSnapshot {
             path: request.path.clone(),

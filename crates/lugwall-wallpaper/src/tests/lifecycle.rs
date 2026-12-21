@@ -83,17 +83,16 @@ fn active_transition_retains_frames_when_cache_and_files_are_removed() {
     let mut events = Vec::new();
     submit_ws(&eng, 1, "DP-1", 2, Effect::Slide, 200, Easing::Linear);
     step_at(&eng, t0, 0, &mut events);
-    // Evict every cache entry and remove the source files while the
-    // transition is still active.
-    locks::lock(&eng.frame_cache).map_clear();
-    locks::write(&eng.preloaded).map_clear();
+    // Remove the source files while the transition is still active: the
+    // admitted transition already owns its frames.
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
     advance(&eng, t0, 10, 300, 10, &mut events);
     assert!(eng.active_transitions("DP-1").is_empty());
     assert_eq!(eng.diagnostics().counters.failed_transitions, 0);
     assert_eq!(final_rgb(&backend, "DP-1"), [30, 30, 220]);
-    assert_eq!(eng.frame_cache_len(), 0);
+    let diag = eng.diagnostics();
+    assert_eq!(diag.outputs["DP-1"].active_frame_bytes, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -403,7 +402,7 @@ fn assert_prime_balanced(eng: &Engine) {
 }
 
 #[test]
-fn caches_stay_bounded_and_replaced_file_content_is_redecoded() {
+fn repeated_requests_release_frames_and_redecode_replaced_files() {
     let dir = temp_dir("caches");
     let backend = Arc::new(RecordingBackend::default());
     let preparer = Arc::new(NativePreparer);
@@ -415,14 +414,10 @@ fn caches_stay_bounded_and_replaced_file_content_is_redecoded() {
         png(&p, 24, 16, [i * 20, 40, 210 - i * 10]);
         paths.push(p);
     }
-    for (index, path) in paths.iter().enumerate() {
+    for path in &paths {
         eng.present("DP-1", None, &path.to_string_lossy()).unwrap();
-        if index == 0 {
-            assert!(eng.frame_cache_len() <= FRAME_CACHE_CAP);
-        }
     }
-    assert!(eng.preloaded_count() <= PRELOADED_CAP);
-    assert!(eng.frame_cache_len() <= FRAME_CACHE_CAP);
+    assert_eq!(eng.diagnostics().outputs["DP-1"].active_frame_bytes, 0);
     assert!(eng.assignments_dir().is_dir());
 
     let replaced = dir.join("replace.png");
@@ -493,7 +488,7 @@ fn seed_shown_records_frame_and_batch_failure_restores_previous_map() {
     let eng = engine_with(&dir, backend.clone(), null_player(), Arc::new(preparer));
     eng.set_effect(Effect::Cut);
     eng.seed_shown("DP-1", 1, &a.to_string_lossy());
-    assert!(eng.frame_cache_len() >= 1);
+    assert_eq!(eng.diagnostics().outputs["DP-1"].active_frame_bytes, 0);
 
     let entries = vec![
         ("1".to_string(), a.to_string_lossy().into_owned()),

@@ -299,10 +299,6 @@ pub struct EngineDiagnostics {
     pub outputs: BTreeMap<String, OutputDiagnostics>,
     pub counters: EngineCounters,
     pub prep_in_flight: usize,
-    pub frame_cache_entries: usize,
-    pub frame_cache_bytes: usize,
-    pub preloaded_cache_entries: usize,
-    pub preloaded_cache_bytes: usize,
 }
 
 /// Immutable snapshot of a wallpaper's identity and pixels. Frames are
@@ -314,7 +310,25 @@ pub(crate) struct WallpaperSnapshot {
     pub workspace_id: Option<i32>,
     pub animated: bool,
     pub palette_path: PathBuf,
-    pub frame: std::sync::Arc<Frame>,
+    /// Pixels are only retained while a transition is active. Metadata
+    /// snapshots stored after presentation leave this empty; the source is
+    /// decoded lazily when a later non-instant transition needs it, so an idle
+    /// static daemon keeps no full-resolution frame in memory.
+    pub frame: Option<std::sync::Arc<Frame>>,
+}
+
+impl WallpaperSnapshot {
+    /// Copy the identity/metadata without retaining any pixel buffer.
+    pub fn metadata(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            workspace: self.workspace.clone(),
+            workspace_id: self.workspace_id,
+            animated: self.animated,
+            palette_path: self.palette_path.clone(),
+            frame: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for WallpaperSnapshot {
@@ -323,6 +337,7 @@ impl std::fmt::Debug for WallpaperSnapshot {
             .field("path", &self.path)
             .field("workspace", &self.workspace)
             .field("animated", &self.animated)
+            .field("has_frame", &self.frame.is_some())
             .finish()
     }
 }

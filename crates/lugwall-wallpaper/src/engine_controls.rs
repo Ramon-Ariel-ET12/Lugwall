@@ -115,7 +115,6 @@ impl Engine {
             debug_log(&format!("retain_monitors: removed output {name}"));
         }
         locks::lock(&self.sizes).retain(|monitor, _| keep(monitor));
-        locks::lock(&self.frame_cache).retain(|key| keep(&key.monitor));
     }
 
     pub(crate) fn output_size(&self, monitor: &str) -> Option<(u32, u32)> {
@@ -180,7 +179,14 @@ impl Engine {
     pub fn palette_input(&self, path: &str) -> PathBuf {
         match palette_source_for(path) {
             PaletteSource::Still(p) => p,
-            PaletteSource::PosterNeeded(p) => player::poster_path(&self.poster_dir, &p),
+            PaletteSource::PosterNeeded(p) => {
+                let thumb = player::palette_thumb_path(&self.poster_dir, &p);
+                if thumb.is_file() {
+                    thumb
+                } else {
+                    player::poster_path(&self.poster_dir, &p)
+                }
+            }
         }
     }
 }

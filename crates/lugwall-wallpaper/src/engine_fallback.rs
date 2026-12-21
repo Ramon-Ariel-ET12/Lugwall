@@ -1,32 +1,6 @@
 use super::*;
 
 impl Engine {
-    pub(crate) fn cpu_frame_for_snapshot(
-        &self,
-        monitor: &str,
-        snapshot: &WallpaperSnapshot,
-    ) -> Option<Arc<Frame>> {
-        let (w, h) = self.output_size(monitor)?;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let source_path = if snapshot.animated {
-            snapshot.palette_path.to_string_lossy().into_owned()
-        } else {
-            snapshot.path.clone()
-        };
-        let image = locks::read(&self.preloaded)
-            .get(&FrameKey::cache(&source_path))
-            .and_then(|media| media.image)
-            .or_else(|| load(&source_path).ok())
-            .or_else(|| {
-                media::probe(Path::new(&source_path))
-                    .ok()
-                    .map(|probe| probe.first)
-            })?;
-        CpuRenderer.cover_fit(&image, w, h).ok().map(Arc::new)
-    }
-
     /// Swap the renderer to CPU after a GPU failure. Every GPU frame reachable
     /// from an output is dropped or replaced with a CPU frame so active
     /// transitions and cached snapshots cannot pin the failed Vulkan device.
@@ -57,8 +31,7 @@ impl Engine {
             info.capabilities = crate::render::GraphicsCapabilities::default();
             info.fallback_reason = Some(reason.to_string());
         }
-        locks::lock(&self.frame_cache).map_clear();
-        for (monitor, handle) in handles {
+        for (_monitor, handle) in handles {
             let (top, latest) = {
                 let mut out = locks::lock(&handle);
                 out.live_frames.clear();
@@ -69,13 +42,13 @@ impl Engine {
                 out.incomplete = true;
                 (top, latest)
             };
-            let top = top.and_then(|mut layer| {
-                layer.snapshot.frame = self.cpu_frame_for_snapshot(&monitor, &layer.snapshot)?;
-                Some(layer)
+            let top = top.map(|mut layer| {
+                layer.snapshot.frame = None;
+                layer
             });
-            let latest = latest.and_then(|mut snapshot| {
-                snapshot.frame = self.cpu_frame_for_snapshot(&monitor, &snapshot)?;
-                Some(snapshot)
+            let latest = latest.map(|mut snapshot| {
+                snapshot.frame = None;
+                snapshot
             });
             let mut out = locks::lock(&handle);
             out.needs_fallback_present = top.is_some();

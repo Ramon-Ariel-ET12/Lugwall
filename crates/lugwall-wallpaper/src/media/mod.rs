@@ -233,61 +233,27 @@ pub fn probe(path: &Path) -> Result<MediaProbe, String> {
     Ok(probe)
 }
 
-/// Animation-only probe used by synchronous capability checks. It never
-/// allocates a converted Rust frame buffer; the first frame's pixels are not
-/// needed to answer whether a second frame exists.
-fn probe_animated_only(path: &Path) -> Result<bool, String> {
+/// Decode only the first frame of known animated media. Unlike [`probe`]
+/// this does not decode a second frame: the extension already proves the
+/// asset is animated, and avoiding the extra decode keeps the startup
+/// decoder pool minimal while generating the poster.
+pub fn first_frame(path: &Path) -> Result<(MediaInfo, Arc<Decoded>), String> {
     let mut decoder = NativeDecoder::open(path)?;
-    if !decoder.next_frame_discard()? {
+    let Some(frame) = decoder.next_frame()? else {
         return Err("media contains no decodable frame".into());
-    }
-    decoder.next_frame_discard()
-}
-
-/// Probe cached by path, size and mtime for repeated synchronous checks.
-pub fn is_animated(path: &Path) -> bool {
-    if !path.is_file() {
-        return lugwall_core::is_animated_media(path);
-    }
-    let key = probe_cache_key(path);
-    {
-        let cache = crate::locks::lock(&PROBE_CACHE);
-        if let Some((stored_key, animated)) = cache.get(path) {
-            if stored_key == &key {
-                return *animated;
-            }
-        }
-    }
-    let animated = match probe_animated_only(path) {
-        Ok(animated) => animated,
-        Err(_) => lugwall_core::is_animated_media(path),
     };
-    let mut cache = crate::locks::lock(&PROBE_CACHE);
-    if cache.len() >= 128 {
-        cache.clear();
-    }
-    cache.insert(path.to_path_buf(), (key, animated));
-    animated
+    Ok((decoder.info(), frame.image))
 }
 
-type ProbeCacheKey = [u8; 32];
-static PROBE_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, (ProbeCacheKey, bool)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-fn probe_cache_key(path: &Path) -> ProbeCacheKey {
-    let mut hasher = Sha256::new();
-    hasher.update(path.as_os_str().as_bytes());
-    if let Ok(meta) = std::fs::metadata(path) {
-        hasher.update(meta.len().to_le_bytes());
-        if let Ok(modified) = meta.modified() {
-            if let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH) {
-                hasher.update(duration.as_secs().to_le_bytes());
-                hasher.update(duration.subsec_nanos().to_le_bytes());
-            }
-        }
-    }
-    hasher.finalize().into()
+/// Extension-based animation check.
+///
+/// Known still formats and known video/GIF extensions are classified without
+/// loading FFmpeg: probing every existing file would map the multimedia stack
+/// (and, for video, spin up a throwaway decoder) during request admission,
+/// before the actual preparer/player needs it. Unsupported or corrupt media is
+/// still rejected by the preparer when it is opened.
+pub fn is_animated(path: &Path) -> bool {
+    lugwall_core::is_animated_media(path)
 }
 
 pub fn poster_key(video: &Path) -> String {
@@ -320,18 +286,30 @@ pub fn poster_path(cache_dir: &Path, video: &Path) -> PathBuf {
 
 /// Write a cached JPEG poster from an already decoded first frame. No external
 /// process is spawned; the `image` crate encodes the pixels directly.
-pub fn write_poster(cache_dir: &Path, video: &Path, frame: &Decoded) -> Result<PathBuf, String> {
+///
+/// The frame is consumed: when this is the last reference its BGRA buffer is
+/// converted in place, avoiding a second full-resolution allocation during
+/// startup.
+pub fn write_poster(
+    cache_dir: &Path,
+    video: &Path,
+    frame: Arc<Decoded>,
+) -> Result<PathBuf, String> {
     let out = poster_path(cache_dir, video);
     if out.is_file() {
         return Ok(out);
     }
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("cannot create poster dir: {e}"))?;
+    let frame = match Arc::try_unwrap(frame) {
+        Ok(frame) => frame,
+        Err(arc) => (*arc).clone(),
+    };
     let len = checked_frame_bytes(frame.width, frame.height)?;
     if frame.rgba.len() != len {
         return Err("poster frame size mismatch".into());
     }
     // Decoded frames are BGRA; image's RgbaImage expects RGBA.
-    let mut rgba = frame.rgba.clone();
+    let mut rgba = frame.rgba;
     for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
@@ -368,6 +346,50 @@ pub fn write_poster(cache_dir: &Path, video: &Path, frame: &Decoded) -> Result<P
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("cannot publish poster: {e}"));
     }
+    Ok(out)
+}
+
+/// Write a small 160px-bounded PNG used only for palette sampling. This keeps
+/// palette extraction off the full-resolution decoded buffer while animated
+/// playback is active. The full poster remains available for pixel fallbacks.
+pub fn write_palette_thumb(
+    cache_dir: &Path,
+    video: &Path,
+    frame: &Decoded,
+) -> Result<PathBuf, String> {
+    let out = crate::player::palette_thumb_path(cache_dir, video);
+    if out.is_file() {
+        return Ok(out);
+    }
+    if frame.width == 0 || frame.height == 0 {
+        return Err("empty frame for palette thumbnail".into());
+    }
+    let max_side = 160u32;
+    let scale = (max_side as f64 / f64::from(frame.width.max(frame.height))).min(1.0);
+    let tw = ((f64::from(frame.width) * scale).round() as u32).max(1);
+    let th = ((f64::from(frame.height) * scale).round() as u32).max(1);
+    let mut rgb = Vec::with_capacity((tw as usize) * (th as usize) * 3);
+    let sw = frame.width;
+    let sh = frame.height;
+    for y in 0..th {
+        let sy = (((f64::from(y) + 0.5) * f64::from(sh) / f64::from(th)) as u32).min(sh - 1);
+        for x in 0..tw {
+            let sx = (((f64::from(x) + 0.5) * f64::from(sw) / f64::from(tw)) as u32).min(sw - 1);
+            let px = ((sy as usize) * (sw as usize) + sx as usize) * 4;
+            let p = &frame.rgba[px..px + 4];
+            rgb.push(p[2]);
+            rgb.push(p[1]);
+            rgb.push(p[0]);
+        }
+    }
+    std::fs::create_dir_all(cache_dir).map_err(|e| format!("palette thumb dir: {e}"))?;
+    let img = image::RgbImage::from_raw(tw, th, rgb)
+        .ok_or_else(|| "palette thumbnail buffer mismatch".to_string())?;
+    let file = std::fs::File::create(&out).map_err(|e| format!("palette thumb: {e}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut writer, image::ImageFormat::Png)
+        .map_err(|e| format!("palette thumb encode: {e}"))?;
     Ok(out)
 }
 
@@ -414,6 +436,30 @@ mod tests {
     }
 
     #[test]
+    fn native_decoder_rewinds_and_repeats_timeline() {
+        let path = fixture("tiny.mp4");
+        let mut decoder = NativeDecoder::open(&path).unwrap();
+        let mut first = Vec::new();
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            first.push((frame.timing.pts_us, frame.timing.duration_us));
+            if first.len() >= 6 {
+                break;
+            }
+        }
+        assert!(first.len() >= 2);
+        decoder.rewind().unwrap();
+        let mut second = Vec::new();
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            second.push((frame.timing.pts_us, frame.timing.duration_us));
+            if second.len() >= 6 {
+                break;
+            }
+        }
+        assert_eq!(first, second);
+        assert_eq!(second[0].0, 0);
+    }
+
+    #[test]
     fn static_png_probe_is_not_animated_and_writes_native_poster() {
         let dir = std::env::temp_dir().join(format!("lugwall-media-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -425,9 +471,15 @@ mod tests {
         assert_eq!((still_probe.info.width, still_probe.info.height), (8, 6));
         let gif = fixture("two_frame.gif");
         let gif_probe = probe(&gif).unwrap();
-        assert!(probe_animated_only(&gif).unwrap());
-        assert!(!probe_animated_only(&still).unwrap());
-        let poster = write_poster(&dir, &gif, &gif_probe.first).unwrap();
+        assert!(gif_probe.animated);
+        assert!(!still_probe.animated);
+        let (info, first) = first_frame(&gif).unwrap();
+        assert_eq!((info.width, info.height), (32, 24));
+        assert_eq!((first.width, first.height), (32, 24));
+        let thumb = write_palette_thumb(&dir, &gif, &gif_probe.first).unwrap();
+        let thumb_img = image::open(&thumb).unwrap();
+        assert!(thumb_img.width() <= 160 && thumb_img.height() <= 160);
+        let poster = write_poster(&dir, &gif, gif_probe.first).unwrap();
         assert!(poster.is_file());
         let decoded = image::open(&poster).unwrap().to_rgba8();
         assert_eq!(decoded.dimensions(), (32, 24));
