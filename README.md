@@ -257,7 +257,7 @@ IPC: JSON-RPC 2.0 over `$XDG_RUNTIME_DIR/lugwall/lugwall.sock` — see
 <!-- performance-audit:start -->
 ## Production performance audit
 
-**Latest result: PASS** — audit date 2026-12-21 04:45:43 -03; commit `82521d99472b` (`lugwall 0.2.3`); production binary `/home/ramon-bin/Projects/Lugwall/target/release/lugwall` (lugwall 0.2.3).
+**Latest result: PASS** — audit date 2026-12-21 05:40:59 -03; commit `6be3841de528` (`lugwall 0.2.3`); production binary `/home/ramon-bin/Projects/Lugwall/target/release/lugwall` (lugwall 0.2.3).
 
 Environment: CachyOS, kernel `7.3.9-1-cachyos`, CPU AMD Ryzen 5 5600G with Radeon Graphics, GPU Advanced Micro Devices, Inc. [AMD/ATI] Cezanne [Radeon Vega Series / Radeon Vega Mobile Series] [1002:1638] (rev c9); compositor Hyprland 0.57.2 built from branch v0.57.2 at commit 11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947 clean (VERSION: bump to 0.57.2).; renderer/backend cpu / wl_shm (requested auto); monitors 1 (HDMI-A-1 1920x1080).
 
@@ -265,35 +265,36 @@ Configuration: `/home/ramon-bin/.config/lugwall/config.toml`; static sample(s) 9
 
 | Scenario | Status | Key measurements |
 |---|---|---|
-| A. Static | passed | steady peak 8.32 MiB, startup peak 15.87 MiB, idle CPU avg 0.07% |
-| B. Dynamic | passed | playback peak 65.73 MiB, playback CPU avg 23.18%, GPU peak 15.00%, decoder frames +359 |
-| C. Mixed | passed | rapid peak 74.24 MiB, rapid CPU peak 199.75%, rapid GPU peak 22.00% |
-| D. Idle | passed | static idle peak 9.77 MiB, CPU avg 0.00%, GPU avg 4.02% |
+| A. Static | passed | steady peak 8.21 MiB, startup peak 21.08 MiB, idle CPU avg 0.07% |
+| B. Dynamic | passed | playback peak 66.23 MiB, playback CPU avg 22.98%, GPU peak 15.00%, decoder frames +360 |
+| C. Mixed | passed | rapid peak 244.28 MiB, rapid CPU peak 418.78%, rapid GPU peak 21.00%, max active 10, discarded +4 |
+| D. Idle | passed | static idle peak 9.92 MiB, CPU avg 0.00%, GPU avg 3.98% |
 
 ### Static wallpaper
-- **Startup / initial loading (transient)**: RSS avg 15.87 MiB, peak 15.87 MiB, min 15.87 MiB, growth 0 KiB; PSS avg 11.85 MiB, peak 11.85 MiB; USS peak 10.55 MiB; CPU avg unavailable, peak unavailable; GPU util avg 7.00%, peak 7.00%, VRAM used peak 376.6 MiB / 512.0 MiB total (host-wide); threads max 9; samples 1 over 0.00s
-- **Steady-state static idle**: RSS avg 8.32 MiB, peak 8.32 MiB, min 8.30 MiB, growth 16 KiB; PSS avg 5.87 MiB, peak 5.87 MiB; USS peak 5.81 MiB; CPU avg 0.07%, peak 19.82%; GPU util avg 4.18%, peak 8.00%, VRAM used peak 376.6 MiB / 512.0 MiB total (host-wide); threads max 12; samples 298 over 14.93s
-- **During static switches** (4 windows, transient): max RSS peak 41.02 MiB, max CPU peak 119.76%, max GPU util peak 19.00%
-- **After static switches**: RSS avg 8.38 MiB, peak 8.38 MiB, min 8.38 MiB, growth 0 KiB; PSS avg 5.93 MiB, peak 5.93 MiB; USS peak 5.87 MiB; CPU avg 0.34%, peak 19.96%; GPU util avg 6.56%, peak 12.00%, VRAM used peak 377.5 MiB / 512.0 MiB total (host-wide); threads max 12; samples 59 over 2.92s
+- **Startup / initial loading (transient)**: RSS avg 14.64 MiB, peak 21.08 MiB, min 8.20 MiB, growth 13192 KiB; PSS avg 11.50 MiB, peak 17.27 MiB; USS peak 16.18 MiB; CPU avg 88.70%, peak 88.70%; GPU util avg 6.50%, peak 7.00%, VRAM used peak 361.9 MiB / 512.0 MiB total (host-wide); threads max 11; samples 2 over 0.04s
+- **Steady-state static idle**: RSS avg 8.21 MiB, peak 8.21 MiB, min 8.20 MiB, growth 16 KiB; PSS avg 5.76 MiB, peak 5.76 MiB; USS peak 5.71 MiB; CPU avg 0.07%, peak 19.95%; GPU util avg 4.29%, peak 7.00%, VRAM used peak 361.8 MiB / 512.0 MiB total (host-wide); threads max 14; samples 298 over 14.94s
+- **During static switches** (4 windows, transient): max RSS peak 40.81 MiB, max CPU peak 119.74%, max GPU util peak 20.00%
+- **After static switches**: RSS avg 8.43 MiB, peak 8.43 MiB, min 8.43 MiB, growth 0 KiB; PSS avg 5.97 MiB, peak 5.97 MiB; USS peak 5.93 MiB; CPU avg 0.34%, peak 19.97%; GPU util avg 6.78%, peak 13.00%, VRAM used peak 364.4 MiB / 512.0 MiB total (host-wide); threads max 14; samples 59 over 2.92s
 
 ### Dynamic wallpaper
-- **Initial loading (transient)**: RSS avg 71.93 MiB, peak 91.91 MiB, min 34.38 MiB, growth 58916 KiB; PSS avg 59.69 MiB, peak 77.98 MiB; USS peak 76.06 MiB; CPU avg 54.89%, peak 119.89%; GPU util avg 9.25%, peak 12.00%, VRAM used peak 377.5 MiB / 512.0 MiB total (host-wide); threads max 13; samples 8 over 0.35s
-- **Continuous playback (active, not idle)**: RSS avg 64.64 MiB, peak 65.73 MiB, min 52.54 MiB, growth 13500 KiB; PSS avg 50.85 MiB, peak 51.79 MiB; USS peak 49.88 MiB; CPU avg 23.18%, peak 79.68%; GPU util avg 14.33%, peak 15.00%, VRAM used peak 377.5 MiB / 512.0 MiB total (host-wide); threads max 13; samples 299 over 14.97s
-- **Playback growth**: first-half avg 64.71 MiB -> second-half avg 64.56 MiB (-152.4 KiB); decoded/presented delta 359/359.
-- **During dynamic/static switches** (2 windows, transient): max RSS peak 94.23 MiB, max CPU peak 119.69%, max GPU util peak 20.00%
-- **After returning to static**: RSS avg 9.58 MiB, peak 9.58 MiB, min 9.58 MiB, growth 0 KiB; PSS avg 6.88 MiB, peak 6.88 MiB; USS peak 6.81 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 7.39%, peak 15.00%, VRAM used peak 394.5 MiB / 512.0 MiB total (host-wide); threads max 13; samples 59 over 2.92s
+- **Initial loading (transient)**: RSS avg 68.28 MiB, peak 84.45 MiB, min 38.84 MiB, growth 46700 KiB; PSS avg 55.62 MiB, peak 74.75 MiB; USS peak 72.55 MiB; CPU avg 38.59%, peak 99.81%; GPU util avg 11.88%, peak 15.00%, VRAM used peak 364.4 MiB / 512.0 MiB total (host-wide); threads max 15; samples 16 over 0.75s
+- **Continuous playback (active, not idle)**: RSS avg 65.16 MiB, peak 66.23 MiB, min 57.64 MiB, growth 8800 KiB; PSS avg 51.45 MiB, peak 53.45 MiB; USS peak 51.25 MiB; CPU avg 22.98%, peak 59.87%; GPU util avg 14.44%, peak 15.00%, VRAM used peak 364.4 MiB / 512.0 MiB total (host-wide); threads max 15; samples 299 over 14.97s
+- **Playback growth**: first-half avg 65.02 MiB -> second-half avg 65.31 MiB (300.7 KiB); decoded/presented delta 360/360.
+- **During dynamic/static switches** (2 windows, transient): max RSS peak 89.82 MiB, max CPU peak 119.86%, max GPU util peak 20.00%
+- **After returning to static**: RSS avg 9.70 MiB, peak 9.70 MiB, min 9.70 MiB, growth 0 KiB; PSS avg 6.93 MiB, peak 6.93 MiB; USS peak 6.88 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 7.68%, peak 15.00%, VRAM used peak 373.0 MiB / 512.0 MiB total (host-wide); threads max 15; samples 60 over 2.96s
 
 ### Mixed workload
-- **Rapid mixed switching**: RSS avg 22.13 MiB, peak 74.24 MiB, min 9.77 MiB, growth 66012 KiB; PSS avg 19.18 MiB, peak 63.84 MiB; USS peak 62.12 MiB; CPU avg 41.25%, peak 199.75%; GPU util avg 18.17%, peak 22.00%, VRAM used peak 377.5 MiB / 512.0 MiB total (host-wide); threads max 14; samples 30 over 1.46s
-- **After rapid switching (static cleanup)**: RSS avg 9.77 MiB, peak 9.77 MiB, min 9.77 MiB, growth 0 KiB; PSS avg 7.08 MiB, peak 7.08 MiB; USS peak 7.01 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 6.92%, peak 12.00%, VRAM used peak 377.5 MiB / 512.0 MiB total (host-wide); threads max 13; samples 50 over 2.46s
+- **Rapid mixed switching**: RSS avg 66.21 MiB, peak 244.28 MiB, min 9.83 MiB, growth 240080 KiB; PSS avg 61.34 MiB, peak 233.78 MiB; USS peak 231.85 MiB; CPU avg 71.81%, peak 418.78%; GPU util avg 17.50%, peak 21.00%, VRAM used peak 360.6 MiB / 512.0 MiB total (host-wide); threads max 16; samples 30 over 1.46s
+- **Transition stress**: 14 workspace requests, max active 10 (limit 10), completed +12, discarded +4, released +16, failed +0.
+- **After rapid switching (static cleanup)**: RSS avg 9.92 MiB, peak 9.92 MiB, min 9.92 MiB, growth 0 KiB; PSS avg 7.15 MiB, peak 7.15 MiB; USS peak 7.10 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 7.18%, peak 13.00%, VRAM used peak 360.6 MiB / 512.0 MiB total (host-wide); threads max 15; samples 50 over 2.46s
 
 ### Idle behavior
-- **Final static idle**: RSS avg 9.77 MiB, peak 9.77 MiB, min 9.77 MiB, growth 0 KiB; PSS avg 7.08 MiB, peak 7.08 MiB; USS peak 7.01 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 4.02%, peak 5.00%, VRAM used peak 377.5 MiB / 512.0 MiB total (host-wide); threads max 13; samples 199 over 9.95s
+- **Final static idle**: RSS avg 9.92 MiB, peak 9.92 MiB, min 9.92 MiB, growth 0 KiB; PSS avg 7.15 MiB, peak 7.15 MiB; USS peak 7.10 MiB; CPU avg 0.00%, peak 0.00%; GPU util avg 3.98%, peak 5.00%, VRAM used peak 360.6 MiB / 512.0 MiB total (host-wide); threads max 15; samples 199 over 9.96s
 - Dynamic steady-state is continuous decoding/rendering (reported above as active playback, not idle).
 
 ### Thresholds
-- Static steady-state peak RSS: 8.32 MiB — PASS (< 10 MiB).
-- Dynamic playback steady-state peak RSS: 65.73 MiB — PASS (< 70 MiB).
+- Static steady-state peak RSS: 8.21 MiB — PASS (< 10 MiB).
+- Dynamic playback steady-state peak RSS: 66.23 MiB — PASS (< 70 MiB).
 - Transient startup/transition peaks are reported separately above and are not hidden; averages are never used for the threshold decision.
 
 ### Skips, unavailable metrics and caveats
@@ -304,13 +305,14 @@ Configuration: `/home/ramon-bin/.config/lugwall/config.toml`; static sample(s) 9
 - static: Static startup peak is a transient initial-loading peak; steady-state and post-switch idle windows are the acceptance basis (both reported).
 - dynamic: Continuous dynamic playback is an active decoding/rendering state, not idle; it is reported separately from static idle.
 - dynamic: The daemon is left on the dynamic wallpaper after this scenario; the mixed scenario switches back before idle measurement.
+- mixed: Rapid mixed stress submits more than the global limit of 10 active transitions; the oldest active transition is discarded so survivors keep progressing independently.
 - idle: Dynamic playback steady-state was measured in scenario B as active playback; this idle window is static (no decoder/render work).
 - RSS is the threshold metric from /proc/<pid>/status; PSS/USS from smaps_rollup are reported separately. Wayland compositor-shared buffers are not daemon RSS.
 - Static startup/initial-loading and transition peaks are reported separately from steady-state windows and are not silently excluded.
 - Dynamic continuous playback is an active decoding/rendering state, not idle; the idle scenario is measured on a static wallpaper after decoder release.
 - GPU utilization/VRAM telemetry is host/system-wide when sampled from sysfs or vendor tools and may include other desktop clients; absent telemetry is reported unavailable, never zero.
 - The audit runs the production binary against the real configuration and wallpapers, uses temporary in-memory data only, restores the original workspace, and does not create permanent report files.
-- Audit duration 61.66s; final daemon state: running (PID 119377, binary /home/ramon-bin/Projects/Lugwall/target/release/lugwall).
+- Audit duration 62.19s; final daemon state: running (PID 188813, binary /home/ramon-bin/Projects/Lugwall/target/release/lugwall).
 <!-- performance-audit:end -->
 
 ## Inspiration and acknowledgments
