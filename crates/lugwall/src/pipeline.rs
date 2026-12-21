@@ -219,6 +219,7 @@ struct ThemeState {
     pending: Option<ThemeNotice>,
     latest: Option<ThemeNotice>,
     stopping: bool,
+    processing: bool,
 }
 
 /// Coalescing mailbox for palette/template sync. Offering a newer notice
@@ -259,6 +260,7 @@ impl ThemeQueue {
                 return None;
             }
             if let Some(notice) = state.pending.take() {
+                state.processing = true;
                 return Some(notice);
             }
             state = self
@@ -266,6 +268,15 @@ impl ThemeQueue {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    fn finish(&self) {
+        lugwall_wallpaper::locks::lock(&self.state).processing = false;
+    }
+
+    fn busy(&self) -> bool {
+        let state = lugwall_wallpaper::locks::lock(&self.state);
+        state.pending.is_some() || state.processing
     }
 
     fn stop(&self) {
@@ -521,6 +532,12 @@ impl Pipeline {
     /// Structured per-output/transition diagnostics for `status.runtime`.
     pub fn runtime_diagnostics(&self) -> EngineDiagnostics {
         self.inner.engine.diagnostics()
+    }
+
+    /// True while a workspace palette/template synchronization notice is
+    /// pending or being published.
+    pub fn theme_syncing(&self) -> bool {
+        self.inner.theme_queue.busy()
     }
 
     /// Selected graphics backend diagnostics. `requested` follows the live

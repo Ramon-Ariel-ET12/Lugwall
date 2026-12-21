@@ -75,6 +75,9 @@ Version 0.2.3 is in the tree but not tagged yet.
   ready. Lifecycles are explicit `Created → Running → Completed|Discarded|Failed
   → Released` (`Failed` only for shutdown, output removal, renderer failure or a
   5 s stall; `Discarded` for superseded transitions or preparation).
+- `status.theme_syncing` reports whether a workspace palette/template
+  publication is pending or running; idle heap trimming now also runs after
+  theme publication once every output is idle.
 - Additive `status.runtime` diagnostics: per-output sequence counters,
   active/pending counts, presented workspace/wallpaper/sequence, frame-callback
   readiness, playback paths/frame counters, active render-target count and byte

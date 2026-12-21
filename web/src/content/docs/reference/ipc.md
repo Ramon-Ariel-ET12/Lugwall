@@ -93,8 +93,9 @@ the daemon to apply a changed `graphics.backend`.
 `status.animation` (and the `wallpaper.transition` reply) expose the effective
 `transition`, `easing` and `duration_ms` plus the supported lists and defaults;
 Quickshell and other clients read these values instead of keeping a second
-copy. `status.runtime` is additive diagnostics for the latest-wins transition
-engine:
+copy. `theme_syncing` is true while a workspace palette/template publication is
+pending or running. `status.runtime` is additive diagnostics for the
+latest-wins transition engine:
 
 ```json
 {

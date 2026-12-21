@@ -503,6 +503,7 @@ pub(crate) fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
         for done in plan.startup_done {
             let _ = done.send(());
         }
+        inner.engine.trim_idle_heap();
     }
     inner.engine.stop_all_players();
 }
@@ -657,9 +658,12 @@ pub(crate) fn paint_loop(inner: Arc<Inner>, engine: Arc<Engine>) {
 pub(crate) fn theme_loop(inner: Arc<Inner>) {
     while let Some(notice) = inner.theme_queue.take() {
         if inner.stopping.load(Ordering::SeqCst) {
+            inner.theme_queue.finish();
             break;
         }
         sync_committed_theme(&inner, notice);
+        inner.engine.trim_idle_heap();
+        inner.theme_queue.finish();
     }
 }
 

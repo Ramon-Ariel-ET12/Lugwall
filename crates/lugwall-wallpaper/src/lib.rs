@@ -805,6 +805,28 @@ impl Engine {
         }
     }
 
+    /// Return freed allocator pages to the OS only when every output is idle:
+    /// no active/presenting transition, pending preparation, playback session
+    /// or deferred fallback presentation. Theme/palette workers call this
+    /// after publishing so free heap pages do not linger in static idle.
+    pub fn trim_idle_heap(&self) -> bool {
+        let idle = {
+            let outputs = locks::lock(&self.outputs);
+            outputs.values().all(|handle| {
+                let out = locks::lock(handle);
+                out.active.is_none()
+                    && out.presenting.is_none()
+                    && out.pending.is_none()
+                    && out.playback.is_empty()
+                    && !out.needs_fallback_present
+            })
+        };
+        if idle {
+            release_idle_heap();
+        }
+        idle
+    }
+
     /// True when this output still has pending preparation or active transitions.
     pub fn has_activity(&self, monitor: &str) -> bool {
         self.get_output_handle(monitor)

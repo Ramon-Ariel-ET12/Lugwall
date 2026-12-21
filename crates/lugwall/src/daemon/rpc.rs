@@ -58,6 +58,7 @@ impl Daemon {
                 "theme": stage(&state.last_pipeline.theme),
             },
             "graphics": graphics_json(&self.pipeline.graphics_info()),
+            "theme_syncing": self.pipeline.theme_syncing(),
             "runtime": self.pipeline.runtime_diagnostics(),
             "last_pipeline": {
                 "seq": state.last_pipeline.seq,

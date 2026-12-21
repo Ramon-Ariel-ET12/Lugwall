@@ -136,6 +136,7 @@ class AuditRunner:
             idle = (
                 not out.get("active_transitions")
                 and out.get("pending_transitions") == 0
+                and not status.get("theme_syncing")
                 and not children
             )
             last_pipeline = status.get("last_pipeline") or {}

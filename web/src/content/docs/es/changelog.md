@@ -87,6 +87,9 @@ La versión 0.2.3 está en el árbol pero aún no tiene etiqueta.
   Running → Completed|Discarded|Failed → Released` (`Failed` solo por apagado,
   retirada de salida, fallo del renderer o estancamiento de 5 s; `Discarded` para
   transiciones o preparación sustituidas).
+- `status.theme_syncing` informa si hay una publicación de paleta/plantillas
+  pendiente o en curso; el recorte de heap inactivo también se ejecuta tras
+  publicar el tema cuando todas las salidas están inactivas.
 - Diagnóstico aditivo `status.runtime`: contadores de secuencia por salida,
   recuentos activos/pendientes, espacio/fondo/secuencia presentados, estado de
   la llamada de fotograma, rutas de reproducción/contadores de fotogramas,

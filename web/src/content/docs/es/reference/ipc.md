@@ -95,8 +95,9 @@ demonio para aplicar un `graphics.backend` modificado.
 `status.animation` (y la respuesta de `wallpaper.transition`) expone el
 `transition`, `easing` y `duration_ms` efectivos, además de las listas soportadas
 y los valores por defecto; Quickshell y otros clientes leen estos valores en
-lugar de mantener una segunda copia. `status.runtime` es diagnóstico aditivo del
-motor de transiciones con última petición ganadora:
+lugar de mantener una segunda copia. `theme_syncing` es verdadero mientras hay
+una publicación de paleta/plantillas pendiente o en curso. `status.runtime` es
+diagnóstico aditivo del motor de transiciones con última petición ganadora:
 
 ```json
 {
